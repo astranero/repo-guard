@@ -24,3 +24,11 @@ venv/
 .coverage
 coverage.xml
 htmlcov/
+
+# Quarantine — files removed but kept locally until proven unneeded.
+.trash/
+
+# Never commit: signing keys / packed builds
+*.pem
+*.crx
+*.key
