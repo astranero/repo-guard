@@ -1,0 +1,55 @@
+# Template for consumers: gate a pull request on NEW quality debt only.
+#
+# This file previously hardcoded an absolute path from a developer's laptop
+# (/Users/.../src/slop_detector.py) and installed only libcst, missing both
+# tree-sitter dependencies — so it could never have run anywhere. It now
+# installs the package and calls the console entry point.
+name: AI Quality Check
+
+on:
+  pull_request:
+    branches: [main, master, dev]
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # --diff needs both sides of the comparison in the local clone.
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install ai-repo
+        run: pip install ai-repo
+
+      # Optional but recommended: raises security recall 0.71 -> 0.86 (F1 0.92).
+      # semgrep is a standalone TOOL, so pipx keeps it out of the app's env.
+      # Non-fatal: without it the SAST step reports that it was skipped.
+      - name: Install semgrep
+        run: pipx install semgrep
+        continue-on-error: true
+
+      - name: Check changed files only
+        run: |
+          ai-repo check . \
+            --diff "origin/${{ github.base_ref }}...HEAD" \
+            --threshold 70 \
+            | tee check_output.txt
+
+      - name: Comment on the pull request
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const output = fs.readFileSync('check_output.txt', 'utf8');
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: '## ai-repo\n\n```\n' + output.slice(0, 60000) + '\n```',
+            });

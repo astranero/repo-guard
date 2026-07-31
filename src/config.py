@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""
+config — per-project thresholds for the detectors.
+
+Reads `.ai/config.json` (if present) and deep-merges it over built-in defaults,
+so a project can tune complexity limits, clone sensitivity, structure rules, and
+disable specific finding categories without touching code.
+
+Example `.ai/config.json`:
+{
+  "complexity": { "max_complexity": 15, "max_length": 80 },
+  "clone": { "similarity": 0.85 },
+  "structure": { "agents_max_lines": 200 },
+  "disabled": ["docs", "types"]
+}
+"""
+import json
+from pathlib import Path
+
+DEFAULTS = {
+    "complexity": {
+        "max_complexity": 12,   # McCabe cyclomatic complexity
+        "max_length": 60,       # function length in lines
+        "max_depth": 5,         # block-nesting depth
+        "max_params": 6,        # parameter count
+    },
+    "clone": {
+        "min_lines": 4,         # ignore function bodies shorter than this
+        "min_tokens": 12,       # ignore trivially small bodies
+        "similarity": 0.80,     # Jaccard threshold for "similar" suggestions
+    },
+    "structure": {
+        "agents_max_lines": 150,
+        "big_file_lines": 600,
+    },
+    "coverage": {
+        "min_docstring": 0.5,   # public-function docstring coverage floor
+        "min_typehint": 0.5,    # parameter type-hint coverage floor
+    },
+    "testing": {
+        "min_test_ratio": 0.15,       # test files / source files
+        "min_assertion_density": 1.0, # assertions per test function
+        "min_line_coverage": 80.0,    # only checked with `check --coverage`
+        "source_dir": "src",
+        "tests_dir": "tests",
+    },
+    "metrics": {
+        # SPEC §3 gates. MI is Coleman-Oman NORMALIZED to 0-100 (VS/radon scale:
+        # >=20 good, 10-19 moderate, <10 poor). TDR = remediation/dev effort %.
+        "min_maintainability_index": 10,
+        "max_debt_ratio_percent": 10,
+        # Aggregates are statistically meaningless on tiny codebases (a 6-line
+        # file with 3 advisory findings computes to a 17% debt ratio). Below this
+        # many code lines they are reported but never gate.
+        "min_code_lines_for_gate": 200,
+        # Estimated remediation effort per finding severity, in minutes.
+        "remediation_minutes": {"high": 60, "medium": 30, "low": 10, "info": 0},
+        # Development-cost convention used as the TDR denominator.
+        "dev_minutes_per_line": 30,
+    },
+    "vendoring": {
+        # Vendored/generated exclusion. `enabled: false` analyses everything;
+        # `extra_dirs` adds project-specific vendor directories. `.gitattributes`
+        # linguist-vendored/linguist-generated markers are always honoured.
+        "enabled": True,
+        "extra_dirs": [],
+    },
+    "architecture": {
+        # Declare layers to enforce dependency direction, e.g.
+        #   "layers": [
+        #     {"name": "api",    "path": "api/",    "may_depend_on": ["domain"]},
+        #     {"name": "domain", "path": "domain/", "may_depend_on": []},
+        #     {"name": "infra",  "path": "infra/",  "may_depend_on": ["domain"]}
+        #   ]
+        # Empty = no layer rules (cycle detection still runs).
+        "layers": [],
+        "detect_cycles": True,
+        "max_fanout": 12,   # internal imports per module before flagging coupling
+    },
+    "disabled": [],             # finding categories to suppress project-wide
+}
+
+CONFIG_REL = Path(".ai") / "config.json"
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    out = dict(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load(root) -> dict:
+    """Return the effective config for `root` (defaults + .ai/config.json)."""
+    path = Path(root) / CONFIG_REL
+    if not path.exists():
+        return {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
+                for k, v in DEFAULTS.items()}
+    try:
+        user = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        user = {}
+    return _deep_merge(DEFAULTS, user)
+
+
+def is_disabled(cfg: dict, category: str) -> bool:
+    return category in (cfg or {}).get("disabled", [])
+
+
+def filter_disabled(cfg: dict, findings: list) -> list:
+    """Drop findings whose category is disabled in config."""
+    disabled = set((cfg or {}).get("disabled", []))
+    if not disabled:
+        return findings
+    return [f for f in findings if getattr(f, "category", None) not in disabled]

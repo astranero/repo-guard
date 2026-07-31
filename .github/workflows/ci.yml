@@ -1,0 +1,115 @@
+# ai-repo's own CI.
+#
+# Everything in this project was developed and verified on a single machine:
+# one OS, one Python (3.14), one filesystem. That is not evidence it works
+# anywhere else — the tool does path manipulation, subprocess calls and
+# tree-sitter parsing, all of which have platform-specific failure modes.
+#
+# The matrix exists to find those. Windows is included deliberately: path
+# separators and the `relative_to` logic in scoring/vendoring are the most
+# likely things to break there.
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    name: tests (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # One failing cell should not hide the others — that is the whole point
+      # of running a matrix.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ['3.11', '3.12', '3.13']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run the suite
+        run: python -m pytest tests/ -q
+
+      - name: Self-check (the tool must pass its own gate)
+        run: python quality_check.py
+
+  clean-install:
+    # Guards the "works out of the box" claim: an EMPTY environment, only the
+    # declared dependencies, every subcommand exercised. A missing entry in
+    # pyproject.toml is invisible in a dev checkout and fatal for a new user.
+    name: clean-room install
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install and exercise every subcommand
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv cleanenv
+          if [ -d cleanenv/bin ]; then BIN=cleanenv/bin; else BIN=cleanenv/Scripts; fi
+          "$BIN/python" -m pip install --quiet --upgrade pip
+          "$BIN/python" -m pip install --quiet .
+          # A real project to analyse, not an empty directory: an empty scan
+          # exercises none of the parsing paths.
+          "$BIN/ai-repo" check .
+          "$BIN/ai-repo" quality .
+          "$BIN/ai-repo" drift .
+          "$BIN/ai-repo" taste . --format json > /dev/null
+          "$BIN/ai-repo" reflect .
+
+  benchmarks:
+    # Every accuracy claim in the docs is MEASURED, not asserted. Re-measuring
+    # in CI stops those numbers drifting away from reality as rules change.
+    name: accuracy benchmarks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -e .
+      - name: Security, built-in engine
+        run: python benchmark/run_benchmark.py
+      - name: Security, with semgrep
+        run: |
+          pipx install semgrep
+          python benchmark/run_benchmark.py --semgrep
+
+      # SPEC §2.1-2.5 — the rules that gate builds. Previously shipped with no
+      # measured accuracy at all.
+      - name: Maintainability rules
+        run: python benchmark/run_maintainability_benchmark.py
+
+  differential:
+    # Independent oracles (radon, pylint, bandit). Agreement is evidence the
+    # answers are right, which the unit suite cannot establish on its own —
+    # a suite can only confirm the code does what its author expected.
+    name: differential oracles
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -e ".[dev]" radon pylint bandit
+      - run: python validation/differential_test.py

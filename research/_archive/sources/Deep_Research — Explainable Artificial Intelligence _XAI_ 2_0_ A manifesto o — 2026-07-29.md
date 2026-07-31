@@ -1,0 +1,26 @@
+---
+title: "Explainable Artificial Intelligence (XAI) 2.0: A manifesto of open challenges and interdisciplinary research directions"
+type: source
+created: "2026-07-29T08:42:24.210247"
+source: "https://openalex.org/W4391848979"
+word_count: 215
+tags: [research-source, academic]
+anchor_id: "de320778c"
+bibtex: "@misc{2024,
+  title = {Explainable Artificial Intelligence (XAI) 2.0: A manifesto of open challenges and interdisciplinary research directions},
+  author = {, , , , , , , , , , , , , , , , , , },
+  year = {2024},
+  journal = {Information Fusion},
+  doi = {10.1016/j.inffus.2024.102301},
+  url = {https://openalex.org/W4391848979},
+}"
+---
+# Explainable Artificial Intelligence (XAI) 2.0: A manifesto of open challenges and interdisciplinary research directions
+
+**Authors:** , , , , , , , , , , , , , , , , , ,  (2024)
+**Citations:** 504
+**Venue:** Information Fusion
+
+## Abstract
+
+Understanding black box models has become paramount as systems based on opaque Artificial Intelligence (AI) continue to flourish in diverse real-world applications. In response, Explainable AI (XAI) has emerged as a field of research with practical and ethical benefits across various domains. This paper highlights the advancements in XAI and its application in real-world scenarios and addresses the ongoing challenges within XAI, emphasizing the need for broader perspectives and collaborative efforts. We bring together experts from diverse fields to identify open problems, striving to synchronize research agendas and accelerate XAI in practical applications. By fostering collaborative discussion and interdisciplinary cooperation, we aim to propel XAI forward, contributing to its continued success. We aim to develop a comprehensive proposal for advancing XAI. To achieve this goal, we present a manifesto of 28 open problems categorized into nine categories. These challenges encapsulate the complexities and nuances of XAI and offer a road map for future research. For each problem, we provide promising research directions in the hope of harnessing the collective intelligence of interested stakeholders.

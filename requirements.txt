@@ -1,0 +1,21 @@
+# Runtime dependencies. These three are all that `ai-repo check` needs —
+# verified by installing into an empty virtualenv and running every subcommand
+# against real repositories with nothing else on PATH.
+libcst>=1.0.0
+tree-sitter>=0.21
+tree-sitter-language-pack>=1.0
+
+# ── Optional extras ──────────────────────────────────────────────────────────
+# Everything below is optional. Without it the corresponding check degrades
+# LOUDLY — it reports "not measured" and says why, never a silent pass.
+#
+#   semgrep    SAST for `ai-repo quality` / `check`. Raises security recall
+#              0.71 -> 0.86 (F1 0.83 -> 0.92, measured). It is a standalone TOOL,
+#              not a library, so install it with:
+#                  uv tool install semgrep      (or: pipx install semgrep)
+#              `pip install semgrep` fails on PEP 668 externally-managed systems,
+#              and `uv pip install` requires an active virtualenv.
+#
+#   coverage   Line-coverage gate for `ai-repo check --coverage`. A library, so
+#              it must share ai-repo's environment:
+#                  uv pip install coverage      (or: pip3 install coverage)
