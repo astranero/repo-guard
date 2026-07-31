@@ -3,7 +3,9 @@
 **AI-friendly coding project toolkit.** Extract conventions, detect AI slop, measure structural drift, and validate agent config files.
 
 ```
-ai-repo new my-api --lang py     # Create project with .ai/ hub
+ai-repo check                     # ← start here: every check, with scores
+ai-repo baseline                  # accept today's debt; gate on new debt only
+ai-repo new my-api --lang py      # Create project with .ai/ hub
 ai-repo init                      # Add .ai/ to existing project
 ai-repo taste                     # Extract conventions → AGENTS.md + CLAUDE.md + .cursorrules
 ai-repo slop --threshold 70       # Detect AI slop (over-mocking, style drift, boilerplate)
@@ -17,17 +19,30 @@ ai-repo health                    # Check AI readiness & taste score
 
 | Command | Purpose |
 |---------|---------|
-| `check` | **All checks at once** (quality + Semgrep security + drift + duplicates + structure) → one report for an AI agent |
-| `quality` | Code quality + Semgrep SAST (security on by default). Was `slop` — alias kept. Reports 0-100 Code Health |
-| `drift` | Structural drift: naming drift, pattern fragmentation, architecture, **duplicate-code (clone) detection** |
-| `structure` | Audit repo against AI-agent best practices: AGENTS.md (<150 lines), `.ai/` hub, CLAUDE.md symlink, god-files, test health |
-| `baseline` | Record current findings as accepted — `check` then gates on **new** debt only |
-| `taste` | Extract 8+ convention categories → AGENTS.md, CLAUDE.md, .cursorrules, .ai/taste.md |
-| `new` | Create project with native tooling (uv, npm, cargo, go) + `.ai/` context hub |
-| `init` | Add `.ai/` context hub to existing projects |
-| `sync` | Validate convention files: AGENTS.md ↔ CLAUDE.md ↔ .cursorrules consistency |
-| `ci` | Generate `.github/workflows/slop-check.yml` with PR comment annotations |
-| `health` | Inspect project AI readiness (now includes the security pass) |
+| `check` | **Everything at once** — quality + security + drift + duplicates + structure, with scores. Alias: `all`. Start here; it is what CI and agents run. |
+| `baseline` | Accept today's findings. `check` afterwards gates on **new** debt only. |
+| `quality` | Code quality + Semgrep SAST (security on by default). Aliases: `slop`, `lint`. Reports 0–100 Code Health. |
+| `drift` | Structural drift: naming drift, pattern fragmentation, architecture, **duplicate-code (clone) detection**. |
+| `reflect` | Condensed `quality` + `drift`, shaped for an agent's fix loop rather than a human. |
+| `taste` | Extract 8+ convention categories → AGENTS.md, CLAUDE.md, .cursorrules, .ai/taste.md. Alias: `scan`. |
+| `new` | Create a project with native tooling (uv, npm, cargo, go) + `.ai/` context hub. Alias: `create`. |
+| `init` | Add a `.ai/` context hub to an existing project. |
+| `sync` | Validate convention files: AGENTS.md ↔ CLAUDE.md ↔ .cursorrules consistency. |
+| `ci` | Generate `.github/workflows/slop-check.yml` with PR comment annotations. |
+| `health` | Inspect project AI readiness (includes the security pass). |
+
+**Structure** is not a command — it is one of the three scores `check` reports
+(alongside quality and drift), covering AGENTS.md size, the `.ai/` hub, god-files
+and test health.
+
+### Exit codes
+
+Every command exits **0 even when it reports issues**. Read the scores, not the
+exit code; use `--threshold` to turn a score into a gate.
+
+```bash
+ai-repo quality --threshold 70    # non-zero exit below 70
+```
 
 ## Install
 

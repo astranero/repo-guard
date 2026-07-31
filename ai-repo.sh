@@ -33,7 +33,8 @@ usage() {
   echo -e "${BOLD}$ScriptName v2${NC} — AI-friendly coding project toolkit"
   echo ""
   echo -e "${BOLD}Commands:${NC}"
-  echo "  check [--dir <path>]                    (alias: all)  Run EVERY check at once —"
+  echo "  check [--dir <path>] [--coverage] [--diff <range>]   (alias: all)"
+  echo "                                                     Run EVERY check at once —"
   echo "                                                     quality + security + drift +"
   echo "                                                     duplicates, with scores. Start here."
   echo "  new <name> [--lang py|ts|rs|go] [--dir <path>]   (alias: create)  Create new project"
@@ -45,6 +46,8 @@ usage() {
   echo "  drift [--dir <path>] [--threshold <score>] [--diff <range>]"
   echo "                                                     Detect structural drift"
   echo "  sync [--dir <path>]                                 Validate convention files"
+  echo "  baseline [--dir <path>]                            Accept today's findings; check then"
+  echo "                                                     gates on NEW debt only"
   echo "  reflect [--dir <path>] [--threshold <score>]       AI feedback loop (slop + drift condensed)"
   echo "  ci [--dir <path>] [--threshold <score>]            Generate GitHub Actions PR workflow"
   echo "  health [--dir <path>]                              Check AI health & readiness"
@@ -745,9 +748,35 @@ CMD="$1"; shift
 
 cmd_check() {
   local dir="."
-  while [[ $# -gt 0 ]]; do case "$1" in --dir) dir="$2"; shift 2;; --help) usage;; *) dir="$1"; shift;; esac; done
+  local pass=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dir) dir="$2"; shift 2 ;;
+      --help) usage ;;
+      # Forward check's own flags (--coverage, --diff RANGE, --json …) rather
+      # than swallowing them as a path. `check . --coverage` silently ran a
+      # plain check before, so the flag looked supported and did nothing.
+      -*) pass+=("$1"); shift ;;
+      *) dir="$1"; shift ;;
+    esac
+  done
   # All checks at once (quality + Semgrep security + drift + duplicates) for AI.
-  python3 "$SCRIPT_DIR/src/ai_repo_cli.py" check "$dir"
+  python3 "$SCRIPT_DIR/src/ai_repo_cli.py" check "$dir" ${pass[@]+"${pass[@]}"}
+}
+
+cmd_baseline() {
+  local dir="."
+  local pass=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dir) dir="$2"; shift 2 ;;
+      --help) usage ;;
+      -*) pass+=("$1"); shift ;;
+      *) dir="$1"; shift ;;
+    esac
+  done
+  # Accept the current findings, so `check` afterwards gates on NEW debt only.
+  python3 "$SCRIPT_DIR/src/ai_repo_cli.py" baseline "$dir" ${pass[@]+"${pass[@]}"}
 }
 
 case "$CMD" in
@@ -757,6 +786,7 @@ case "$CMD" in
   quality|slop|lint) cmd_slop "$@" ;;
   drift)           cmd_drift "$@" ;;
   check|all)       cmd_check "$@" ;;
+  baseline)        cmd_baseline "$@" ;;
   sync)            cmd_sync "$@" ;;
   reflect)         cmd_reflect "$@" ;;
   ci)              cmd_ci "$@" ;;
