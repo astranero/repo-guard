@@ -12,7 +12,8 @@ repo-guard sbom . --format cyclonedx --profile eu-cra -o bom.cdx.json  # BSI TR-
 repo-guard vex . -o .ai/vex.openvex.json              # CISA OpenVEX 0.2.0 Living VEX with 90d validity horizons
 repo-guard ai-guard .                                 # Trojan Source, AI rules, MCP ASI01-10, hooks, CI/CD & Docker audit
 repo-guard mcp-pin .                                  # SHA-256 pin MCP configs into .ai/mcp-lock.json (CVE-2025-54136)
-repo-guard serve ~/projects --project ~/projects/my-app --port 18768  # Live React 19 Workbench + SSE scans + Streamable HTTP MCP (/mcp)
+repo-guard serve ~/projects --project ~/projects/my-app --port 18768  # Live React 19 Workbench + Live Watch + Auth/CSRF + MCP (/mcp)
+repo-guard doctor .                                   # 7-point diagnostic: offline AST, Semgrep, SQLite cache, hooks & MCP locks
 repo-guard install-mcp --target antigravity --workspace ~/projects    # Register 8-tool MCP server in Antigravity, Claude, or Cursor
 repo-guard mcp-serve .                                # Start native zero-dependency MCP JSON-RPC 2.0 stdio server (8 tools)
 repo-guard install-hooks . --target claude            # Install PreToolUse/PostToolUse hooks (claude|cursor|codex)
@@ -35,7 +36,8 @@ repo-guard new my-api --lang py                       # scaffold new project + .
 
 | Command | Purpose |
 |---------|---------|
-| `serve` | Launch the local **React 19 + Tailwind v4 Engineering Workbench** (`127.0.0.1`) with multi-project Portfolio, Branch Diff scope, live SSE streaming scans, atomic Baseline/Snooze/Not-Useful/OpenVEX write-back, deterministic Autofix Diffs, Attack-Path DAGs, Circle-Pack + HEB Coupling maps, and Streamable HTTP MCP (`/mcp`). |
+| `serve` | Launch the local **React 19 + Tailwind v4 Engineering Workbench** (`127.0.0.1`, per-session 256-bit auth + CSRF guard) with multi-project Portfolio, Branch Diff scope, live SSE streaming scans, Live Watch auto-rescan, atomic Baseline/Snooze/Not-Useful/OpenVEX write-back, 22+ deterministic Autofix codemods + Local Test Proof runner, Attack-Path DAGs, Circle-Pack + HEB Coupling maps, and Streamable HTTP MCP (`/mcp`). |
+| `doctor` | Run a 7-point diagnostic verifying offline Tree-sitter/LibCST engines, Semgrep bridge, SQLite content-hash AST cache, React SPA bundle, agent lifecycle hooks, and MCP rug-pull lock integrity. |
 | `mcp-serve` | Run the native zero-dependency **MCP JSON-RPC 2.0 stdio server** exposing 8 tools (`rg_analyze_project`, `rg_list_projects`, `rg_check_diff`, `rg_verify_package`, `rg_hotspot_context`, `rg_audit_mcp`, `rg_generate_sbom`, `rg_fix_plan`). |
 | `install-mcp` | Register `repo-guard` automatically in Antigravity, Claude Code/Desktop, or Cursor MCP configuration (`--target antigravity|claude|cursor`). |
 | `check` | **Everything at once** — quality + offline OWASP/CWE SAST + Semgrep + AI Guard + drift + structure + MI/TDR + SCA + SBOM. Alias: `all`. |
@@ -121,8 +123,9 @@ repo-guard baseline .                                 # record existing backlog 
 Run the bundled benchmarks:
 
 ```bash
-python3 benchmark/run_benchmark.py                    # paired CWE security suite
-python3 benchmark/run_maintainability_benchmark.py    # 36-case maintainability suite
+python3 benchmark/run_benchmark.py                    # paired CWE security suite (7/7 CWEs, 1.00 F1)
+python3 benchmark/run_maintainability_benchmark.py    # 36-case maintainability suite (1.00 F1)
+python3 benchmark/run_external_benchmark.py           # 56-case multi-file taint + CredData secrets + OWASP 2025 suite (1.00 F1, 0.00 FPR)
 ```
 
 ## Architecture

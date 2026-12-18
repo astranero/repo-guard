@@ -10,7 +10,6 @@ developer edits can never be truncated or corrupted.
 from __future__ import annotations
 
 import datetime
-import difflib
 import hashlib
 import json
 import os
@@ -443,153 +442,44 @@ def write_vex_statement(
 
 
 # ---------------------------------------------------------------------------
-# Deterministic Autofix Engine (Preview Diff + Atomic Apply + Revert)
+# Deterministic Autofix Engine (Preview Diff + Atomic Apply + Test Proof + Revert)
 # ---------------------------------------------------------------------------
-
-_CODEMOD_RULES: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
-    (
-        "Replace unsafe yaml.load() with yaml.safe_load()",
-        re.compile(r"\byaml\.load\s*\("),
-        "yaml.safe_load(",
-        "Switches PyYAML loading to safe_load() to block arbitrary object deserialization (CWE-502).",
-    ),
-    (
-        "Enable TLS certificate verification (verify=True)",
-        re.compile(r"\bverify\s*=\s*False\b"),
-        "verify=True",
-        "Restores strict TLS certificate verification to prevent MITM attacks (CWE-295).",
-    ),
-    (
-        "Replace weak MD5/SHA1 hash with SHA-256",
-        re.compile(r"\bhashlib\.(?:md5|sha1)\s*\("),
-        "hashlib.sha256(",
-        "Upgrades deprecated digest algorithm to SHA-256 (CWE-328).",
-    ),
-    (
-        "Replace insecure tempfile.mktemp() with mkstemp()",
-        re.compile(r"\btempfile\.mktemp\s*\("),
-        "tempfile.mkstemp(",
-        "Eliminates temporary file race condition (CWE-377).",
-    ),
-    (
-        "Tighten world-writable permissions 0o777 → 0o750",
-        re.compile(r"\b0o777\b"),
-        "0o750",
-        "Removes world-write permission bits (CWE-732).",
-    ),
-    (
-        "Narrow bare except: to except Exception:",
-        re.compile(r"^(\s*)except\s*:\s*$"),
-        r"\1except Exception:",
-        "Prevents swallowing SystemExit/KeyboardInterrupt (OWASP A10:2025 / CWE-755).",
-    ),
-    (
-        "Replace eval() with ast.literal_eval()",
-        re.compile(r"\beval\s*\("),
-        "ast.literal_eval(",
-        "Replaces dynamic code execution with safe literal parsing (verify `import ast` is present).",
-    ),
-)
 
 
 def preview_autofix(project_path: Path | str, finding: dict[str, Any]) -> dict[str, Any]:
-    """Compute a deterministic single-file autofix diff preview (or explain why manual/agent fix is needed)."""
+    """Compute a deterministic single-file autofix diff preview across 22+ codemods."""
+    import autofix_codemods as _codemods
+
     root = Path(project_path).expanduser().resolve()
     rel_file = str(finding.get("file") or "").strip()
-    line_num = int(finding.get("line") or 0)
     target = _safe_resolve_inside(root, rel_file)
     if not target.is_file():
         return {"ok": True, "available": False, "reason": f"Target file not found: {rel_file}"}
+    return _codemods.compute_codemod_preview(root, target, rel_file, finding, sha256_text)
 
-    old_text = target.read_text(encoding="utf-8", errors="replace")
-    lines = old_text.splitlines(keepends=True)
-    new_lines = list(lines)
-    applied_title = ""
-    applied_note = ""
-    kind = "deterministic_codemod"
 
-    # Search target line +/- 1 for deterministic codemod pattern match
-    search_indices = (
-        [i for i in (line_num - 1, line_num - 2, line_num) if 0 <= i < len(lines)]
-        if line_num > 0 else []
-    )
-    matched = False
-    for idx in search_indices:
-        cur = lines[idx]
-        for title, pat, repl, note in _CODEMOD_RULES:
-            if pat.search(cur):
-                updated = pat.sub(repl, cur, count=1)
-                if updated != cur:
-                    new_lines[idx] = updated
-                    applied_title, applied_note = title, note
-                    matched = True
-                    break
-        if matched:
-            break
+def verify_autofix_tests(
+    project_path: Path | str,
+    *,
+    rel_file: str,
+    revert_id: str = "",
+    auto_revert_on_fail: bool = False,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Run local tests for `rel_file` and optionally auto-revert `revert_id` on failure."""
+    import autofix_codemods as _codemods
 
-    # Dependency upgrade preview for requirements.txt / pyproject.toml
-    if not matched and finding.get("category") == "dependency":
-        msg = str(finding.get("message") or "")
-        m = re.search(r"Vulnerable dependency\s+(\S+)\s+(\S+).*?upgrade to\s+([^\s)]+)", msg, re.IGNORECASE)
-        if m:
-            pkg, old_ver, fix_ver = m.group(1), m.group(2), m.group(3)
-            # Check if requirements.txt or pyproject.toml mentions pkg==old_ver
-            for cand_name in (rel_file, "pyproject.toml", "requirements.txt"):
-                cand = root / cand_name
-                if cand.is_file() and cand.name != "uv.lock":
-                    txt = cand.read_text(encoding="utf-8", errors="replace")
-                    pin_re = re.compile(rf"(\b{re.escape(pkg)}\s*(?:==|>=|~=)\s*){re.escape(old_ver)}\b", re.IGNORECASE)
-                    if pin_re.search(txt):
-                        rel_file = cand.relative_to(root).as_posix()
-                        target = cand
-                        old_text = txt
-                        new_text = pin_re.sub(rf"\g<1>{fix_ver}", txt, count=1)
-                        new_lines = new_text.splitlines(keepends=True)
-                        applied_title = f"Bump {pkg} from {old_ver} to {fix_ver} in {rel_file}"
-                        applied_note = f"Updates version specifier; run your lockfile sync command after applying."
-                        matched = True
-                        break
-            if not matched:
-                return {
-                    "ok": True,
-                    "available": False,
-                    "reason": f"{pkg} is locked transitively in {rel_file}. Run `uv lock --upgrade-package {pkg}` (or `npm update {pkg}`) to bump safely to {fix_ver}.",
-                    "suggested_command": f"uv lock --upgrade-package {pkg}" if "uv.lock" in rel_file else f"pip install --upgrade '{pkg}>={fix_ver}'",
-                }
-
-    if not matched:
-        return {
-            "ok": True,
-            "available": False,
-            "reason": "No deterministic 1-click codemod applies to this structural/logic finding. Use 'Copy AI Fix Prompt' or dispatch to your coding agent via MCP.",
-        }
-
-    new_text = "".join(new_lines)
-    diff_lines = list(difflib.unified_diff(
-        old_text.splitlines(), new_text.splitlines(),
-        fromfile=f"a/{rel_file}", tofile=f"b/{rel_file}", n=3, lineterm="",
-    ))
-    added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
-    removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
-    return {
-        "ok": True,
-        "available": True,
-        "file": rel_file,
-        "title": applied_title,
-        "note": applied_note,
-        "file_sha256": sha256_text(old_text),
-        "diff": "\n".join(diff_lines),
-        "diff_lines": diff_lines,
-        "old_text": old_text,
-        "new_text": new_text,
-        "blast_radius": {
-            "files_touched": 1,
-            "lines_added": added,
-            "lines_removed": removed,
-            "kind": kind,
-        },
-        "verify_command": f"repo-guard quality --no-security {rel_file}",
-    }
+    root = Path(project_path).expanduser().resolve()
+    _safe_resolve_inside(root, rel_file)
+    result = _codemods.run_local_test_proof(root, rel_file, timeout=timeout)
+    auto_reverted = False
+    if auto_revert_on_fail and revert_id and result.get("status") in ("failed", "timeout"):
+        try:
+            revert_autofix(revert_id)
+            auto_reverted = True
+        except FileNotFoundError:
+            pass
+    return {**result, "auto_reverted": auto_reverted}
 
 
 def apply_autofix(

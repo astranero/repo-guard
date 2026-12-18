@@ -1413,6 +1413,32 @@ def _make_handler(state: WorkbenchState, verbose: bool = False) -> type[BaseHTTP
                 self._send_json(HTTPStatus.OK, rev)
                 return
 
+            if route == "/api/autofix/verify-tests":
+                body, err = self._read_json_body()
+                if err or not isinstance(body, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": err or "Expected JSON object"})
+                    return
+                proj = str(body.get("project") or state.active_project or "")
+                rel_file = str(body.get("file") or "").strip()
+                if not proj or not rel_file:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing project or file"})
+                    return
+                try:
+                    res = ops.verify_autofix_tests(
+                        proj,
+                        rel_file=rel_file,
+                        revert_id=str(body.get("revert_id") or ""),
+                        auto_revert_on_fail=bool(body.get("auto_revert_on_fail", False)),
+                    )
+                except PermissionError as exc:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+                    return
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, res)
+                return
+
             if route == "/mcp":
                 body, err = self._read_json_body()
                 if err:

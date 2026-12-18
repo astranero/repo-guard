@@ -265,10 +265,27 @@ def _append_enabled(
             target.append({**item, "_from": source})
 
 
+def _run_cross_file_taint(
+    tpath: Path, disabled: set[str], extra: list[dict[str, Any]], ai_meta: dict[str, Any],
+) -> None:
+    """Run 2-pass cross-file taint analysis and attach Boundary Honesty metadata."""
+    if "security" in disabled:
+        return
+    import taint_engine as _taint
+    taint_rep = _taint.analyze_cross_file_taint(tpath)
+    _append_enabled(extra, taint_rep.get("cross_file_findings") or [], disabled, "taint")
+    ai_meta["taint"] = {
+        "files_scanned": taint_rep["files_scanned"],
+        "functions_summarized": taint_rep["functions_summarized"],
+        "cross_file_count": len(taint_rep.get("cross_file_findings") or []),
+        "boundary_honesty": taint_rep["boundary_honesty"],
+    }
+
+
 def _run_ai_guard_and_sbom(
     tpath: Path, cfg: dict[str, Any], diff_range: str | None, no_ai_guard: bool,
 ) -> tuple[Any, list[dict[str, Any]], dict[str, Any]]:
-    """Collect offline SBOM inventory, supply-chain hygiene, and AI-guard findings."""
+    """Collect offline SBOM inventory, supply-chain hygiene, AI-guard, and cross-file taint."""
     import ai_guard as _ai_guard
     import sbom as _sbom
 
@@ -285,6 +302,7 @@ def _run_ai_guard_and_sbom(
         guard_rep = _ai_guard.analyze_ai_guard(tpath, cfg)
         ai_meta = {**(guard_rep.get("metadata") or {}), "enabled": True}
         _append_enabled(extra, guard_rep.get("findings") or [], disabled, "ai_guard")
+    _run_cross_file_taint(tpath, disabled, extra, ai_meta)
     return inventory, extra, ai_meta
 
 
@@ -820,6 +838,7 @@ def _dispatch_extended(cmd: str, rest: list[str]) -> int | None:
         "mcp-pin": _cmd_mcp_pin,
         "serve": lambda a: __import__("dashboard_server").cmd_serve(a),
         "workbench": lambda a: __import__("dashboard_server").cmd_serve(a),
+        "doctor": lambda a: __import__("slopsquat_guard").cmd_doctor(a),
     }
     fn = handlers.get(cmd)
     return fn(rest) if fn is not None else None

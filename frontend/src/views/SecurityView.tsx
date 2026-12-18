@@ -33,6 +33,8 @@ export const SecurityView: React.FC<SecurityViewProps> = ({ report, onFilterIssu
   }, [secFindings])
 
   const ai = report.ai_guard || {}
+  const taint = ai.taint
+  const bh = taint?.boundary_honesty
   const highs = secFindings.filter((f) => f.severity === 'high').length
   const meds = secFindings.filter((f) => f.severity === 'medium').length
   const rulesCnt = ai.ai_rule_files_checked || 0
@@ -154,6 +156,65 @@ export const SecurityView: React.FC<SecurityViewProps> = ({ report, onFilterIssu
               </div>
             ))}
           </div>
+        </section>
+      )}
+
+      {/* Cross-File Taint & Boundary Honesty Ledger */}
+      {taint && (
+        <section className="rg-card rounded-2xl p-4 sm:p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-[14px] ui-strong text-[var(--ink-1)]">
+                Cross-File Taint &amp; Boundary Honesty Ledger
+              </h2>
+              <p className="text-xs text-[var(--ink-3)]">
+                2-pass summary taint across {taint.files_scanned} files ({taint.functions_summarized} functions) · reports dynamic boundaries honestly rather than claiming 0 bugs blindly
+              </p>
+            </div>
+            <div className="flex items-center gap-2 text-xs tnum">
+              <span
+                className={`rounded-md border px-2 py-0.5 font-semibold ${
+                  taint.cross_file_count > 0
+                    ? 'border-rose-500/35 bg-rose-500/10 text-rose-500'
+                    : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
+                }`}
+              >
+                {taint.cross_file_count} cross-file taint flow{taint.cross_file_count === 1 ? '' : 's'}
+              </span>
+              {bh && (
+                <span className="rounded-md border rg-divider bg-[var(--l2)] px-2 py-0.5 text-[var(--ink-2)]">
+                  Static coverage {bh.static_coverage_pct}%
+                </span>
+              )}
+            </div>
+          </div>
+
+          {bh && bh.total_warnings > 0 ? (
+            <div className="space-y-1.5">
+              <div className="text-[11px] ui-label text-amber-500">
+                {bh.total_warnings} unanalyzable dynamic boundary point{bh.total_warnings === 1 ? '' : 's'} across {bh.files_with_boundaries} file{bh.files_with_boundaries === 1 ? '' : 's'} (review manually or run Semgrep/tests):
+              </div>
+              <div className="max-h-44 overflow-y-auto rounded-xl border rg-divider divide-y rg-divider">
+                {bh.warnings.slice(0, 12).map((w, idx) => (
+                  <div key={`${w.file}:${w.line}:${idx}`} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+                    <div className="min-w-0">
+                      <span className="font-mono text-[11.5px] text-amber-400">{w.file}:{w.line}</span>
+                      <span className="mx-1.5 text-zinc-500">·</span>
+                      <span className="text-[var(--ink-2)]">{w.detail}</span>
+                    </div>
+                    <span className="shrink-0 rounded bg-amber-500/12 px-1.5 py-0.5 font-mono text-[10px] text-amber-400">
+                      {w.symbol}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 text-xs text-emerald-500">
+              <CheckCircle2 className="h-4 w-4" />
+              No dynamic reflection, raw ORM, or unsafe deserialization boundaries detected.
+            </div>
+          )}
         </section>
       )}
 

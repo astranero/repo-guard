@@ -20,8 +20,10 @@ import {
   Wand2,
   Wrench,
   Archive,
+  FlaskConical,
+  XCircle,
 } from 'lucide-react'
-import type { AutofixPreview, CodeLine, EditorScheme, FileContext, Finding } from '../types'
+import type { AutofixPreview, CodeLine, EditorScheme, FileContext, Finding, TestProofResult } from '../types'
 import { buildAiFixPrompt, buildEditorUrl, parseFinding, tokenizeCodeLine } from '../lib/format'
 import { authJsonHeaders } from '../lib/api'
 
@@ -107,6 +109,8 @@ export const FindingInspector: React.FC<FindingInspectorProps> = ({
   const [loadingDiff, setLoadingDiff] = useState(false)
   const [applying, setApplying] = useState(false)
   const [appliedInfo, setAppliedInfo] = useState<{ revertId: string; verifiedClean: boolean } | null>(null)
+  const [runningTests, setRunningTests] = useState(false)
+  const [testProof, setTestProof] = useState<TestProofResult | null>(null)
 
   const [snoozeOpen, setSnoozeOpen] = useState(false)
   const [snoozeDays, setSnoozeDays] = useState(30)
@@ -120,6 +124,7 @@ export const FindingInspector: React.FC<FindingInspectorProps> = ({
     setViewMode('code')
     setPreview(null)
     setAppliedInfo(null)
+    setTestProof(null)
     setSnoozeOpen(false)
     setNotUsefulOpen(false)
   }, [finding?.fingerprint, finding?.file, finding?.line])
@@ -212,8 +217,42 @@ export const FindingInspector: React.FC<FindingInspectorProps> = ({
     })
     if (res.ok) {
       setAppliedInfo(null)
+      setTestProof(null)
       onToast('Reverted autofix cleanly')
       await loadAutofixPreview()
+    }
+  }
+
+  const handleRunTestProof = async (autoRevert = false) => {
+    if (!preview?.file || !projectPath) return
+    setRunningTests(true)
+    try {
+      const res = await fetch('/api/autofix/verify-tests', {
+        method: 'POST',
+        headers: authJsonHeaders(),
+        body: JSON.stringify({
+          project: projectPath,
+          file: preview.file,
+          revert_id: appliedInfo?.revertId || '',
+          auto_revert_on_fail: autoRevert,
+        }),
+      })
+      const data = (await res.json()) as TestProofResult
+      setTestProof(data)
+      if (data.auto_reverted) {
+        setAppliedInfo(null)
+        onToast('Tests failed — patch auto-reverted safely')
+      } else if (data.status === 'passed') {
+        onToast(`Local tests passed (${data.duration_ms}ms)`)
+      } else if (data.status === 'failed') {
+        onToast('Local tests failed — inspect output or revert patch')
+      } else {
+        onToast(data.output_tail || 'No matching local test suite detected')
+      }
+    } catch {
+      onToast('Could not run local test proof')
+    } finally {
+      setRunningTests(false)
     }
   }
 
@@ -501,47 +540,93 @@ export const FindingInspector: React.FC<FindingInspectorProps> = ({
                   </div>
 
                   {/* Three-Proof Review Gate & Apply Action */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t rg-divider bg-zinc-50/80 dark:bg-white/[0.025] px-3.5 py-2.5">
-                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                      <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        1. Diff Ready
-                      </span>
-                      <span className="text-zinc-400">→</span>
-                      <span
-                        className={`inline-flex items-center gap-1 ${
-                          appliedInfo?.verifiedClean
-                            ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
-                            : 'text-zinc-500'
-                        }`}
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        2. Re-Scan {appliedInfo ? (appliedInfo.verifiedClean ? 'Verified' : 'Check') : 'Pending'}
-                      </span>
+                  <div className="border-t rg-divider bg-zinc-50/80 dark:bg-white/[0.025] px-3.5 py-2.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          1. Diff Ready
+                        </span>
+                        <span className="text-zinc-400">→</span>
+                        <span
+                          className={`inline-flex items-center gap-1 ${
+                            appliedInfo?.verifiedClean
+                              ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                              : 'text-zinc-500'
+                          }`}
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          2. Re-Scan {appliedInfo ? (appliedInfo.verifiedClean ? 'Verified' : 'Check') : 'Pending'}
+                        </span>
+                        <span className="text-zinc-400">→</span>
+                        <span
+                          className={`inline-flex items-center gap-1 ${
+                            testProof?.status === 'passed'
+                              ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                              : testProof?.status === 'failed' || testProof?.status === 'timeout'
+                              ? 'text-rose-500 font-semibold'
+                              : 'text-zinc-500'
+                          }`}
+                        >
+                          {testProof?.status === 'failed' || testProof?.status === 'timeout' ? (
+                            <XCircle className="h-3.5 w-3.5" />
+                          ) : (
+                            <FlaskConical className="h-3.5 w-3.5" />
+                          )}
+                          3. Tests{' '}
+                          {testProof
+                            ? testProof.status === 'passed'
+                              ? `Passed (${testProof.duration_ms}ms)`
+                              : testProof.status === 'skipped'
+                              ? 'Skipped'
+                              : 'Failed'
+                            : 'Ready'}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {appliedInfo ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleRunTestProof(false)}
+                              disabled={runningTests}
+                              className="inline-flex h-7.5 items-center gap-1.5 rounded-lg border rg-divider px-2.5 text-xs ui-label text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/10 disabled:opacity-50 cursor-pointer"
+                            >
+                              {runningTests ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FlaskConical className="h-3.5 w-3.5" />}
+                              Run Tests
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleRevert}
+                              className="inline-flex h-7.5 items-center gap-1.5 rounded-lg border rg-divider px-2.5 text-xs ui-label text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] cursor-pointer"
+                            >
+                              <Undo2 className="h-3.5 w-3.5" />
+                              Revert Patch
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={handleApplyAutofix}
+                            disabled={applying}
+                            className="inline-flex h-7.5 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 cursor-pointer"
+                          >
+                            {applying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                            Apply &amp; Verify
+                          </button>
+                        )}
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-2">
-                      {appliedInfo ? (
-                        <button
-                          type="button"
-                          onClick={handleRevert}
-                          className="inline-flex h-7.5 items-center gap-1.5 rounded-lg border rg-divider px-2.5 text-xs ui-label text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] cursor-pointer"
-                        >
-                          <Undo2 className="h-3.5 w-3.5" />
-                          Revert Patch
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={handleApplyAutofix}
-                          disabled={applying}
-                          className="inline-flex h-7.5 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 cursor-pointer"
-                        >
-                          {applying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
-                          Apply &amp; Verify
-                        </button>
-                      )}
-                    </div>
+                    {testProof && testProof.output_tail && (
+                      <div className="rounded-lg border rg-divider bg-[#0c0d11] px-3 py-2 font-mono text-[11px] text-zinc-300 overflow-x-auto">
+                        {testProof.command && (
+                          <div className="text-[10.5px] text-zinc-500 mb-1">$ {testProof.command}</div>
+                        )}
+                        <pre className="whitespace-pre-wrap break-words leading-relaxed">{testProof.output_tail}</pre>
+                      </div>
+                    )}
                   </div>
                 </div>
               ) : (

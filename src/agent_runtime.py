@@ -20,6 +20,7 @@ import argparse
 import contextlib
 import fnmatch
 import json
+import os
 import re
 import shutil
 import sys
@@ -52,21 +53,25 @@ def _extract_command_and_path(payload: dict[str, Any]) -> tuple[str, str]:
 
 def _check_install_packages(cmd: str) -> list[str]:
     """Inspect shell install commands for slopsquatting/typosquatting package names."""
-    import sbom
+    import slopsquat_guard
 
     match = _PKG_INSTALL_RE.search(cmd)
     if not match:
         return []
     eco = "PyPI" if match.group(1) else "npm"
+    live = os.environ.get("REPO_GUARD_LIVE_PKG_CHECK", "").strip().lower() in ("1", "true", "yes")
     tail = match.group(2).split("&&")[0].split(";")[0].split("|")[0]
     blocks: list[str] = []
     for tok in tail.split():
         if tok.startswith("-") or "/" in tok or tok.startswith("."):
             continue
         pkg = re.split(r"[=<>~^!@\[]", tok, maxsplit=1)[0].strip()
-        suspect = sbom.find_typosquat_match(eco, pkg)
-        if suspect:
-            blocks.append(f"Blocked potential slopsquatting package '{pkg}' ({eco}) — did you mean '{suspect}'?")
+        if not pkg:
+            continue
+        res = slopsquat_guard.verify_package(eco, pkg, allow_network=live)
+        if res["verdict"] == "block":
+            detail = "; ".join(res.get("reasons") or []) or f"Blocked potential slopsquatting package '{pkg}'"
+            blocks.append(f"Blocked package '{pkg}' ({eco}): {detail}")
     return blocks
 
 
@@ -349,12 +354,14 @@ _MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "rg_verify_package",
-        "description": "Verify a PyPI or npm package name against slopsquatting/typosquatting rules before installing.",
+        "description": "Verify a PyPI, npm, or crates.io package against slopsquatting, hallucinations, and 30-day release-age cooldowns before installing.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "ecosystem": {"type": "string", "enum": ["PyPI", "npm"]},
+                "ecosystem": {"type": "string", "enum": ["PyPI", "npm", "crates.io"]},
                 "name": {"type": "string"},
+                "live": {"type": "boolean", "description": "Query live public registry for existence and 30-day age cooldown (default true)."},
+                "cooldown_days": {"type": "integer", "description": "Minimum package age in days before warning (default 30)."},
             },
             "required": ["ecosystem", "name"],
         },
@@ -524,10 +531,11 @@ def handle_mcp_tool_call(name: str, args: dict[str, Any], default_root: Path) ->
         ws = _resolve_target_path(args.get("workspace"), default_root)
         return {"workspace": str(ws), "projects": ds.discover_projects(ws)}
     if name == "rg_verify_package":
-        import sbom
+        import slopsquat_guard
         eco, pkg = str(args.get("ecosystem") or "PyPI"), str(args.get("name") or "")
-        suspect = sbom.find_typosquat_match(eco, pkg)
-        return {"ecosystem": eco, "package": pkg, "safe": suspect is None, "suspected_target": suspect}
+        live = bool(args.get("live", True))
+        cooldown = int(args.get("cooldown_days") or 30)
+        return slopsquat_guard.verify_package(eco, pkg, allow_network=live, cooldown_days=cooldown)
     if name == "rg_generate_sbom":
         return _mcp_generate_sbom(args, default_root)
 

@@ -125,6 +125,15 @@ def is_likely_high_randomness_secret(value: str) -> bool:
     ))
     if classes < 2:
         return False
+    # If value is Base64-encoded benign natural-language prose, don't flag raw Base64 entropy.
+    if len(s) >= 16 and len(s) % 4 == 0 and _BASE64_CANDIDATE_RE.fullmatch(s):
+        try:
+            decoded_txt = base64.b64decode(s, validate=True).decode("utf-8")
+            words = decoded_txt.strip().split()
+            if len(words) >= 3 and all(ch.isalpha() or ch in " .,;:!?'-_\n\r\t" for ch in decoded_txt):
+                return False
+        except Exception:
+            pass
     eff = bpe_token_efficiency(s)
     return eff <= 2.35
 

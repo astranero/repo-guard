@@ -120,12 +120,44 @@ export interface SbomSummary {
   quality?: SbomQuality
 }
 
+export interface BoundaryWarning {
+  file: string
+  line: number
+  kind: string
+  symbol: string
+  detail: string
+}
+
+export interface TaintSummaryMeta {
+  files_scanned: number
+  functions_summarized: number
+  cross_file_count: number
+  boundary_honesty: {
+    static_coverage_pct: number
+    files_with_boundaries: number
+    total_warnings: number
+    by_kind: Record<string, number>
+    warnings: BoundaryWarning[]
+  }
+}
+
 export interface AiGuardMeta {
   enabled?: boolean
   ai_rule_files_checked?: number
   mcp_servers_checked?: number
   agent_hooks_checked?: number
   unicode_files_checked?: number
+  taint?: TaintSummaryMeta
+}
+
+export interface TestProofResult {
+  ok: boolean
+  status: 'passed' | 'failed' | 'skipped' | 'timeout'
+  passed: boolean
+  command: string
+  duration_ms: number
+  output_tail: string
+  auto_reverted?: boolean
 }
 
 export interface ForensicHotspot {

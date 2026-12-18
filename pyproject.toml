@@ -10,9 +10,9 @@ requires-python = ">=3.11"
 dependencies = [
     "libcst>=1.0.0",
     "tree-sitter>=0.21",
-    # Pin <=1.13.7: newer releases download grammars over HTTPS at runtime
+    # Pin <=1.14.1: newer releases download grammars over HTTPS at runtime
     # and 2.x removed `get_parser`, breaking air-gapped offline analysis.
-    "tree-sitter-language-pack>=1.0,<=1.13.7",
+    "tree-sitter-language-pack>=1.0,<=1.14.1",
 ]
 
 [project.optional-dependencies]
@@ -35,6 +35,7 @@ py-modules = [
     "ai_guard",
     "ai_repo_cli",
     "analysis_cache",
+    "autofix_codemods",
     "baseline",
     "cli_scaffolding",
     "cognitive_complexity",
@@ -65,7 +66,9 @@ py-modules = [
     "slop_python",
     "slop_security",
     "slop_universal",
+    "slopsquat_guard",
     "structure_detector",
+    "taint_engine",
     "taste_extractor",
     "taste_python",
     "taste_render",
