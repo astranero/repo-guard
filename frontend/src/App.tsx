@@ -94,6 +94,7 @@ export const App: React.FC = () => {
   const [scanningPath, setScanningPath] = useState<string | null>(null)
   const [scanStages, setScanStages] = useState<ScanStageEvent[]>([])
   const [scanError, setScanError] = useState<string | null>(null)
+  const [watchEnabled, setWatchEnabled] = useState<boolean>(true)
   const activeEventSource = useRef<EventSource | null>(null)
 
   // Navigation & overlays
@@ -195,6 +196,33 @@ export const App: React.FC = () => {
       })
     } catch { /* ignore */ }
 
+    // Live SSE stream for file-watcher auto-rescan
+    let liveEs: EventSource | null = null
+    try {
+      liveEs = new EventSource('/api/live/events')
+      liveEs.addEventListener('watch_state', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data)
+          if (typeof data.enabled === 'boolean') setWatchEnabled(data.enabled)
+        } catch { /* ignore */ }
+      })
+      liveEs.addEventListener('live_update', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data)
+          if (data.report) {
+            setReport((prev) => (!prev || prev.project_path === data.project_path ? data.report : prev))
+            const first = Array.isArray(data.changed_files) && data.changed_files.length ? data.changed_files[0] : ''
+            const count = Number(data.changed_count || 1)
+            const ms = Number(data.duration_ms || 0)
+            const label = count > 1 ? `${count} files changed` : first || 'file changed'
+            showToast(`Live updated · ${label}${ms ? ` (${ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`})` : ''}`)
+            fetchProjects()
+            fetchPortfolio()
+          }
+        } catch { /* ignore */ }
+      })
+    } catch { /* ignore */ }
+
     setLoading(true)
     fetch(url, { cache: 'no-store' })
       .then(async (r) => {
@@ -213,9 +241,29 @@ export const App: React.FC = () => {
 
     return () => {
       mcpEs?.close()
+      liveEs?.close()
       activeEventSource.current?.close()
     }
-  }, [fetchProjects, fetchPortfolio])
+  }, [fetchProjects, fetchPortfolio, showToast])
+
+  const handleToggleWatch = useCallback(async () => {
+    const next = !watchEnabled
+    setWatchEnabled(next)
+    try {
+      const res = await fetch('/api/watch', {
+        method: 'POST',
+        headers: authJsonHeaders(),
+        body: JSON.stringify({ enabled: next }),
+      })
+      if (res.ok) {
+        const data = await res.json()
+        setWatchEnabled(Boolean(data.watch_enabled))
+        showToast(data.watch_enabled ? 'Live Watch enabled — auto-rescans on save' : 'Live Watch paused')
+      }
+    } catch {
+      setWatchEnabled(!next)
+    }
+  }, [watchEnabled, showToast])
 
   // Streaming SSE Analysis Runner (`POST /api/scans` -> `EventSource('/api/scans/{id}/stream')`)
   const runStreamingScan = useCallback(
@@ -619,6 +667,8 @@ export const App: React.FC = () => {
           onToggleRail={() => setRailCollapsed((v) => !v)}
           isScanning={Boolean(scanningPath)}
           scanStages={scanStages}
+          watchEnabled={watchEnabled}
+          onToggleWatch={handleToggleWatch}
           mcpEventCount={mcpEvents.length}
           theme={theme}
           onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}

@@ -330,6 +330,7 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
                 self.assertIn("event: scan_start", sse_body)
                 self.assertIn("event: scan_complete", sse_body)
         finally:
+            state.stop_watcher()
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)

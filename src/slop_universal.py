@@ -39,12 +39,16 @@ class UniversalSlopDetector:
 
     def analyze_files(self, files: list[Path]) -> SlopReport:
         """Analyze a set of source files and return a scored SlopReport."""
+        import analysis_cache
+
         report = SlopReport(project_name=self.root.name)
-        for filepath in files:
-            if not filepath.exists():
-                continue
-            report.files_analyzed.append(str(filepath.relative_to(self.root)))
-            self._analyze_file(filepath)
+        cfg_fp = analysis_cache.config_fingerprint(self.cfg)
+        with analysis_cache.AnalysisCache() as cache:
+            for filepath in files:
+                if not filepath.exists():
+                    continue
+                report.files_analyzed.append(str(filepath.relative_to(self.root)))
+                self._analyze_file(filepath, cache=cache, cfg_fp=cfg_fp)
 
         self.findings = _config.filter_disabled(self.cfg, self.findings)
         report.score = scoring.health_score(
@@ -56,17 +60,37 @@ class UniversalSlopDetector:
         report.metadata = scoring.severity_metadata(self.findings)
         return report
 
-    def _analyze_file(self, filepath: Path) -> None:
+    def _analyze_file(
+        self,
+        filepath: Path,
+        *,
+        cache: object | None = None,
+        cfg_fp: str = "",
+    ) -> None:
         """Analyze a single source file using universal, security, and AST checks."""
         try:
-            source = filepath.read_text()
+            raw_bytes = filepath.read_bytes()
+            source = raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         except Exception:
-            return
+            try:
+                source = filepath.read_text()
+                raw_bytes = source.encode("utf-8", errors="replace")
+            except Exception:
+                return
         lines = source.splitlines()
         if not lines:
             return
 
         rel_path = str(filepath.relative_to(self.root))
+        cache_key = ""
+        if cache is not None:
+            cache_key = cache.make_key("universal", cfg_fp, rel_path, raw_bytes)
+            cached = cache.get(cache_key)
+            if cached is not None:
+                self.findings.extend(cached)
+                return
+
+        start_idx = len(self.findings)
         lang = ts_engine.language_for_ext(filepath.suffix)
         is_test = "test" in rel_path.lower() or "spec" in rel_path.lower()
 
@@ -77,6 +101,9 @@ class UniversalSlopDetector:
         check_formatting_consistency(source, rel_path, self.findings)
         if "test" not in rel_path.lower() and lang:
             self._check_universal_ast(source, lang, rel_path)
+
+        if cache is not None and cache_key:
+            cache.put(cache_key, self.findings[start_idx:])
 
     def _check_line_heuristics(self, lines: list[str], rel_path: str) -> None:
         """Flag excessive blank lines, overly long lines, and dense TODO/FIXME debt."""

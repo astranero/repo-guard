@@ -313,11 +313,15 @@ class PythonSlopDetector:
 
     def analyze_files(self, files: list[Path]) -> SlopReport:
         """Analyze a set of Python files and return a scored SlopReport."""
+        import analysis_cache
+
         report = SlopReport(project_name=self.root.name)
-        for filepath in files:
-            if filepath.exists() and filepath.suffix == ".py":
-                report.files_analyzed.append(str(filepath.relative_to(self.root)))
-                self._analyze_file(filepath)
+        cfg_fp = analysis_cache.config_fingerprint(self.cfg, self.taste)
+        with analysis_cache.AnalysisCache() as cache:
+            for filepath in files:
+                if filepath.exists() and filepath.suffix == ".py":
+                    report.files_analyzed.append(str(filepath.relative_to(self.root)))
+                    self._analyze_file(filepath, cache=cache, cfg_fp=cfg_fp)
 
         self.findings = _config.filter_disabled(self.cfg, self.findings)
         report.score = scoring.health_score(
@@ -329,15 +333,39 @@ class PythonSlopDetector:
         report.metadata = scoring.severity_metadata(self.findings)
         return report
 
-    def _analyze_file(self, filepath: Path) -> None:
+    def _analyze_file(
+        self,
+        filepath: Path,
+        *,
+        cache: Any = None,
+        cfg_fp: str = "",
+    ) -> None:
         """Analyze a single Python file with libcst and AST/Tree-sitter checks."""
         try:
-            source = filepath.read_text()
+            raw_bytes = filepath.read_bytes()
+            source = raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        except Exception:
+            try:
+                source = filepath.read_text()
+                raw_bytes = source.encode("utf-8", errors="replace")
+            except Exception:
+                return
+
+        rel_path = str(filepath.relative_to(self.root))
+        cache_key = ""
+        if cache is not None:
+            cache_key = cache.make_key("python", cfg_fp, rel_path, raw_bytes)
+            cached = cache.get(cache_key)
+            if cached is not None:
+                self.findings.extend(cached)
+                return
+
+        try:
             tree = cst.parse_module(source)
         except Exception:
             return
 
-        rel_path = str(filepath.relative_to(self.root))
+        start_idx = len(self.findings)
         is_test = "test" in filepath.name.lower() or "tests" in Path(rel_path).parts[:-1]
 
         visitor = PythonSlopVisitor(filepath, rel_path, is_test, self.findings, self.taste)
@@ -363,6 +391,9 @@ class PythonSlopDetector:
 
         if is_test:
             self._check_test_quality(filepath, tree, rel_path)
+
+        if cache is not None and cache_key:
+            cache.put(cache_key, self.findings[start_idx:])
 
     def _taste_mock_baseline(self) -> float:
         """Extract mock-to-assertion baseline from taste profile, defaulting to 0.5."""

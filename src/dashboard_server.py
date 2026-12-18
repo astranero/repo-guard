@@ -45,6 +45,24 @@ from sarif_reporter import get_tool_version
 _IGNORED_DIRS = frozenset({
     "node_modules", "__pycache__", "venv", ".venv", "dist", "build", "target", "out", ".tox",
 })
+_WATCH_SKIP_DIRS = frozenset({
+    ".git", ".ai", "node_modules", "__pycache__", "venv", ".venv", "dist", "build",
+    "target", "out", ".tox", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".next",
+    ".cache", "coverage", "htmlcov", ".trash",
+})
+_WATCH_SKIP_FILES = frozenset({
+    ".repo-guard-baseline.json", ".repo-guard-triage.json", ".DS_Store",
+})
+_WATCH_EXTS = frozenset({
+    ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".rs", ".go", ".java", ".c", ".h", ".cpp", ".hpp", ".rb", ".php",
+    ".cs", ".kt", ".swift", ".sh", ".bash", ".json", ".toml", ".yaml", ".yml",
+    ".md", ".html", ".css", ".txt", ".lock",
+})
+_WATCH_NAMES = frozenset({
+    "Dockerfile", "Makefile", "AGENTS.md", "CLAUDE.md", ".cursorrules",
+})
+_WATCH_MAX_FILES = 8000
 _MARKER_TAGS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Python", ("pyproject.toml", "requirements.txt", "setup.py", "uv.lock", "poetry.lock", "Pipfile")),
     ("JS/TS", ("package.json", "tsconfig.json")),
@@ -386,6 +404,49 @@ class _ScanJob:
                 self.subscribers.remove(q)
 
 
+def _snapshot_watch_tree(project_path: Path | str) -> dict[str, tuple[int, int]]:
+    """Take a fast `(mtime_ns, size)` snapshot of source/manifest files in `project_path`."""
+    root = Path(project_path).expanduser().resolve()
+    snap: dict[str, tuple[int, int]] = {}
+    if not root.is_dir():
+        return snap
+    stack: list[Path] = [root]
+    while stack and len(snap) < _WATCH_MAX_FILES:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(".tmp-") or name in _WATCH_SKIP_FILES:
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if name not in _WATCH_SKIP_DIRS and not name.endswith(".egg-info"):
+                                stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            suffix = Path(name).suffix.lower()
+                            if suffix in _WATCH_EXTS or name in _WATCH_NAMES:
+                                st = entry.stat(follow_symlinks=False)
+                                rel = Path(entry.path).relative_to(root).as_posix()
+                                snap[rel] = (st.st_mtime_ns, st.st_size)
+                                if len(snap) >= _WATCH_MAX_FILES:
+                                    break
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return snap
+
+
+def _diff_snapshots(
+    old: dict[str, tuple[int, int]], new: dict[str, tuple[int, int]],
+) -> list[str]:
+    """Return sorted relative paths added, modified, or removed between snapshots."""
+    changed = [k for k, v in new.items() if old.get(k) != v]
+    changed.extend(k for k in old if k not in new)
+    return sorted(changed)
+
+
 class WorkbenchState:
     """Thread-safe workspace state, scan cache, SSE scan registry & MCP event broadcaster."""
 
@@ -397,11 +458,15 @@ class WorkbenchState:
         default_include_sca: bool = True,
         spa_dir: Path | None = None,
         auth_token: str | None = None,
+        watch_enabled: bool = True,
+        watch_interval: float = 1.2,
     ) -> None:
         self.workspace = Path(workspace).expanduser().resolve()
         self.default_include_sca = default_include_sca
         self.spa_dir = spa_dir if spa_dir is not None else _resolve_default_spa_dir()
         self.auth_token = (auth_token or "").strip() or secrets.token_urlsafe(32)
+        self.watch_enabled = bool(watch_enabled)
+        self.watch_interval = max(0.15, float(watch_interval))
         self.lock = threading.Lock()
         self.cache: dict[str, dict[str, Any]] = {}
         self.custom_paths: list[str] = []
@@ -409,6 +474,11 @@ class WorkbenchState:
         self.scans: dict[str, _ScanJob] = {}
         self.mcp_events: list[dict[str, Any]] = []
         self.mcp_subscribers: list[queue.Queue[dict[str, Any]]] = []
+        self.live_subscribers: list[queue.Queue[tuple[str, dict[str, Any]]]] = []
+        self._watch_stop = threading.Event()
+        self._watch_thread: threading.Thread | None = None
+        self._watch_scan_lock = threading.Lock()
+        self._last_scan_finished: float = 0.0
 
         if initial_project:
             init_p = Path(initial_project).expanduser().resolve()
@@ -449,6 +519,100 @@ class WorkbenchState:
         with self.lock:
             if q in self.mcp_subscribers:
                 self.mcp_subscribers.remove(q)
+
+    def publish_live_event(self, event_name: str, payload: dict[str, Any]) -> None:
+        """Broadcast a live watcher event to all subscribed SSE clients."""
+        with self.lock:
+            subs = list(self.live_subscribers)
+        for q in subs:
+            try:
+                q.put_nowait((event_name, payload))
+            except queue.Full:
+                pass
+
+    def subscribe_live(self) -> tuple[bool, queue.Queue[tuple[str, dict[str, Any]]]]:
+        q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=32)
+        with self.lock:
+            enabled = self.watch_enabled
+            self.live_subscribers.append(q)
+        return enabled, q
+
+    def unsubscribe_live(self, q: queue.Queue[tuple[str, dict[str, Any]]]) -> None:
+        with self.lock:
+            if q in self.live_subscribers:
+                self.live_subscribers.remove(q)
+
+    def set_watch_enabled(self, enabled: bool) -> bool:
+        with self.lock:
+            self.watch_enabled = bool(enabled)
+            state_val = self.watch_enabled
+        self.publish_live_event("watch_state", {"enabled": state_val})
+        return state_val
+
+    def start_watcher(self) -> None:
+        """Start the lightweight background file watcher for live auto-rescan."""
+        if self._watch_thread is not None and self._watch_thread.is_alive():
+            return
+        self._watch_stop.clear()
+        self._watch_thread = threading.Thread(
+            target=self._watch_loop, name="rg-file-watcher", daemon=True,
+        )
+        self._watch_thread.start()
+
+    def stop_watcher(self) -> None:
+        """Stop the background file watcher cleanly."""
+        self._watch_stop.set()
+        if self._watch_thread is not None and self._watch_thread.is_alive():
+            self._watch_thread.join(timeout=2.0)
+
+    def _watch_loop(self) -> None:
+        watched_proj: str | None = None
+        prev_snap: dict[str, tuple[int, int]] = {}
+        while not self._watch_stop.wait(self.watch_interval):
+            with self.lock:
+                enabled = self.watch_enabled
+                proj = self.active_project
+                last_done = self._last_scan_finished
+            if not enabled or not proj:
+                watched_proj = None
+                prev_snap = {}
+                continue
+            if proj != watched_proj:
+                watched_proj = proj
+                prev_snap = _snapshot_watch_tree(proj)
+                continue
+            if time.monotonic() - last_done < 0.8:
+                prev_snap = _snapshot_watch_tree(proj)
+                continue
+            curr_snap = _snapshot_watch_tree(proj)
+            changed = _diff_snapshots(prev_snap, curr_snap)
+            if not changed:
+                continue
+            # Coalesce rapid multi-file saves briefly before running incremental rescan.
+            if self._watch_stop.wait(min(0.35, self.watch_interval)):
+                break
+            final_snap = _snapshot_watch_tree(proj)
+            changed = _diff_snapshots(prev_snap, final_snap)
+            prev_snap = final_snap
+            if not changed:
+                continue
+            if not self._watch_scan_lock.acquire(blocking=False):
+                continue
+            try:
+                res = self.analyze(proj, include_sca=self.default_include_sca)
+                self.publish_live_event("live_update", {
+                    "project_path": res["project_path"],
+                    "project_name": res["project_name"],
+                    "changed_files": changed[:8],
+                    "changed_count": len(changed),
+                    "duration_ms": res["duration_ms"],
+                    "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S"),
+                    "report": serialize_spa_report(res),
+                })
+            except Exception:
+                pass
+            finally:
+                self._watch_scan_lock.release()
 
     def list_projects(self) -> list[dict[str, Any]]:
         """Return discovered + custom projects annotated with cached scan status."""
@@ -592,6 +756,7 @@ class WorkbenchState:
         with self.lock:
             self.cache[key] = res
             self.active_project = key
+            self._last_scan_finished = time.monotonic()
             if resolved.parent != self.workspace and key not in self.custom_paths:
                 self.custom_paths.append(key)
         return res
@@ -904,6 +1069,24 @@ def _make_handler(state: WorkbenchState, verbose: bool = False) -> type[BaseHTTP
             finally:
                 state.unsubscribe_mcp(q)
 
+        def _handle_sse_live(self) -> None:
+            self._begin_sse()
+            enabled, q = state.subscribe_live()
+            try:
+                if not self._write_sse("watch_state", {"enabled": enabled}):
+                    return
+                while True:
+                    try:
+                        ev_name, payload = q.get(timeout=15.0)
+                    except queue.Empty:
+                        if not self._write_sse_keepalive():
+                            break
+                        continue
+                    if not self._write_sse(ev_name, payload):
+                        break
+            finally:
+                state.unsubscribe_live(q)
+
         def do_GET(self) -> None:
             if not self._check_host():
                 return
@@ -916,6 +1099,7 @@ def _make_handler(state: WorkbenchState, verbose: bool = False) -> type[BaseHTTP
                     "ok": True, "service": "repo-guard-workbench",
                     "version": get_tool_version(), "workspace": str(state.workspace),
                     "spa_enabled": state.has_spa(), "mcp_endpoint": "/mcp",
+                    "watch_enabled": state.watch_enabled,
                 })
                 return
             if route == "/api/projects":
@@ -944,6 +1128,9 @@ def _make_handler(state: WorkbenchState, verbose: bool = False) -> type[BaseHTTP
                 return
             if route == "/api/mcp/events":
                 self._handle_sse_mcp()
+                return
+            if route == "/api/live/events":
+                self._handle_sse_live()
                 return
             if route.startswith("/api/scans/") and route.endswith("/stream"):
                 scan_id = route[len("/api/scans/") : -len("/stream")].strip("/")
@@ -1048,6 +1235,15 @@ def _make_handler(state: WorkbenchState, verbose: bool = False) -> type[BaseHTTP
             if not self._check_mutating_auth():
                 return
             route = urllib.parse.urlsplit(self.path).path
+
+            if route == "/api/watch":
+                body, err = self._read_json_body()
+                if err or not isinstance(body, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": err or "Expected JSON object"})
+                    return
+                val = state.set_watch_enabled(bool(body.get("enabled", True)))
+                self._send_json(HTTPStatus.OK, {"ok": True, "watch_enabled": val})
+                return
 
             if route == "/api/scans":
                 body, err = self._read_json_body()
@@ -1279,13 +1475,18 @@ def create_workbench_server(
     verbose: bool = False,
     spa_dir: Path | None = None,
     auth_token: str | None = None,
+    watch_enabled: bool = True,
+    watch_interval: float = 1.2,
 ) -> tuple[ThreadingHTTPServer, WorkbenchState]:
     """Instantiate a hardened localhost `ThreadingHTTPServer` and `WorkbenchState`."""
     state = WorkbenchState(
         workspace, initial_project=initial_project,
         default_include_sca=include_sca, spa_dir=spa_dir,
-        auth_token=auth_token,
+        auth_token=auth_token, watch_enabled=watch_enabled,
+        watch_interval=watch_interval,
     )
+    if watch_enabled:
+        state.start_watcher()
     handler = _make_handler(state, verbose=verbose)
     server = _HardenedWorkbenchServer((host, int(port)), handler)
     return server, state
@@ -1302,6 +1503,7 @@ def cmd_serve(argv: list[str]) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=18766, help="Bind port (default: 18766)")
     parser.add_argument("--no-sca", action="store_true", help="Disable live OSV.dev CVE checks by default")
+    parser.add_argument("--no-watch", action="store_true", help="Disable background live file watcher auto-rescan")
     parser.add_argument("--token", default=None, help="Explicit session auth token (or REPO_GUARD_TOKEN env)")
     parser.add_argument("--open", dest="open_browser", action="store_true", help="Open dashboard in default browser")
     parser.add_argument("--verbose", action="store_true", help="Log HTTP requests to stderr")
@@ -1315,6 +1517,7 @@ def cmd_serve(argv: list[str]) -> int:
         include_sca=not args.no_sca,
         verbose=args.verbose,
         auth_token=args.token or os.environ.get("REPO_GUARD_TOKEN"),
+        watch_enabled=not args.no_watch,
     )
     actual_port = server.server_address[1]
     url = f"http://{args.host}:{actual_port}/"
@@ -1322,6 +1525,7 @@ def cmd_serve(argv: list[str]) -> int:
     print(f"repo-guard Interactive Workbench ({ui_mode}) running at {url}")
     print(f"  Workspace   : {state.workspace} ({len(state.list_projects())} project(s) discovered)")
     print(f"  MCP HTTP    : {url}mcp (requires Authorization: Bearer <token>)")
+    print(f"  Live Watch  : {'enabled (auto-rescan on file save)' if state.watch_enabled else 'disabled'}")
     print("  Auth Guard  : per-session 256-bit token + Origin/Sec-Fetch-Site CSRF protection")
     print("  Press Ctrl+C to stop.")
     sys.stdout.flush()
@@ -1332,5 +1536,6 @@ def cmd_serve(argv: list[str]) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        state.stop_watcher()
         server.server_close()
     return 0

@@ -34,6 +34,7 @@ py-modules = [
     "agent_runtime",
     "ai_guard",
     "ai_repo_cli",
+    "analysis_cache",
     "baseline",
     "cli_scaffolding",
     "cognitive_complexity",

@@ -10,6 +10,7 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Radio,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -29,6 +30,8 @@ interface TopbarProps {
   onToggleRail: () => void
   isScanning: boolean
   scanStages: ScanStageEvent[]
+  watchEnabled: boolean
+  onToggleWatch: () => void
   mcpEventCount: number
   theme: 'dark' | 'light'
   onToggleTheme: () => void
@@ -64,6 +67,8 @@ export const Topbar: React.FC<TopbarProps> = ({
   onToggleRail,
   isScanning,
   scanStages,
+  watchEnabled,
+  onToggleWatch,
   mcpEventCount,
   theme,
   onToggleTheme,
@@ -184,6 +189,22 @@ export const Topbar: React.FC<TopbarProps> = ({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={onToggleWatch}
+            className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs ui-label transition-colors cursor-pointer ${
+              watchEnabled
+                ? 'text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10'
+                : 'text-zinc-500 hover:bg-zinc-200/60 dark:hover:bg-white/[0.06]'
+            }`}
+            title={watchEnabled ? 'Live Watch ON — auto-rescans when files change (click to pause)' : 'Live Watch paused (click to enable auto-rescan on file save)'}
+            aria-label={watchEnabled ? 'Pause live file watch' : 'Enable live file watch'}
+            aria-pressed={watchEnabled}
+          >
+            <Radio className={`h-3.5 w-3.5 ${watchEnabled ? 'animate-pulse' : 'opacity-60'}`} />
+            <span className="hidden lg:inline">{watchEnabled ? 'Live' : 'Paused'}</span>
+          </button>
+
           <button
             type="button"
             onClick={onRescan}
