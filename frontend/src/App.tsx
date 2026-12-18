@@ -475,7 +475,7 @@ export const App: React.FC = () => {
         run: () => {
           if (!report) return
           navigator.clipboard?.writeText(buildAiFixPlan(report)).catch(() => {})
-          showToast('Copied AI Fix Plan')
+          showToast(`Copied AI Fix Plan (${(report.findings || []).length} issues)`)
         },
       },
       {
@@ -693,7 +693,7 @@ export const App: React.FC = () => {
           onCopyAiPlan={() => {
             if (!report) return
             navigator.clipboard?.writeText(buildAiFixPlan(report)).catch(() => {})
-            showToast('Copied AI Fix Plan')
+            showToast(`Copied AI Fix Plan (${(report.findings || []).length} issues)`)
           }}
           onExportSbom={(fmt) => {
             if (!report) return
@@ -755,7 +755,7 @@ export const App: React.FC = () => {
                   onFilterIssues={openFilterIssues}
                   onCopyAiPlan={() => {
                     navigator.clipboard?.writeText(buildAiFixPlan(report)).catch(() => {})
-                    showToast('Copied AI Fix Plan')
+                    showToast(`Copied AI Fix Plan (${(report.findings || []).length} issues)`)
                   }}
                 />
               )}

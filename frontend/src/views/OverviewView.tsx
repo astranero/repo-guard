@@ -197,10 +197,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               <button
                 type="button"
                 onClick={onCopyAiPlan}
+                title={`Copy complete AI Fix Plan covering all ${findings.length} project issues`}
                 className="inline-flex h-9 items-center gap-1.5 rounded-xl border rg-divider bg-zinc-100/80 dark:bg-zinc-900 px-3.5 text-xs font-semibold text-zinc-800 dark:text-zinc-100 hover:border-indigo-500/40 transition-colors cursor-pointer"
               >
                 <Sparkles className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
-                Copy AI Fix Plan
+                Copy AI Fix Plan ({findings.length})
               </button>
             )}
           </div>

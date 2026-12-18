@@ -1000,11 +1000,24 @@ DASHBOARD_JS = r"""
   });
   document.querySelectorAll("button[data-copy-ai-plan]").forEach(function (btn) {
     btn.addEventListener("click", function () {
-      var items = visibleFindingsJson().slice(0, 25);
-      var plan = "# repo-guard Fix Plan (" + items.length + " priority issues)\n\n" + items.map(function (f, i) {
+      var rank = { high: 4, medium: 3, low: 2, info: 1 };
+      var items = rows.map(function (r) {
+        return {
+          severity: dataOf(r, "severity"), category: dataOf(r, "category"),
+          file: dataOf(r, "file"), line: Number(dataOf(r, "line") || 0),
+          cwe: dataOf(r, "cwe"), owasp: dataOf(r, "owasp"),
+          message: dataOf(r, "message"), remediation: dataOf(r, "remediation")
+        };
+      }).sort(function (a, b) {
+        var sd = (rank[b.severity] || 0) - (rank[a.severity] || 0);
+        if (sd !== 0) { return sd; }
+        var fd = (a.file || "").localeCompare(b.file || "");
+        return fd !== 0 ? fd : (a.line || 0) - (b.line || 0);
+      });
+      var plan = "# repo-guard Complete Fix Plan (" + items.length + " issues)\n\n" + items.map(function (f, i) {
         return (i + 1) + ". [" + f.severity.toUpperCase() + "] `" + f.file + (f.line ? ":" + f.line : "") + "` (" + f.category + (f.cwe ? " / " + f.cwe : "") + ") — " + f.message + (f.remediation ? "\n   Fix: " + f.remediation : "");
       }).join("\n");
-      copyText(plan, btn, "Copied AI fix plan (" + items.length + " items).");
+      copyText(plan, btn, "Copied AI fix plan (" + items.length + " issues).");
     });
   });
   document.querySelectorAll("[data-jump-severity]").forEach(function (elBtn) {

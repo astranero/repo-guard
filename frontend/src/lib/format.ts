@@ -390,16 +390,66 @@ export function buildAiFixPrompt(f: Finding): string {
 }
 
 export function buildAiFixPlan(report: SpaReport): string {
-  const top = [...(report.findings || [])]
-    .sort((a, b) => (SEVERITY_RANK[b.severity] || 0) - (SEVERITY_RANK[a.severity] || 0))
-    .slice(0, 25)
-  const lines = top.map((f, idx) => {
-    const loc = f.line > 0 ? `${f.file}:${f.line}` : f.file
-    return `${idx + 1}. [${f.severity.toUpperCase()}] \`${loc}\` (${f.category}${f.cwe ? ` / ${f.cwe}` : ''}) — ${f.message}${
-      f.remediation ? `\n   Fix: ${f.remediation}` : ''
-    }`
+  const all = [...(report.findings || [])].sort((a, b) => {
+    const sevDiff = (SEVERITY_RANK[b.severity] || 0) - (SEVERITY_RANK[a.severity] || 0)
+    if (sevDiff !== 0) return sevDiff
+    const fileDiff = (a.file || '').localeCompare(b.file || '')
+    if (fileDiff !== 0) return fileDiff
+    return (a.line || 0) - (b.line || 0)
   })
-  return `# repo-guard Fix Plan for ${report.project_name} (${top.length} priority issues)\n\n${lines.join('\n')}`
+
+  const sevCounts = { high: 0, medium: 0, low: 0, info: 0 }
+  const files = new Set<string>()
+  for (const f of all) {
+    const k = (f.severity || 'low').toLowerCase() as keyof typeof sevCounts
+    if (k in sevCounts) sevCounts[k] += 1
+    if (f.file) files.add(f.file)
+  }
+
+  const lines = all.map((f, idx) => {
+    const loc = f.line > 0 ? `${f.file}:${f.line}` : f.file || '(project)'
+    const tags = [f.category, f.cwe, f.owasp, f.rule_id].filter(Boolean).join(' / ')
+    const fixLine = f.remediation ? `\n   Fix: ${f.remediation}` : ''
+    return `${idx + 1}. [${f.severity.toUpperCase()}] \`${loc}\` (${tags}) — ${f.message}${fixLine}`
+  })
+
+  const scoreParts = [
+    report.scores?.quality != null ? `Quality ${Math.round(report.scores.quality)}` : '',
+    report.scores?.security != null ? `Security ${Math.round(report.scores.security)}` : '',
+    report.scores?.drift != null ? `Architecture ${Math.round(report.scores.drift)}` : '',
+    report.scores?.sbom != null ? `Supply Chain ${Math.round(report.scores.sbom)}` : '',
+  ].filter(Boolean)
+
+  const header = [
+    `# repo-guard Complete Fix Plan — ${report.project_name}`,
+    `- Project Path: \`${report.project_path}\``,
+    `- Scores: ${scoreParts.join(' · ') || 'N/A'} | Release Gate: ${report.passed ? 'PASSED' : 'BLOCKED'}`,
+    `- Total Issues: ${all.length} across ${files.size} file(s) (${sevCounts.high} high, ${sevCounts.medium} medium, ${sevCounts.low} low, ${sevCounts.info} info)`,
+    '',
+    'Instructions: Resolve every issue below in priority order (HIGH blockers first, then MEDIUM, LOW, INFO). Keep behavior safe, preserve existing tests, add regression tests for security/bug fixes, and re-run `repo-guard check` to verify.',
+  ]
+
+  const sections: string[] = [
+    header.join('\n'),
+    all.length ? `## All Project Issues (${all.length})\n\n${lines.join('\n')}` : '## All Project Issues (0)\n\nNo active code findings.',
+  ]
+
+  // Append any SBOM vulnerabilities not already represented as dependency findings
+  const findingText = all.map((f) => `${f.message} ${f.file}`).join('\n').toLowerCase()
+  const extraVulns = (report.sbom?.vulnerabilities || []).filter((v) => {
+    const id = ((v.aliases && v.aliases[0]) || (v.ids && v.ids[0]) || '').toLowerCase()
+    return id && !findingText.includes(id)
+  })
+  if (extraVulns.length > 0) {
+    const vulnLines = extraVulns.map((v, idx) => {
+      const id = (v.aliases && v.aliases[0]) || (v.ids && v.ids[0]) || 'ADVISORY'
+      const fix = v.fixed_version ? `Upgrade to ${v.fixed_version}` : 'Review advisory and upgrade/mitigate'
+      return `${idx + 1}. [${(v.severity || 'medium').toUpperCase()}] \`${v.name}@${v.version}\` (${v.ecosystem} · ${id}${v.kev ? ' · CISA KEV' : ''}) — ${v.summary || id}\n   Fix: ${fix}`
+    })
+    sections.push(`## Additional Dependency Advisories (${extraVulns.length})\n\n${vulnLines.join('\n')}`)
+  }
+
+  return sections.join('\n\n')
 }
 
 function downloadBlob(text: string, filename: string, mime: string): void {
