@@ -31,7 +31,7 @@ _PLACEHOLDER_MARKERS = (
 
 # High-confidence provider secret signatures (minimal false-positive rate).
 _PROVIDER_SECRET_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
-    ("AWS Access Key ID", "CWE-798", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("AWS Access Key ID", "CWE-798", re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b")),
     ("GitHub Token", "CWE-798", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})\b")),
     ("OpenAI / Anthropic API Key", "CWE-798", re.compile(r"\b(?:sk-proj-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,})\b")),
     ("Google API Key", "CWE-798", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
@@ -455,7 +455,7 @@ def _check_python_crypto_tls_and_fs(
         return ("medium", "Insecure temporary file creation via tempfile.mktemp() [CWE-377]", 0.95)
     if dotted == "os.chmod" and len(call.args) >= 2 and isinstance(call.args[1], ast.Constant) and call.args[1].value in (0o777, 0o666):
         return ("high", f"World-writable file permissions ({oct(call.args[1].value)}) in os.chmod() [CWE-732]", 0.92)
-    if attr == "extractall" and "filter" not in kwargs and "tar" in dotted.lower():
+    if attr == "extractall" and "filter" not in kwargs and any(tok in dotted.lower() for tok in ("tar", "tf", "archive")):
         return ("medium", "Tarfile extractall() without filter='data' — Zip Slip path traversal risk [CWE-22]", 0.85)
     if dotted.endswith("XMLParser") and _is_bool_const(kwargs.get("resolve_entities"), True):
         return ("high", "XXE vulnerability: XMLParser with resolve_entities=True [CWE-611]", 0.95)

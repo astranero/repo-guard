@@ -125,7 +125,7 @@ Run the bundled benchmarks:
 ```bash
 python3 benchmark/run_benchmark.py                    # paired CWE security suite (7/7 CWEs, 1.00 F1)
 python3 benchmark/run_maintainability_benchmark.py    # 36-case maintainability suite (1.00 F1)
-python3 benchmark/run_external_benchmark.py           # 56-case multi-file taint + CredData secrets + OWASP 2025 suite (1.00 F1, 0.00 FPR)
+python3 benchmark/run_external_benchmark.py           # 100-case multi-file taint + CredData secrets + OWASP/AI Guard suite (1.00 F1, 0.00 FPR)
 ```
 
 ## Architecture

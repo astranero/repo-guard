@@ -220,7 +220,7 @@ def main() -> int:
     print("Baseline: verifying the suite passes UNMUTATED first...")
     base = Path(tempfile.mkdtemp()) / "repo"
     shutil.copytree(REPO, base, ignore=shutil.ignore_patterns(
-        '.git', '__pycache__', '*.pyc', '.pytest_cache', 'research', 'venv', '.venv'))
+        '.git', '__pycache__', '*.pyc', '.pytest_cache', 'research', 'venv', '.venv', 'node_modules'))
     if not run_suite(base):
         print("ABORT: suite does not pass on unmutated copy — fix that first.")
         return 2

@@ -451,22 +451,27 @@ def _summarize_js_file(
                 line=start_line,
                 params=raw_params,
             )
-            # Check param -> sink patterns in JS/TS body
+            # Check param -> sink patterns in JS/TS body (tracking local variable aliases)
             for p_idx, pname in enumerate(raw_params):
                 if not pname or len(pname) < 2:
                     continue
-                pesc = re.escape(pname)
+                tracked = [pname]
                 for l_off, bl in enumerate(body_lines):
                     lineno = start_line + l_off
-                    if re.search(rf"\b(?:exec|execSync|spawnSync)\s*\([^)]*\b{pesc}\b", bl):
+                    pat_any = "|".join(re.escape(t) for t in tracked)
+                    am = re.search(rf"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*[^;]*\b(?:{pat_any})\b", bl)
+                    if am and am.group(1) not in tracked:
+                        tracked.append(am.group(1))
+                        pat_any = "|".join(re.escape(t) for t in tracked)
+                    if re.search(rf"\b(?:exec|execSync|spawnSync)\s*\([^)]*\b(?:{pat_any})\b", bl):
                         summary.param_to_sink.setdefault(p_idx, ("cmd", lineno))
-                    elif re.search(rf"\.(?:query|execute)\s*\([^)]*(?:\+|`[^`]*\$\{{)[^)]*\b{pesc}\b", bl):
+                    elif re.search(rf"\.(?:query|execute)\s*\([^)]*(?:\+|`[^`]*\$\{{)[^)]*\b(?:{pat_any})\b", bl):
                         summary.param_to_sink.setdefault(p_idx, ("sql", lineno))
-                    elif re.search(rf"\.innerHTML\s*=\s*[^;]*\b{pesc}\b", bl):
+                    elif re.search(rf"\.innerHTML\s*=\s*[^;]*\b(?:{pat_any})\b", bl):
                         summary.param_to_sink.setdefault(p_idx, ("xss", lineno))
-                    elif re.search(rf"\bfetch\s*\([^)]*\b{pesc}\b", bl):
+                    elif re.search(rf"\bfetch\s*\([^)]*\b(?:{pat_any})\b", bl):
                         summary.param_to_sink.setdefault(p_idx, ("ssrf", lineno))
-                    elif re.search(rf"\bfs\.readFile(?:Sync)?\s*\([^)]*\b{pesc}\b", bl):
+                    elif re.search(rf"\bfs\.readFile(?:Sync)?\s*\([^)]*\b(?:{pat_any})\b", bl):
                         summary.param_to_sink.setdefault(p_idx, ("path", lineno))
             # Check calls passing tainted sources (`req.query...`) to imported helpers
             tainted_js_vars: dict[str, str] = {}

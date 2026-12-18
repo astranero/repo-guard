@@ -64,6 +64,7 @@ for _tok in _BPE_VOCAB:
     _BPE_BY_FIRST.setdefault(_tok[0], []).append(_tok)
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_ISO_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$")
 _PURE_HEX_RE = re.compile(r"^[0-9a-fA-F]{32,128}$")
 _PATH_LIKE_RE = re.compile(r"^(?:\.?/|[A-Za-z]:\\|https?://|pkg:|urn:)")
 _BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/=])([A-Za-z0-9+/]{24,}={0,2})(?![A-Za-z0-9+/=])")
@@ -111,7 +112,7 @@ def bpe_token_efficiency(text: str) -> float:
 def is_likely_high_randomness_secret(value: str) -> bool:
     """Classify a candidate string using Betterleaks-calibrated BPE Token Efficiency."""
     s = value.strip()
-    if len(s) < 12 or " " in s or _UUID_RE.match(s) or _PATH_LIKE_RE.match(s):
+    if len(s) < 12 or " " in s or _UUID_RE.match(s) or _ISO_TS_RE.match(s) or _PATH_LIKE_RE.match(s):
         return False
     # Ignore pure lowercase hex digests unless explicitly labeled as a secret elsewhere.
     if _PURE_HEX_RE.match(s) and s == s.lower():
