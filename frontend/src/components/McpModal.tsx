@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { Activity, Check, Copy, Cpu, Terminal, Wrench, X } from 'lucide-react'
 import type { McpInfo, McpLiveEvent } from '../types'
+import { getSessionToken } from '../lib/api'
 
 interface McpModalProps {
   open: boolean
@@ -48,8 +49,19 @@ export const McpModal: React.FC<McpModalProps> = ({ open, info, liveEvents, onCl
     },
     http: {
       label: 'Streamable HTTP',
-      hint: 'Live JSON-RPC 2.0 endpoint hosted directly by this workbench',
-      code: JSON.stringify({ mcpServers: { 'repo-guard-live': { url: httpUrl } } }, null, 2),
+      hint: 'Authenticated JSON-RPC 2.0 endpoint hosted directly by this workbench (256-bit session bearer token)',
+      code: JSON.stringify(
+        {
+          mcpServers: {
+            'repo-guard-live': {
+              url: httpUrl,
+              headers: { Authorization: `Bearer ${getSessionToken() || '<session-token>'}` },
+            },
+          },
+        },
+        null,
+        2
+      ),
     },
   }
 

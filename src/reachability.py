@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -257,13 +259,16 @@ def classify_component_reachability(
 
 
 def _cache_dir() -> Path:
-    """Return local cache directory for 24h KEV/EPSS feeds."""
+    """Return local user-scoped cache directory for 24h KEV/EPSS feeds."""
     d = Path.home() / ".cache" / "repo-guard"
     try:
         d.mkdir(parents=True, exist_ok=True)
+        return d
     except OSError:
-        return Path("/tmp")
-    return d
+        uid = getattr(os, "getuid", lambda: "user")()
+        fallback = Path(tempfile.gettempdir()) / f"repo-guard-{uid}"
+        fallback.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return fallback
 
 
 def fetch_kev_set(*, allow_network: bool = True) -> set[str]:

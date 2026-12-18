@@ -17,9 +17,12 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hmac
 import json
 import mimetypes
+import os
 import queue
+import secrets
 import sys
 import threading
 import time
@@ -393,10 +396,12 @@ class WorkbenchState:
         initial_project: Path | str | None = None,
         default_include_sca: bool = True,
         spa_dir: Path | None = None,
+        auth_token: str | None = None,
     ) -> None:
         self.workspace = Path(workspace).expanduser().resolve()
         self.default_include_sca = default_include_sca
         self.spa_dir = spa_dir if spa_dir is not None else _resolve_default_spa_dir()
+        self.auth_token = (auth_token or "").strip() or secrets.token_urlsafe(32)
         self.lock = threading.Lock()
         self.cache: dict[str, dict[str, Any]] = {}
         self.custom_paths: list[str] = []
@@ -716,6 +721,25 @@ def _is_local_host_header(host: str) -> bool:
     return not clean or any(clean == p or clean.startswith(p + ":") for p in _ALLOWED_HOST_PREFIXES)
 
 
+def _is_local_origin(origin: str) -> bool:
+    """Accept only localhost HTTP(S) origins on mutating requests."""
+    clean = (origin or "").strip()
+    if not clean:
+        return True
+    parsed = urllib.parse.urlsplit(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    return _is_local_host_header(parsed.netloc)
+
+
+def _inject_auth_meta(html_text: str, token: str) -> str:
+    """Inject the per-session auth token meta tag into served HTML."""
+    meta = f'<meta name="rg-auth-token" content="{token}" />'
+    if "</head>" in html_text:
+        return html_text.replace("</head>", f"  {meta}\n  </head>", 1)
+    return meta + "\n" + html_text
+
+
 def _serve_spa_asset(spa_dir: Path, rel_path: str) -> tuple[bytes, str] | None:
     """Safely load a compiled SPA asset inside `spa_dir`, rejecting traversal."""
     root = spa_dir.resolve()
@@ -751,6 +775,9 @@ def _make_handler(state: WorkbenchState, verbose: bool = False) -> type[BaseHTTP
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", cache)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(body)
 
@@ -801,6 +828,30 @@ def _make_handler(state: WorkbenchState, verbose: bool = False) -> type[BaseHTTP
         def _check_host(self) -> bool:
             if not _is_local_host_header(self.headers.get("Host", "")):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden host header"})
+                return False
+            return True
+
+        def _extract_auth_token(self) -> str:
+            tok = (self.headers.get("X-RG-Token") or "").strip()
+            if tok:
+                return tok
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                return auth[7:].strip()
+            return ""
+
+        def _check_mutating_auth(self) -> bool:
+            origin = self.headers.get("Origin") or ""
+            if origin and not _is_local_origin(origin):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden cross-origin request"})
+                return False
+            fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if fetch_site and fetch_site not in ("same-origin", "none"):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden cross-site request"})
+                return False
+            provided = self._extract_auth_token()
+            if not provided or not hmac.compare_digest(provided, state.auth_token):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Missing or invalid session auth token"})
                 return False
             return True
 
@@ -970,13 +1021,17 @@ def _make_handler(state: WorkbenchState, verbose: bool = False) -> type[BaseHTTP
                 return
             if route in ("/", "/index.html", "/corvid-health-sota.html"):
                 if state.has_spa():
-                    index_bytes = (state.spa_dir / "index.html").read_bytes()
+                    index_html = (state.spa_dir / "index.html").read_text(encoding="utf-8")
+                    index_bytes = _inject_auth_meta(index_html, state.auth_token).encode("utf-8")
                     self._send_bytes(HTTPStatus.OK, index_bytes, "text/html; charset=utf-8")
                     return
                 req_proj = (qs.get("project") or [None])[0]
                 host_hdr = self.headers.get("Host") or "127.0.0.1"
                 try:
-                    html_doc = state.render_html(req_proj, base_url=f"http://{host_hdr}")
+                    html_doc = _inject_auth_meta(
+                        state.render_html(req_proj, base_url=f"http://{host_hdr}"),
+                        state.auth_token,
+                    )
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
@@ -989,6 +1044,8 @@ def _make_handler(state: WorkbenchState, verbose: bool = False) -> type[BaseHTTP
 
         def do_POST(self) -> None:
             if not self._check_host():
+                return
+            if not self._check_mutating_auth():
                 return
             route = urllib.parse.urlsplit(self.path).path
 
@@ -1221,11 +1278,13 @@ def create_workbench_server(
     include_sca: bool = True,
     verbose: bool = False,
     spa_dir: Path | None = None,
+    auth_token: str | None = None,
 ) -> tuple[ThreadingHTTPServer, WorkbenchState]:
     """Instantiate a hardened localhost `ThreadingHTTPServer` and `WorkbenchState`."""
     state = WorkbenchState(
         workspace, initial_project=initial_project,
         default_include_sca=include_sca, spa_dir=spa_dir,
+        auth_token=auth_token,
     )
     handler = _make_handler(state, verbose=verbose)
     server = _HardenedWorkbenchServer((host, int(port)), handler)
@@ -1243,6 +1302,7 @@ def cmd_serve(argv: list[str]) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=18766, help="Bind port (default: 18766)")
     parser.add_argument("--no-sca", action="store_true", help="Disable live OSV.dev CVE checks by default")
+    parser.add_argument("--token", default=None, help="Explicit session auth token (or REPO_GUARD_TOKEN env)")
     parser.add_argument("--open", dest="open_browser", action="store_true", help="Open dashboard in default browser")
     parser.add_argument("--verbose", action="store_true", help="Log HTTP requests to stderr")
     args = parser.parse_args(argv)
@@ -1254,13 +1314,15 @@ def cmd_serve(argv: list[str]) -> int:
         port=args.port,
         include_sca=not args.no_sca,
         verbose=args.verbose,
+        auth_token=args.token or os.environ.get("REPO_GUARD_TOKEN"),
     )
     actual_port = server.server_address[1]
     url = f"http://{args.host}:{actual_port}/"
     ui_mode = "React SPA" if state.has_spa() else "Fallback HTML"
     print(f"repo-guard Interactive Workbench ({ui_mode}) running at {url}")
     print(f"  Workspace   : {state.workspace} ({len(state.list_projects())} project(s) discovered)")
-    print(f"  MCP HTTP    : {url}mcp")
+    print(f"  MCP HTTP    : {url}mcp (requires Authorization: Bearer <token>)")
+    print("  Auth Guard  : per-session 256-bit token + Origin/Sec-Fetch-Site CSRF protection")
     print("  Press Ctrl+C to stop.")
     sys.stdout.flush()
     if args.open_browser:

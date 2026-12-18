@@ -10,7 +10,9 @@ requires-python = ">=3.11"
 dependencies = [
     "libcst>=1.0.0",
     "tree-sitter>=0.21",
-    "tree-sitter-language-pack>=1.0",
+    # Pin <=1.13.7: newer releases download grammars over HTTPS at runtime
+    # and 2.x removed `get_parser`, breaking air-gapped offline analysis.
+    "tree-sitter-language-pack>=1.0,<=1.13.7",
 ]
 
 [project.optional-dependencies]

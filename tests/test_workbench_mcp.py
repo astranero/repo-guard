@@ -115,27 +115,50 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
 
     def test_live_workbench_http_api_project_switch_and_streamable_mcp(self):
         ws = _make_workspace()
-        server, _ = dashboard_server.create_workbench_server(
+        server, state = dashboard_server.create_workbench_server(
             ws, initial_project=ws / "alpha-py", host="127.0.0.1", port=0, include_sca=False,
         )
         port = server.server_address[1]
+        auth_headers = {"Content-Type": "application/json", "X-RG-Token": state.auth_token}
+        bearer_headers = {"Content-Type": "application/json", "Authorization": f"Bearer {state.auth_token}"}
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             base = f"http://127.0.0.1:{port}"
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            # GET /api/health confirms SPA is enabled
+            # GET /api/health confirms SPA is enabled and defensive headers are set
             with opener.open(f"{base}/api/health", timeout=10) as resp:
                 self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(resp.headers.get("X-Frame-Options"), "SAMEORIGIN")
+                self.assertEqual(resp.headers.get("Referrer-Policy"), "no-referrer")
                 health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
                 self.assertTrue(health["spa_enabled"])
                 self.assertEqual(health["mcp_endpoint"], "/mcp")
 
-            # GET / renders the React SPA shell immediately
+            # GET / renders the React SPA shell with injected per-session auth token meta
             with opener.open(f"{base}/", timeout=10) as resp:
                 html_doc = resp.read().decode("utf-8")
                 self.assertIn('<div id="root"></div>', html_doc)
+                self.assertIn(f'<meta name="rg-auth-token" content="{state.auth_token}" />', html_doc)
+
+            # Mutating POST endpoints reject missing token, wrong token, cross-origin, and cross-site
+            for bad_headers in (
+                {"Content-Type": "application/json"},
+                {"Content-Type": "application/json", "X-RG-Token": "wrong-token"},
+                {**auth_headers, "Origin": "https://evil.example"},
+                {**auth_headers, "Sec-Fetch-Site": "cross-site"},
+            ):
+                blocked = urllib.request.Request(
+                    f"{base}/api/analyze",
+                    data=json.dumps({"path": str(ws / "beta-vuln"), "include_sca": False}).encode("utf-8"),
+                    headers=bad_headers,
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as auth_err:
+                    opener.open(blocked, timeout=5)
+                self.assertEqual(auth_err.exception.code, 403)
 
             # GET /api/report returns full structured analysis for alpha-py
             with opener.open(f"{base}/api/report", timeout=20) as resp:
@@ -163,7 +186,7 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
             req = urllib.request.Request(
                 f"{base}/api/analyze",
                 data=json.dumps({"path": str(ws / "beta-vuln"), "include_sca": False}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=auth_headers,
                 method="POST",
             )
             with opener.open(req, timeout=20) as resp:
@@ -181,11 +204,11 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
                 self.assertTrue(by_name["beta-vuln"]["scanned"])
                 self.assertTrue(by_name["beta-vuln"]["active"])
 
-            # POST /mcp serves Streamable HTTP JSON-RPC 2.0
+            # POST /mcp serves Streamable HTTP JSON-RPC 2.0 (authenticated via Bearer token)
             mcp_req = urllib.request.Request(
                 f"{base}/mcp",
                 data=json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/list"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=bearer_headers,
                 method="POST",
             )
             with opener.open(mcp_req, timeout=10) as resp:
@@ -213,7 +236,7 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
                     "project": str(ws / "beta-vuln"),
                     "finding": {"file": "vuln.py", "line": 2, "category": "security", "message": "Dangerous eval()"},
                 }).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=auth_headers,
                 method="POST",
             )
             with opener.open(prev_req, timeout=10) as resp:
@@ -228,7 +251,7 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
                     "project": str(ws / "beta-vuln"), "file": "vuln.py",
                     "new_text": prev["new_text"], "expected_sha256": "deadbeef",
                 }).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=auth_headers,
                 method="POST",
             )
             with self.assertRaises(urllib.error.HTTPError) as cctx:
@@ -241,7 +264,7 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
                     "project": str(ws / "beta-vuln"), "file": "vuln.py",
                     "new_text": prev["new_text"], "expected_sha256": prev["file_sha256"],
                 }).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=auth_headers,
                 method="POST",
             )
             with opener.open(apply_req, timeout=10) as resp:
@@ -252,7 +275,7 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
             rev_req = urllib.request.Request(
                 f"{base}/api/autofix/revert",
                 data=json.dumps({"revert_id": applied["revert_id"]}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=auth_headers,
                 method="POST",
             )
             with opener.open(rev_req, timeout=10) as resp:
@@ -267,7 +290,7 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
                     "findings": [{"file": "vuln.py", "line": 2, "category": "security", "rule_id": "repo-guard/test", "message": "eval"}],
                     "reason": "False positive",
                 }).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=auth_headers,
                 method="POST",
             )
             with opener.open(tr_req, timeout=10) as resp:
@@ -283,7 +306,7 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
                     "justification": "vulnerable_code_not_in_execute_path",
                     "impact_statement": "Not called by app.",
                 }).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=auth_headers,
                 method="POST",
             )
             with opener.open(vex_req, timeout=10) as resp:
@@ -295,7 +318,7 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
             scan_req = urllib.request.Request(
                 f"{base}/api/scans",
                 data=json.dumps({"path": str(ws / "alpha-py"), "include_sca": False}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=auth_headers,
                 method="POST",
             )
             with opener.open(scan_req, timeout=10) as resp:

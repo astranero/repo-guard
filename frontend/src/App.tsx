@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CheckCircle2, Loader2, ShieldAlert, Undo2 } from 'lucide-react'
+import { authJsonHeaders } from './lib/api'
 import type {
   EditorScheme,
   Finding,
@@ -230,7 +231,7 @@ export const App: React.FC = () => {
       try {
         const startRes = await fetch('/api/scans', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authJsonHeaders(),
           body: JSON.stringify({ path, ...opts }),
         })
         const startData = await startRes.json()
@@ -325,7 +326,7 @@ export const App: React.FC = () => {
       if (!report || !items.length) return
       const res = await fetch('/api/triage/action', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authJsonHeaders(),
         body: JSON.stringify({
           project: report.project_path,
           action,
@@ -350,7 +351,7 @@ export const App: React.FC = () => {
         undo: async () => {
           const uRes = await fetch('/api/triage/action', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: authJsonHeaders(),
             body: JSON.stringify({ project: report.project_path, action: 'unmute', findings: items }),
           })
           if (uRes.ok) {
@@ -748,7 +749,7 @@ export const App: React.FC = () => {
                         undo: async () => {
                           await fetch('/api/autofix/revert', {
                             method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
+                            headers: authJsonHeaders(),
                             body: JSON.stringify({ revert_id: revertId }),
                           })
                           showToast(`Reverted ${file}`)

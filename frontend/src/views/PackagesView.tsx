@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import type { EditorScheme, ReachabilityDag, SbomVuln, SpaReport } from '../types'
 import { buildEditorUrl, plainReachability } from '../lib/format'
+import { authJsonHeaders } from '../lib/api'
 import { ScoreRing } from '../components/ScoreRing'
 
 interface PackagesViewProps {
@@ -125,7 +126,7 @@ export const PackagesView: React.FC<PackagesViewProps> = ({
     try {
       const res = await fetch('/api/vex/statement', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authJsonHeaders(),
         body: JSON.stringify({
           project: report.project_path,
           cve_id: vexTarget.cveId,

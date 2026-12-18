@@ -1138,9 +1138,12 @@ DASHBOARD_JS = r"""
     setProjStatus("Analyzing " + (label || clean) + "… running quality, security, AI guard, git forensics & SBOM", false, true);
     if (projAnalyzeBtn) { projAnalyzeBtn.disabled = true; }
     if (rescanBtn) { rescanBtn.disabled = true; }
+    var rgTokEl = document.querySelector('meta[name="rg-auth-token"]');
+    var rgHeaders = { "Content-Type": "application/json" };
+    if (rgTokEl && rgTokEl.content) { rgHeaders["X-RG-Token"] = rgTokEl.content; }
     fetch("/api/analyze", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: rgHeaders,
       body: JSON.stringify(payload)
     })
       .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })

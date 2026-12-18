@@ -23,6 +23,7 @@ import {
 } from 'lucide-react'
 import type { AutofixPreview, CodeLine, EditorScheme, FileContext, Finding } from '../types'
 import { buildAiFixPrompt, buildEditorUrl, parseFinding, tokenizeCodeLine } from '../lib/format'
+import { authJsonHeaders } from '../lib/api'
 
 interface FindingInspectorProps {
   finding: Finding | null
@@ -159,7 +160,7 @@ export const FindingInspector: React.FC<FindingInspectorProps> = ({
     try {
       const res = await fetch('/api/autofix/preview', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authJsonHeaders(),
         body: JSON.stringify({ project: projectPath, finding }),
       })
       const data = (await res.json()) as AutofixPreview
@@ -177,7 +178,7 @@ export const FindingInspector: React.FC<FindingInspectorProps> = ({
     try {
       const res = await fetch('/api/autofix/apply', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authJsonHeaders(),
         body: JSON.stringify({
           project: projectPath,
           file: preview.file,
@@ -206,7 +207,7 @@ export const FindingInspector: React.FC<FindingInspectorProps> = ({
     if (!appliedInfo) return
     const res = await fetch('/api/autofix/revert', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authJsonHeaders(),
       body: JSON.stringify({ revert_id: appliedInfo.revertId }),
     })
     if (res.ok) {
