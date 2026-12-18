@@ -1,0 +1,376 @@
+export type Severity = 'high' | 'medium' | 'low' | 'info'
+
+export type TabId = 'portfolio' | 'overview' | 'issues' | 'codebase' | 'security' | 'packages'
+
+export type ScopeMode = 'branch' | 'full'
+
+export type ShortcutMode = 'enabled' | 'alt' | 'off'
+
+export type EditorScheme = 'vscode' | 'cursor' | 'zed' | 'windsurf' | 'pycharm' | 'webstorm'
+
+export interface CodeLine {
+  line: number
+  text: string
+  focus?: boolean
+}
+
+export interface Finding {
+  fingerprint?: string
+  severity: Severity
+  category: string
+  file: string
+  line: number
+  message: string
+  cwe?: string
+  owasp?: string
+  rule_id?: string
+  remediation?: string
+  confidence?: number
+  snippet?: CodeLine[]
+  related_locations?: Array<{ file: string; line: number; message?: string }>
+}
+
+export interface Scores {
+  quality?: number | null
+  security?: number | null
+  drift?: number | null
+  structure?: number | null
+  sbom?: number | null
+}
+
+export interface GateInfo {
+  passed: boolean
+  threshold: number
+  reasons: string[]
+}
+
+export interface TechDebt {
+  ratio_percent?: number
+  rating?: string
+  remediation_minutes?: number
+}
+
+export interface Metrics {
+  files?: number
+  code_lines?: number
+  maintainability_index?: number
+  mi_band?: string
+  worst_file?: string
+  worst_file_mi?: number
+  technical_debt?: TechDebt
+}
+
+export interface SbomHash {
+  alg: string
+  content: string
+}
+
+export interface SbomComponent {
+  ecosystem: string
+  name: string
+  version: string
+  purl: string
+  manifest: string
+  direct?: boolean
+  dev?: boolean
+  reachability?: string
+  licenses?: string[]
+  hashes?: SbomHash[]
+}
+
+export interface SsvcInfo {
+  tier?: string
+  decision?: string
+  tone?: string
+}
+
+export interface SbomVuln {
+  ecosystem: string
+  name: string
+  version: string
+  purl?: string
+  severity: Severity
+  ids?: string[]
+  aliases?: string[]
+  summary?: string
+  fixed_version?: string
+  cvss_score?: number | null
+  epss?: number | null
+  kev?: boolean
+  reachability?: string
+  ssvc?: SsvcInfo
+}
+
+export interface SbomQuality {
+  score?: number
+  grade?: string
+  total_components?: number
+  hashed_components?: number
+  breakdown?: Record<string, number>
+}
+
+export interface SbomSummary {
+  project_name?: string
+  project_version?: string
+  manifests?: string[]
+  ecosystems?: Record<string, number>
+  components?: SbomComponent[]
+  vulnerabilities?: SbomVuln[]
+  phantom_imports?: string[]
+  quality?: SbomQuality
+}
+
+export interface AiGuardMeta {
+  enabled?: boolean
+  ai_rule_files_checked?: number
+  mcp_servers_checked?: number
+  agent_hooks_checked?: number
+  unicode_files_checked?: number
+}
+
+export interface ForensicHotspot {
+  file: string
+  loc: number
+  commits: number
+  hotspot_risk: number
+}
+
+export interface ChangeCoupling {
+  file_a: string
+  file_b: string
+  shared_commits: number
+  coupling_pct: number
+}
+
+export interface BusFactorRisk {
+  file: string
+  commits: number
+  ownership_pct: number
+}
+
+export interface Forensics {
+  available?: boolean
+  window_days?: number
+  commits_analyzed?: number
+  ai_attributed_commits?: number
+  rapid_churn_files?: number
+  hotspots?: ForensicHotspot[]
+  change_coupling?: ChangeCoupling[]
+  bus_factor_risks?: BusFactorRisk[]
+}
+
+export interface GitDiffScope {
+  ok?: boolean
+  available?: boolean
+  branch?: string
+  dirty?: boolean
+  base?: string
+  changed_files?: Record<string, Array<[number, number]>>
+  total_changed_files?: number
+}
+
+export interface NoisyRuleStat {
+  rule_id: string
+  dismissed: number
+  total_seen: number
+  mute_rate_pct: number
+}
+
+export interface RuleFeedback {
+  total_dismissals: number
+  by_rule?: Record<string, number>
+  noisy_rules: NoisyRuleStat[]
+}
+
+export interface SavedVexStatement {
+  vulnerability?: { name?: string }
+  products?: Array<{ '@id'?: string }>
+  status: string
+  justification?: string
+  impact_statement?: string
+  action_statement?: string
+  timestamp?: string
+  x_repo_guard_horizon?: { valid_until?: string; reachability_proof?: string }
+}
+
+export interface SpaReport {
+  ok: boolean
+  tool: string
+  tool_version: string
+  project_name: string
+  project_path: string
+  passed: boolean
+  scores: Scores
+  gate: GateInfo
+  metrics: Metrics
+  metadata: {
+    diff_range?: string | null
+    baselined?: number
+    snoozed_or_muted?: number
+    threshold?: number
+    sca_skipped?: boolean
+    semgrep_skipped?: boolean
+  }
+  sbom: SbomSummary
+  ai_guard: AiGuardMeta
+  forensics: Forensics
+  history: Array<Record<string, number | string>>
+  baselined: number
+  findings: Finding[]
+  total_findings: number
+  severity_counts: Record<Severity, number>
+  git_diff?: GitDiffScope
+  rule_feedback?: RuleFeedback
+  saved_vex?: Record<string, SavedVexStatement>
+  duration_ms: number
+  scanned_at: string
+  mcp_endpoint: string
+}
+
+export interface ProjectSummary {
+  name: string
+  path: string
+  tags: string[]
+  has_code_markers: boolean
+  active: boolean
+  scanned: boolean
+  custom?: boolean
+  passed?: boolean
+  scores?: Scores
+  quality_display?: string
+  total_findings?: number
+  severity_counts?: Record<Severity, number>
+  scanned_at?: string
+  duration_ms?: number
+}
+
+export interface PortfolioRepo extends ProjectSummary {
+  branch: string
+  dirty: boolean
+  changed_files: number
+  sparkline: number[]
+  kev_or_high_cves: number
+  total_cves: number
+  ai_churn_pct: number | null
+  cra_ready: boolean
+  sbom_grade: string
+}
+
+export interface PortfolioSnapshot {
+  ok: boolean
+  workspace: string
+  summary: {
+    total_repos: number
+    failing_gates: number
+    fleet_kev_or_high: number
+    dirty_repos: number
+    unscanned_or_stale: number
+  }
+  repos: PortfolioRepo[]
+}
+
+export interface FileContext {
+  ok: boolean
+  file: string
+  language: string
+  total_lines: number
+  focus_line: number
+  lines: CodeLine[]
+}
+
+export interface AutofixPreview {
+  ok: boolean
+  available: boolean
+  file?: string
+  title?: string
+  note?: string
+  reason?: string
+  suggested_command?: string
+  file_sha256?: string
+  diff?: string
+  diff_lines?: string[]
+  old_text?: string
+  new_text?: string
+  blast_radius?: {
+    files_touched: number
+    lines_added: number
+    lines_removed: number
+    kind: string
+  }
+  verify_command?: string
+}
+
+export interface ReachabilityNode {
+  id: string
+  col: number
+  kind: 'entrypoint' | 'callsite' | 'package' | 'deadend' | 'sink' | 'sink_muted'
+  label: string
+  sub: string
+  file?: string
+  line?: number
+  kev?: boolean
+  epss?: number | null
+}
+
+export interface ReachabilityDag {
+  ok: boolean
+  cve_id: string
+  package: string
+  version: string
+  purl: string
+  ecosystem: string
+  reachability: string
+  is_reachable: boolean
+  is_unreachable: boolean
+  confidence_tier: 'static_exact' | 'dynamic_heuristic' | 'package_only'
+  fixed_version: string
+  upgrade_hint: string
+  checks: Array<{ id: string; label: string; passed: boolean; detail: string }>
+  nodes: ReachabilityNode[]
+  edges: Array<{ from: string; to: string; active: boolean; dashed?: boolean }>
+  call_sites: Array<{ file: string; line: number; code: string }>
+  recommended_vex_justification: string
+}
+
+export interface McpToolSpec {
+  name: string
+  description: string
+  inputSchema?: Record<string, unknown>
+}
+
+export interface McpLiveEvent {
+  id: string
+  timestamp: string
+  method: string
+  tool: string
+  duration_ms: number
+  ok: boolean
+}
+
+export interface McpInfo {
+  ok: boolean
+  version: string
+  workspace: string
+  http_endpoint: string
+  stdio_config: { command: string; args: string[] }
+  tools: McpToolSpec[]
+  recent_events?: McpLiveEvent[]
+}
+
+export interface ScanStageEvent {
+  stage: string
+  status: 'running' | 'done'
+  detail: string
+  elapsed_ms: number
+}
+
+export interface ParsedFinding {
+  title: string
+  subtitle: string
+  fixPill: string | null
+  chips: string[]
+  categoryLabel: string
+  fileBase: string
+  fileDir: string
+  location: string
+}

@@ -20,81 +20,62 @@ except Exception:  # pragma: no cover - environment without wheels
 
 # ─── Extension → tree-sitter language name ───────────────────────────────────
 EXT_LANG = {
-    '.py': 'python', '.pyi': 'python',
-    '.js': 'javascript', '.jsx': 'javascript', '.mjs': 'javascript', '.cjs': 'javascript',
-    '.ts': 'typescript', '.tsx': 'tsx',
-    '.rs': 'rust',
-    '.go': 'go',
-    '.java': 'java',
-    '.c': 'c', '.h': 'c',
-    '.cpp': 'cpp', '.cc': 'cpp', '.cxx': 'cpp', '.hpp': 'cpp', '.hh': 'cpp',
-    '.rb': 'ruby',
-    '.php': 'php',
-    '.cs': 'csharp',
-    '.kt': 'kotlin', '.kts': 'kotlin',
-    '.swift': 'swift',
-    '.scala': 'scala',
-    '.lua': 'lua',
-    '.sh': 'bash', '.bash': 'bash',
-    '.pl': 'perl', '.pm': 'perl',
-    '.r': 'r',
+    ".py": "python", ".pyi": "python",
+    ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".ts": "typescript", ".tsx": "tsx",
+    ".rs": "rust",
+    ".go": "go",
+    ".java": "java",
+    ".c": "c", ".h": "c",
+    ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp", ".hpp": "cpp", ".hh": "cpp",
+    ".rb": "ruby",
+    ".php": "php",
+    ".cs": "csharp",
+    ".kt": "kotlin", ".kts": "kotlin",
+    ".swift": "swift",
+    ".scala": "scala",
+    ".lua": "lua",
+    ".sh": "bash", ".bash": "bash",
+    ".pl": "perl", ".pm": "perl",
+    ".r": "r",
 }
 
 FUNC_TYPES = {
-    'function_definition', 'function_declaration', 'function_item',
-    'method_declaration', 'method_definition', 'function',
-    'constructor_declaration', 'method', 'singleton_method',
+    "function_definition", "function_declaration", "function_item",
+    "method_declaration", "method_definition", "function",
+    "constructor_declaration", "method", "singleton_method",
 }
-# Function *expressions* — `const f = () => {}`, `const f = function () {}`.
-# These dominate modern JS/TS, so ignoring them left `extract_functions` blind to
-# most of a typical module. They count ONLY when a name can be recovered from the
-# enclosing binding: an anonymous inline callback (`xs.map(x => x * 2)`) is not a
-# declared function and counting it would flood naming and metric reports.
-EXPR_FUNC_TYPES = {'arrow_function', 'function_expression'}
+EXPR_FUNC_TYPES = {"arrow_function", "function_expression"}
 
-# Parent node types that give a function expression its name.
 _NAMING_PARENTS = {
-    'variable_declarator', 'pair', 'public_field_definition',
-    'field_definition', 'assignment_expression', 'property_signature',
+    "variable_declarator", "pair", "public_field_definition",
+    "field_definition", "assignment_expression", "property_signature",
 }
 
 CLASS_TYPES = {
-    'class_definition', 'class_declaration', 'class_specifier', 'class',
-    'struct_item', 'struct_type', 'struct_specifier',
-    'interface_declaration', 'trait_item', 'enum_declaration', 'enum_item',
-    'type_declaration', 'object_declaration',
+    "class_definition", "class_declaration", "class_specifier", "class",
+    "struct_item", "struct_type", "struct_specifier",
+    "interface_declaration", "trait_item", "enum_declaration", "enum_item",
+    "type_declaration", "object_declaration",
 }
-# Node types whose subtrees we do NOT descend into when resolving a name
-# (prevents grabbing identifiers from the function body / parameters).
 _BODY_TYPES = {
-    'block', 'body', 'compound_statement', 'function_body', 'class_body',
-    'declaration_list', 'parameters', 'parameter_list', 'formal_parameters',
-    'field_declaration_list',
+    "block", "body", "compound_statement", "function_body", "class_body",
+    "declaration_list", "parameters", "parameter_list", "formal_parameters",
+    "field_declaration_list",
 }
 
-
-# Canonical function-naming style per language (deterministic, not statistical).
-# Sources: PEP 8 (py), Rust RFC 430, Effective Go, Airbnb/TS, Oracle Java.
-# 'mixedCaps' (Go) accepts both PascalCase (exported) and camelCase (unexported).
-# Only languages with a *single, unambiguous* community convention are listed.
-# PHP and C++ are deliberately omitted — their ecosystems genuinely mix
-# snake_case and camelCase for functions, so flagging either produces false
-# positives (validated on DVWA / real PHP).
 CANONICAL_FUNC_STYLE = {
-    'python': 'snake_case', 'rust': 'snake_case', 'c': 'snake_case', 'ruby': 'snake_case',
-    'javascript': 'camelCase', 'typescript': 'camelCase', 'tsx': 'camelCase',
-    'java': 'camelCase', 'csharp': 'PascalCase', 'kotlin': 'camelCase',
-    'swift': 'camelCase', 'scala': 'camelCase',
-    'go': 'mixedCaps',
+    "python": "snake_case", "rust": "snake_case", "c": "snake_case", "ruby": "snake_case",
+    "javascript": "camelCase", "typescript": "camelCase", "tsx": "camelCase",
+    "java": "camelCase", "csharp": "PascalCase", "kotlin": "camelCase",
+    "swift": "camelCase", "scala": "camelCase",
+    "go": "mixedCaps",
 }
-# 'lower' (a bare lowercase word) is acceptable under every convention.
-# PascalCase is allowed in camelCase languages too: JS/TS/Java constructors and
-# factory functions are conventionally PascalCase (validated on NodeGoat).
 STYLE_ALLOWED = {
-    'snake_case': {'snake_case', 'lower'},
-    'camelCase': {'camelCase', 'PascalCase', 'lower'},
-    'PascalCase': {'PascalCase', 'camelCase', 'lower'},
-    'mixedCaps': {'camelCase', 'PascalCase', 'lower'},
+    "snake_case": {"snake_case", "lower"},
+    "camelCase": {"camelCase", "PascalCase", "lower"},
+    "PascalCase": {"PascalCase", "camelCase", "lower"},
+    "mixedCaps": {"camelCase", "PascalCase", "lower"},
 }
 
 
@@ -165,92 +146,122 @@ def _parser(lang: str):
     return _get_parser(lang)
 
 
-def _name_of(node, source: bytes):
-    """Resolve the declared name of a function/class node."""
-    named = node.child_by_field_name('name')
-    if named is not None:
-        return source[named.start_byte:named.end_byte].decode('utf-8', 'replace')
+def _decode(node, source: bytes) -> str:
+    """Decode the byte span of a Tree-sitter node as UTF-8."""
+    return source[node.start_byte:node.end_byte].decode("utf-8", "replace")
 
-    # C/C++ have no `name` field: the name sits under `declarator`, wrapped in
-    # pointer/array declarators. Descend that explicitly, because the first
-    # identifier-like child of the node itself is the RETURN TYPE — which is how
-    # `sds *sdssplitargs(...)` came back as "sds", making 23 of sds.c's 45
-    # functions report under the same wrong name.
-    decl = node.child_by_field_name('declarator')
+
+def _declarator_name(node, source: bytes):
+    """Descend C/C++ nested declarator chains to recover the function identifier."""
+    decl_idents = (
+        "identifier", "field_identifier", "qualified_identifier",
+        "operator_name", "destructor_name",
+    )
+    decl = node.child_by_field_name("declarator")
     while decl is not None:
-        if decl.type in ('identifier', 'field_identifier', 'qualified_identifier',
-                         'operator_name', 'destructor_name'):
-            return source[decl.start_byte:decl.end_byte].decode('utf-8', 'replace')
-        nxt = decl.child_by_field_name('declarator')
+        if decl.type in decl_idents:
+            return _decode(decl, source)
+        nxt = decl.child_by_field_name("declarator")
         if nxt is None:
-            nxt = next((c for c in decl.children
-                        if c.type.endswith('declarator')
-                        or c.type in ('identifier', 'field_identifier',
-                                      'qualified_identifier')), None)
+            nxt = next(
+                (c for c in decl.children if c.type.endswith("declarator") or c.type in decl_idents[:3]),
+                None,
+            )
         decl = nxt
+    return None
 
-    # A function expression has no name of its own — it borrows the name of the
-    # binding it is assigned to (`const createInstance = (...) => {...}`).
-    if node.type in EXPR_FUNC_TYPES:
-        parent = node.parent
-        if parent is None or parent.type not in _NAMING_PARENTS:
-            return None          # anonymous inline callback — not a declaration
-        for field in ('name', 'key', 'left', 'property'):
-            bound = parent.child_by_field_name(field)
-            if bound is not None:
-                return source[bound.start_byte:bound.end_byte].decode('utf-8', 'replace')
+
+def _expr_binding_name(node, source: bytes):
+    """Borrow the binding name for named JS/TS function expressions."""
+    parent = node.parent
+    if parent is None or parent.type not in _NAMING_PARENTS:
         return None
+    for field in ("name", "key", "left", "property"):
+        bound = parent.child_by_field_name(field)
+        if bound is not None:
+            return _decode(bound, source)
+    return None
 
-    # Fallback: shallow search for the first identifier-like child, without
-    # descending into the body/parameters (handles C/C++ nested declarators).
+
+def _fallback_ident_name(node, source: bytes):
+    """Shallow BFS for the first identifier child outside body/parameter subtrees."""
+    ident_types = (
+        "identifier", "field_identifier", "type_identifier",
+        "name", "constant", "simple_identifier",
+    )
     stack = list(node.children)
     while stack:
-        n = stack.pop(0)
-        if n.type in _BODY_TYPES:
+        child = stack.pop(0)
+        if child.type in _BODY_TYPES:
             continue
-        if n.type in ('identifier', 'field_identifier', 'type_identifier',
-                      'name', 'constant', 'simple_identifier'):
-            return source[n.start_byte:n.end_byte].decode('utf-8', 'replace')
-        stack.extend(n.children)
+        if child.type in ident_types:
+            return _decode(child, source)
+        stack.extend(child.children)
+    return None
+
+
+def _name_of(node, source: bytes):
+    """Resolve the declared name of a function/class node."""
+    named = node.child_by_field_name("name")
+    if named is not None:
+        return _decode(named, source)
+    decl_name = _declarator_name(node, source)
+    if decl_name is not None:
+        return decl_name
+    if node.type in EXPR_FUNC_TYPES:
+        return _expr_binding_name(node, source)
+    return _fallback_ident_name(node, source)
+
+
+def can_parse(lang: str | None) -> bool:
+    """Return True when Tree-sitter is installed and has a parser for `lang`."""
+    if not HAS_TS or not lang:
+        return False
+    try:
+        _parser(lang)
+        return True
+    except Exception:
+        return False
+
+
+def _parse_bytes(source, lang: str):
+    """Parse `source` into `(tree, raw_bytes)` or return `(None, b'')`."""
+    if not HAS_TS or not lang:
+        return None, b""
+    raw = source.encode("utf-8") if isinstance(source, str) else source
+    try:
+        return _parser(lang).parse(raw), raw
+    except Exception:
+        return None, b""
+
+
+def _symbol_bucket(node, raw: bytes):
+    """Classify a CST node into `'functions'`, `'classes'`, or `None`."""
+    if _is_function_node(node, raw):
+        return "functions"
+    if node.type in CLASS_TYPES and node.is_named:
+        return "classes"
     return None
 
 
 def extract_symbols(source, lang: str) -> dict:
-    """Parse `source` and return declared functions and classes.
-
-    Returns {'functions': [(name, line, style)], 'classes': [(name, line, style)]}.
-    Empty result (never raises) when tree-sitter is unavailable, the language is
-    unknown, or parsing fails.
-    """
-    result = {'functions': [], 'classes': []}
-    if not HAS_TS or not lang:
-        return result
-    if isinstance(source, str):
-        source = source.encode('utf-8')
-    try:
-        parser = _parser(lang)
-        tree = parser.parse(source)
-    except Exception:
+    """Parse `source` and return declared functions and classes."""
+    result = {"functions": [], "classes": []}
+    tree, raw = _parse_bytes(source, lang)
+    if tree is None:
         return result
 
-    seen = set()  # dedupe by (kind, name, line)
+    seen = set()
     stack = [tree.root_node]
     while stack:
         node = stack.pop()
-        ntype = node.type
-        bucket = None
-        if _is_function_node(node, source):
-            bucket = 'functions'
-        elif ntype in CLASS_TYPES and node.is_named:
-            bucket = 'classes'
+        bucket = _symbol_bucket(node, raw)
         if bucket:
-            name = _name_of(node, source)
-            if name:
-                line = node.start_point[0] + 1
-                key = (bucket, name, line)
-                if key not in seen:
-                    seen.add(key)
-                    result[bucket].append((name, line, style_of(name)))
+            name = _name_of(node, raw)
+            key = (bucket, name, node.start_point[0] + 1)
+            if name and key not in seen:
+                seen.add(key)
+                result[bucket].append((name, key[2], style_of(name)))
         stack.extend(node.children)
     return result
 
@@ -293,52 +304,58 @@ def _leaf_types(node):
     return leaves
 
 
+_SIGNATURE_BODY_TYPES = (
+    "block", "compound_statement", "statement_block", "function_body", "body", "suite",
+)
+
+
+def _find_body(node, body_types=_SIGNATURE_BODY_TYPES):
+    """Locate the body child of a function node by field name or fallback type."""
+    body = node.child_by_field_name("body")
+    if body is not None:
+        return body
+    return next((ch for ch in node.children if ch.type in body_types), None)
+
+
+def _build_signature(node, raw: bytes, min_lines: int, min_tokens: int):
+    """Build a clone-detection signature dict for one function node, or return None."""
+    body = _find_body(node)
+    if body is None:
+        return None
+    line_count = body.end_point[0] - body.start_point[0] + 1
+    leaves = _leaf_types(body)
+    if line_count < min_lines or len(leaves) < min_tokens:
+        return None
+    text = _decode(body, raw)
+    raw_hash = _hashlib.sha256(_normalize_body(text).encode()).hexdigest()[:16]
+    struct_hash = _hashlib.sha256(" ".join(leaves).encode()).hexdigest()[:16]
+    shingles = (
+        frozenset(tuple(leaves[i:i + 5]) for i in range(len(leaves) - 4))
+        or frozenset((t,) for t in leaves)
+    )
+    return {
+        "name": _name_of(node, raw) or "?",
+        "line": node.start_point[0] + 1,
+        "length": line_count,
+        "raw": raw_hash,
+        "struct": struct_hash,
+        "shingles": shingles,
+    }
+
+
 def function_signatures(source, lang: str, min_lines: int = 4, min_tokens: int = 12):
-    """Rich per-function signatures for multi-tier clone detection.
-
-    Each entry: {name, line, length, raw, struct, shingles}
-      - raw    : hash of whitespace/comment-normalized body   (Type-1: identical)
-      - struct : hash of the leaf-type sequence               (Type-2: renamed)
-      - shingles: frozenset of 5-gram leaf-type windows        (Type-3: similar)
-    """
+    """Rich per-function signatures for multi-tier clone detection."""
+    tree, raw = _parse_bytes(source, lang)
+    if tree is None:
+        return []
     out = []
-    if not HAS_TS or not lang:
-        return out
-    if isinstance(source, str):
-        source = source.encode('utf-8')
-    try:
-        tree = _parser(lang).parse(source)
-    except Exception:
-        return out
-
     stack = [tree.root_node]
     while stack:
         node = stack.pop()
-        if _is_function_node(node, source):
-            body = node.child_by_field_name('body')
-            if body is None:
-                for ch in node.children:
-                    if ch.type in ('block', 'compound_statement', 'statement_block',
-                                   'function_body', 'body', 'suite'):
-                        body = ch
-                        break
-            if body is not None:
-                line_count = body.end_point[0] - body.start_point[0] + 1
-                leaves = _leaf_types(body)
-                if line_count >= min_lines and len(leaves) >= min_tokens:
-                    text = source[body.start_byte:body.end_byte].decode('utf-8', 'replace')
-                    raw = _hashlib.sha256(_normalize_body(text).encode()).hexdigest()[:16]
-                    struct = _hashlib.sha256(' '.join(leaves).encode()).hexdigest()[:16]
-                    k = 5
-                    shingles = frozenset(
-                        tuple(leaves[i:i + k]) for i in range(len(leaves) - k + 1)
-                    ) or frozenset((t,) for t in leaves)
-                    out.append({
-                        'name': _name_of(node, source) or '?',
-                        'line': node.start_point[0] + 1,
-                        'length': line_count, 'raw': raw, 'struct': struct,
-                        'shingles': shingles,
-                    })
+        if _is_function_node(node, raw):
+            sig = _build_signature(node, raw, min_lines, min_tokens)
+            if sig is not None:
+                out.append(sig)
         stack.extend(node.children)
     return out
 
@@ -384,43 +401,34 @@ def jaccard(a, b) -> float:
     return inter / (len(a) + len(b) - inter)
 
 
+def _build_fingerprint(node, raw: bytes, min_lines: int):
+    """Build `(name, line, fp, line_count)` for one function node, or return None."""
+    body = _find_body(node, ("block", "compound_statement", "statement_block", "function_body", "body"))
+    if body is None:
+        return None
+    line_count = body.end_point[0] - body.start_point[0] + 1
+    if line_count < min_lines:
+        return None
+    norm = _normalize_body(_decode(body, raw))
+    if len(norm) < 40:
+        return None
+    fp = _hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+    return (_name_of(node, raw) or "?", node.start_point[0] + 1, fp, line_count)
+
+
 def extract_function_fingerprints(source, lang: str, min_lines: int = 4):
-    """Yield (name, line, fingerprint, line_count) for each function body.
-
-    Only functions whose body spans >= min_lines are fingerprinted, so trivial
-    one-liners (getters, stubs) don't create clone noise.
-    """
+    """Return `(name, line, fingerprint, line_count)` for each non-trivial function body."""
+    tree, raw = _parse_bytes(source, lang)
+    if tree is None:
+        return []
     out = []
-    if not HAS_TS or not lang:
-        return out
-    if isinstance(source, str):
-        source = source.encode('utf-8')
-    try:
-        parser = _parser(lang)
-        tree = parser.parse(source)
-    except Exception:
-        return out
-
     stack = [tree.root_node]
     while stack:
         node = stack.pop()
-        if _is_function_node(node, source):
-            body = node.child_by_field_name('body')
-            if body is None:
-                for ch in node.children:
-                    if ch.type in ('block', 'compound_statement', 'statement_block',
-                                   'function_body', 'body'):
-                        body = ch
-                        break
-            if body is not None:
-                line_count = body.end_point[0] - body.start_point[0] + 1
-                if line_count >= min_lines:
-                    text = source[body.start_byte:body.end_byte].decode('utf-8', 'replace')
-                    norm = _normalize_body(text)
-                    if len(norm) >= 40:  # ignore tiny bodies
-                        name = _name_of(node, source) or '?'
-                        fp = _hashlib.sha256(norm.encode('utf-8')).hexdigest()[:16]
-                        out.append((name, node.start_point[0] + 1, fp, line_count))
+        if _is_function_node(node, raw):
+            fp = _build_fingerprint(node, raw, min_lines)
+            if fp is not None:
+                out.append(fp)
         stack.extend(node.children)
     return out
 
@@ -432,70 +440,62 @@ def supported_languages() -> set:
 
 # Nodes that add a branch → +1 cyclomatic complexity (McCabe).
 _DECISION_TYPES = {
-    'if_statement', 'if_expression', 'elif_clause', 'elsif', 'else_if_clause',
-    'for_statement', 'for_in_statement', 'for_expression', 'enhanced_for_statement',
-    'while_statement', 'while_expression', 'do_statement',
-    'case', 'when', 'when_entry', 'switch_case', 'match_arm', 'case_statement',
-    'catch_clause', 'except_clause', 'rescue_clause',
-    'conditional_expression', 'ternary_expression',
-    'boolean_operator',  # python `and`/`or`
-    '&&', '||',          # js/go/java/rust short-circuit tokens
-    # Comprehension clauses are real branches. Omitting them made us report
-    # complexity 1 for `[x for x in xs if not any(p in ex for p in x)]`, where
-    # radon (independent implementation) correctly reports 4 — a systematic
-    # UNDER-count on a gated metric, found by differential testing.
-    'for_in_clause', 'if_clause',
+    "if_statement", "if_expression", "elif_clause", "elsif", "else_if_clause",
+    "for_statement", "for_in_statement", "for_expression", "enhanced_for_statement",
+    "while_statement", "while_expression", "do_statement",
+    "case", "when", "when_entry", "switch_case", "match_arm", "case_statement",
+    "catch_clause", "except_clause", "rescue_clause",
+    "conditional_expression", "ternary_expression",
+    "boolean_operator", "&&", "||", "for_in_clause", "if_clause",
 }
 _BLOCK_TYPES = {
-    'block', 'compound_statement', 'statement_block', 'function_body', 'suite',
+    "block", "compound_statement", "statement_block", "function_body", "suite",
 }
-_PARAM_CONTAINER = {'parameters', 'parameter_list', 'formal_parameters', 'argument_list'}
+_PARAM_CONTAINER = {"parameters", "parameter_list", "formal_parameters", "argument_list"}
 _PARAM_TYPES = {
-    'identifier', 'typed_parameter', 'typed_default_parameter', 'default_parameter',
-    'parameter', 'required_parameter', 'optional_parameter', 'simple_parameter',
-    'self_parameter', 'variadic_parameter', 'shorthand_property_identifier_pattern',
-    'parameter_declaration',        # C / C++
+    "identifier", "typed_parameter", "typed_default_parameter", "default_parameter",
+    "parameter", "required_parameter", "optional_parameter", "simple_parameter",
+    "self_parameter", "variadic_parameter", "shorthand_property_identifier_pattern",
+    "parameter_declaration",
 }
 
 
-def _count_params(fn_node) -> int:
-    """Number of declared parameters.
+def _tally_params(container) -> int:
+    """Count parameter children inside a parameter-list node, ignoring C `(void)`."""
+    params = [
+        ch for ch in container.children
+        if ch.type in _PARAM_TYPES or ch.type.endswith("parameter")
+    ]
+    if len(params) == 1 and params[0].type == "parameter_declaration":
+        text = params[0].text
+        if text is not None and text.strip() == b"void":
+            return 0
+    return len(params)
 
-    In most grammars the parameter container is a direct child. C/C++ nest it
-    inside `function_declarator` (`sds *f(int a, int b)` → declarator →
-    parameter_list), so a direct-children-only scan returned 0 for EVERY C
-    function — and the "too many parameters" check silently never fired for
-    that language. The declarator chain is followed here for that reason.
-    """
-    def tally(container) -> int:
-        params = [c for c in container.children
-                  if c.type in _PARAM_TYPES or c.type.endswith('parameter')]
-        # C spells "no parameters" as `f(void)`, which parses as one
-        # parameter_declaration. It is a declaration of emptiness, not an argument.
-        if len(params) == 1 and params[0].type == 'parameter_declaration':
-            text = params[0].text
-            if text is not None and text.strip() == b'void':
-                return 0
-        return len(params)
 
+def _find_param_container(fn_node):
+    """Locate parameter list directly or nested inside a C/C++ declarator chain."""
     queue = [fn_node]
     while queue:
         node = queue.pop(0)
         for ch in node.children:
             if ch.type in _PARAM_CONTAINER:
-                return tally(ch)
-            if ch.type.endswith('declarator'):
+                return ch
+            if ch.type.endswith("declarator"):
                 queue.append(ch)
+    return fn_node.child_by_field_name("parameters")
 
-    named = fn_node.child_by_field_name('parameters')
-    return tally(named) if named is not None else 0
+
+def _count_params(fn_node) -> int:
+    """Number of declared parameters for a function node across grammars."""
+    container = _find_param_container(fn_node)
+    return _tally_params(container) if container is not None else 0
 
 
 def _complexity_and_depth(body_node):
     """Cyclomatic complexity (1 + decision nodes) and max block-nesting depth."""
     complexity = 1
     max_depth = 0
-    # iterative DFS carrying current block depth
     stack = [(body_node, 0)]
     while stack:
         node, depth = stack.pop()
@@ -510,36 +510,30 @@ def _complexity_and_depth(body_node):
     return complexity, max_depth
 
 
-def function_metrics(source, lang: str):
-    """Per-function metrics: list of dicts {name,line,length,params,complexity,depth}.
+def _single_function_metrics(node, raw: bytes) -> dict:
+    """Compute `{name, line, length, params, complexity, depth}` for one function node."""
+    body = _find_body(node, _BLOCK_TYPES)
+    complexity, depth = _complexity_and_depth(body) if body is not None else (1, 0)
+    return {
+        "name": _name_of(node, raw) or "?",
+        "line": node.start_point[0] + 1,
+        "length": node.end_point[0] - node.start_point[0] + 1,
+        "params": _count_params(node),
+        "complexity": complexity,
+        "depth": depth,
+    }
 
-    Multi-language via tree-sitter. Empty (never raises) when unavailable.
-    """
+
+def function_metrics(source, lang: str):
+    """Per-function metrics: list of dicts {name,line,length,params,complexity,depth}."""
+    tree, raw = _parse_bytes(source, lang)
+    if tree is None:
+        return []
     out = []
-    if not HAS_TS or not lang:
-        return out
-    if isinstance(source, str):
-        source = source.encode('utf-8')
-    try:
-        tree = _parser(lang).parse(source)
-    except Exception:
-        return out
     stack = [tree.root_node]
     while stack:
         node = stack.pop()
-        if _is_function_node(node, source):
-            name = _name_of(node, source) or '?'
-            length = node.end_point[0] - node.start_point[0] + 1
-            body = node.child_by_field_name('body')
-            if body is None:
-                for ch in node.children:
-                    if ch.type in _BLOCK_TYPES:
-                        body = ch
-                        break
-            complexity, depth = _complexity_and_depth(body) if body is not None else (1, 0)
-            out.append({
-                'name': name, 'line': node.start_point[0] + 1, 'length': length,
-                'params': _count_params(node), 'complexity': complexity, 'depth': depth,
-            })
+        if _is_function_node(node, raw):
+            out.append(_single_function_metrics(node, raw))
         stack.extend(node.children)
     return out

@@ -28,18 +28,19 @@ class TestBenchmark(unittest.TestCase):
         self.assertEqual(self.tot["fp"], 0, "benchmark produced a false positive on safe code")
 
     def test_catches_injection_and_secrets(self):
-        catchable = ["CWE-95 eval-injection", "CWE-95 exec", "CWE-95 js-eval",
-                     "CWE-798 hardcoded-secret", "CWE-703 bare-except"]
+        catchable = [
+            "CWE-95 eval-injection", "CWE-95 exec", "CWE-95 js-eval",
+            "CWE-798 hardcoded-secret", "CWE-703 bare-except",
+            "CWE-89 sql-injection", "CWE-79 xss",
+        ]
         for cwe in catchable:
             bad_found = [f for (l, f) in self.by[cwe] if l == "bad"]
             self.assertTrue(all(bad_found), f"{cwe} vulnerable case not detected")
 
     def test_known_gaps_documented(self):
-        # These SHOULD miss with the built-in engine (needs Semgrep) — assert the
-        # benchmark still reflects that honestly rather than silently "passing".
-        for cwe in ("CWE-89 sql-injection", "CWE-79 xss"):
-            bad_found = [f for (l, f) in self.by[cwe] if l == "bad"]
-            self.assertFalse(any(bad_found), f"{cwe} unexpectedly detected — update benchmark expectations")
+        # Built-in offline SAST now closes the legacy CWE-89 & CWE-79 gaps with 0 false positives.
+        self.assertEqual(self.tot["fn"], 0, "all paired benchmark CWEs must be detected")
+        self.assertEqual(self.tot["fp"], 0, "no safe benchmark case may be falsely flagged")
 
 
 if __name__ == "__main__":

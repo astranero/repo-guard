@@ -19,10 +19,11 @@ from pathlib import Path
 
 DEFAULTS = {
     "complexity": {
-        "max_complexity": 12,   # McCabe cyclomatic complexity
-        "max_length": 60,       # function length in lines
-        "max_depth": 5,         # block-nesting depth
-        "max_params": 6,        # parameter count
+        "max_complexity": 12,            # McCabe cyclomatic complexity
+        "max_cognitive_complexity": 15,  # SonarSource cognitive complexity
+        "max_length": 60,                # function length in lines
+        "max_depth": 5,                  # block-nesting depth
+        "max_params": 6,                 # parameter count
     },
     "clone": {
         "min_lines": 4,         # ignore function bodies shorter than this
@@ -76,6 +77,22 @@ DEFAULTS = {
         "layers": [],
         "detect_cycles": True,
         "max_fanout": 12,   # internal imports per module before flagging coupling
+    },
+    "security": {
+        # Wall-clock timeout in seconds for the optional Semgrep SAST subprocess.
+        "timeout": 60,
+    },
+    "sbom": {
+        # Supply-chain, EU CRA, SSVC exposure & license policy controls.
+        "check_supply_chain": True,
+        "exposure": "internal",
+        "denied_licenses": [],
+        "flag_copyleft": False,
+    },
+    "ai_guard": {
+        # Trojan Source, AI rules-file poisoning, MCP pinning, CI/CD & protected paths.
+        "enabled": True,
+        "protected_paths": [],
     },
     "disabled": [],             # finding categories to suppress project-wide
 }

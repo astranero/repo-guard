@@ -130,5 +130,39 @@ class TestReExportModules(unittest.TestCase):
         self.assertEqual(unused_imports(self._module(6, 5), "pkg/__init__.py"), [])
 
 
+class TestTsxQuotesAndEmbeddedStrings(unittest.TestCase):
+    """Dogfood regressions: JSX double-quoted props and JS strings inside Python."""
+
+    def test_tsx_jsx_double_quoted_attributes_do_not_trigger_quote_drift(self):
+        import slop_models
+        lines = [f"import x{i} from './m{i}';" for i in range(12)]
+        lines += [f'<div className="p-{i}" aria-label="item {i}" data-id="id-{i}" />' for i in range(6)]
+        findings = []
+        slop_models.check_formatting_consistency("\n".join(lines), "frontend/src/App.tsx", findings)
+        self.assertFalse(any("quote" in f.message for f in findings))
+
+    def test_tsx_truly_mixed_code_strings_still_flag(self):
+        import slop_models
+        lines = [f'const a{i} = "val{i}";' for i in range(12)] + [f"const b{i} = 'val{i}';" for i in range(10)]
+        findings = []
+        slop_models.check_formatting_consistency("\n".join(lines), "frontend/src/App.tsx", findings)
+        self.assertTrue(any("quote" in f.message for f in findings))
+
+    def test_python_constant_file_with_embedded_js_is_not_flagged_for_camel_case(self):
+        import tempfile
+        import drift_detector
+        import ts_engine
+        if not ts_engine.HAS_TS:
+            self.skipTest("tree-sitter unavailable")
+        js_blob = "\n".join(f"function renderItem{i}() {{ return {i}; }}" for i in range(8))
+        py_src = f'JS_TEMPLATE = """\n{js_blob}\n"""\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            target = root / "assets.py"
+            target.write_text(py_src, encoding="utf-8")
+            rep = drift_detector.DriftDetector(root).analyze_files([target])
+        self.assertFalse(any(f.category == "naming_drift" for f in rep.findings))
+
+
 if __name__ == "__main__":
     unittest.main()

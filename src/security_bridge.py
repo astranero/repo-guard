@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 BASELINE_REL = Path(".ai") / "security-baseline.json"
+DEFAULT_TIMEOUT = 60
 
 # Semgrep severity → our severity buckets.
 _SEV_MAP = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}
@@ -114,50 +115,47 @@ def write_baseline(root: Path, findings: list) -> Path:
 UPDATE_MARKER = Path(".ai") / ".semgrep-update"
 
 
-def update_semgrep(root: Path, max_age_hours: float = 24, force: bool = False) -> bool:
-    """Best-effort: keep semgrep fresh before scanning.
-
-    - The binary is upgraded via `pip install -U semgrep`, throttled to at most
-      once per `max_age_hours` (a marker file records the last update) so normal
-      runs stay fast.
-    - Rules do not need explicit updating: `--config auto` always pulls the
-      latest ruleset from the Semgrep registry on each run.
-
-    Non-fatal: any failure (offline, no pip, timeout) is swallowed and returns
-    False. Returns True if an upgrade was attempted.
-    """
-    if not available():
+def _recently_updated(marker: Path, max_age_hours: float) -> bool:
+    """Return True if the semgrep update marker was refreshed within `max_age_hours`."""
+    if not marker.exists():
         return False
-    marker = Path(root) / UPDATE_MARKER
-    if not force and marker.exists():
-        try:
-            if (time.time() - marker.stat().st_mtime) < max_age_hours * 3600:
-                return False  # updated recently — skip
-        except OSError:
-            pass
-    # Prefer uv when present: it is 10-100x faster than pip and sidesteps
-    # PEP 668 "externally managed environment" failures on modern Linux.
-    #
-    # `uv pip install` REQUIRES an active virtualenv and exits with "No virtual
-    # environment found" otherwise — which is the common case for a CLI invoked
-    # from a plain shell, so this path silently never upgraded anything.
-    # `uv tool install` is the venv-independent equivalent (it manages its own),
-    # so it is tried first and `uv pip` is kept for when a venv IS active.
-    cmds = []
+    try:
+        return (time.time() - marker.stat().st_mtime) < max_age_hours * 3600
+    except OSError:
+        return False
+
+
+def _upgrade_commands() -> list[list[str]]:
+    """Build ordered candidate commands for upgrading semgrep."""
+    cmds: list[list[str]] = []
     if shutil.which("uv"):
         if os.environ.get("VIRTUAL_ENV"):
             cmds.append(["uv", "pip", "install", "-U", "--quiet", "semgrep"])
         cmds.append(["uv", "tool", "install", "--quiet", "semgrep"])
     cmds.append([sys.executable, "-m", "pip", "install", "-U", "--quiet", "semgrep"])
+    return cmds
 
+
+def _run_first_succeeding(cmds: list[list[str]]) -> bool:
+    """Run candidate upgrade commands in order and return True on first exit 0."""
     for cmd in cmds:
         try:
             proc = subprocess.run(cmd, capture_output=True, timeout=240)
         except (subprocess.TimeoutExpired, OSError):
             continue
         if proc.returncode == 0:
-            break
-    else:
+            return True
+    return False
+
+
+def update_semgrep(root: Path, max_age_hours: float = 24, force: bool = False) -> bool:
+    """Best-effort: keep semgrep fresh before scanning, throttled by `max_age_hours`."""
+    if not available():
+        return False
+    marker = Path(root) / UPDATE_MARKER
+    if not force and _recently_updated(marker, max_age_hours):
+        return False
+    if not _run_first_succeeding(_upgrade_commands()):
         return False
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
@@ -167,12 +165,14 @@ def update_semgrep(root: Path, max_age_hours: float = 24, force: bool = False) -
     return True
 
 
-def run_semgrep(paths, config: str = "auto", timeout: int = 300,
+def run_semgrep(paths, config: str = "auto", timeout: int = DEFAULT_TIMEOUT,
                 auto_update: bool = False, root: Path = None) -> list:
     """Run semgrep over `paths` and return SecurityFinding list.
 
     No-op (returns []) when semgrep is not installed. Streams stdout to avoid
     the OOM failure mode of buffering huge JSON in memory for big monorepos.
+    Times out gracefully after `timeout` seconds (default 60s) with a clear
+    stderr notice instead of hanging indefinitely.
 
     `auto_update` is OFF by default: upgrading the binary (`pip install -U`) can
     take minutes and must never block a scan. Rules are still current on every
@@ -188,7 +188,13 @@ def run_semgrep(paths, config: str = "auto", timeout: int = 300,
            "--no-git-ignore", "--timeout", "0", *paths]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except (subprocess.TimeoutExpired, OSError):
+    except subprocess.TimeoutExpired:
+        sys.stderr.write(
+            f"  (semgrep timed out after {timeout}s — skipping SAST; "
+            f"increase with --security-timeout or pass --no-security)\n"
+        )
+        return []
+    except OSError:
         return []
     if not proc.stdout.strip():
         return []
@@ -200,9 +206,9 @@ def run_semgrep(paths, config: str = "auto", timeout: int = 300,
 
 
 def scan(root: Path, paths=None, config: str = "auto", use_baseline: bool = True,
-         auto_update: bool = False) -> list:
-    """High-level: run semgrep (auto-updated), apply baseline suppression."""
-    findings = run_semgrep(paths or [root], config=config,
+         auto_update: bool = False, timeout: int = DEFAULT_TIMEOUT) -> list:
+    """High-level: run semgrep (with configurable timeout), apply baseline suppression."""
+    findings = run_semgrep(paths or [root], config=config, timeout=timeout,
                            auto_update=auto_update, root=root)
     if use_baseline:
         findings = apply_baseline(findings, load_baseline(root))

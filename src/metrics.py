@@ -23,15 +23,16 @@ is gated separately (SPEC §2.1). Do not use MI to catch complexity rot.
 import math
 from pathlib import Path
 
+import gitignore_filter
 import ts_engine
 
 # Line-comment / block-comment openers by language family (proxy, not a lexer).
 _LINE_COMMENT = {
-    'python': ('#',), 'ruby': ('#',), 'bash': ('#',), 'r': ('#',), 'perl': ('#',),
-    'javascript': ('//',), 'typescript': ('//',), 'tsx': ('//',), 'java': ('//',),
-    'c': ('//',), 'cpp': ('//',), 'csharp': ('//',), 'go': ('//',),
-    'rust': ('//',), 'kotlin': ('//',), 'swift': ('//',), 'scala': ('//',),
-    'php': ('//', '#'), 'lua': ('--',),
+    "python": ("#",), "ruby": ("#",), "bash": ("#",), "r": ("#",), "perl": ("#",),
+    "javascript": ("//",), "typescript": ("//",), "tsx": ("//",), "java": ("//",),
+    "c": ("//",), "cpp": ("//",), "csharp": ("//",), "go": ("//",),
+    "rust": ("//",), "kotlin": ("//",), "swift": ("//",), "scala": ("//",),
+    "php": ("//", "#"), "lua": ("--",),
 }
 
 MI_MAX = 171.0  # theoretical maximum of the Coleman-Oman formula
@@ -39,13 +40,13 @@ MI_MAX = 171.0  # theoretical maximum of the Coleman-Oman formula
 
 def _comment_and_code_lines(source: str, lang: str):
     """(comment_lines, code_lines) — blank lines counted as neither."""
-    openers = _LINE_COMMENT.get(lang, ('#', '//'))
+    openers = _LINE_COMMENT.get(lang, ("#", "//"))
     comments = code = 0
     for raw in source.splitlines():
         line = raw.strip()
         if not line:
             continue
-        if line.startswith(openers) or line.startswith(('/*', '*', '"""', "'''")):
+        if line.startswith(openers) or line.startswith(("/*", "*", '"""', "'''")):
             comments += 1
         else:
             code += 1
@@ -82,15 +83,15 @@ def file_metrics(source: str, lang: str) -> dict:
     comments, code = _comment_and_code_lines(source, lang)
     loc = comments + code
     fns = ts_engine.function_metrics(source, lang) if lang else []
-    avg_cx = (sum(f['complexity'] for f in fns) / len(fns)) if fns else 1.0
-    max_cx = max((f['complexity'] for f in fns), default=1)
+    avg_cx = (sum(f["complexity"] for f in fns) / len(fns)) if fns else 1.0
+    max_cx = max((f["complexity"] for f in fns), default=1)
     vol = halstead_volume(source, lang)
     ratio = (comments / loc) if loc else 0.0
     return {
-        'loc': loc, 'code_lines': code, 'comment_lines': comments,
-        'comment_ratio': ratio, 'avg_complexity': avg_cx, 'max_complexity': max_cx,
-        'volume': vol, 'functions': len(fns),
-        'mi': maintainability_index(vol, avg_cx, loc, ratio),
+        "loc": loc, "code_lines": code, "comment_lines": comments,
+        "comment_ratio": ratio, "avg_complexity": avg_cx, "max_complexity": max_cx,
+        "volume": vol, "functions": len(fns),
+        "mi": maintainability_index(vol, avg_cx, loc, ratio),
     }
 
 
@@ -106,10 +107,10 @@ def mi_band(mi: float) -> str:
     byteorder all "difficult", which was plainly wrong.
     """
     if mi >= 20:
-        return 'good'
+        return "good"
     if mi >= 10:
-        return 'moderate'
-    return 'poor'
+        return "moderate"
+    return "poor"
 
 
 def technical_debt_ratio(findings, code_lines: int, cfg: dict = None) -> dict:
@@ -119,76 +120,88 @@ def technical_debt_ratio(findings, code_lines: int, cfg: dict = None) -> dict:
     cost-per-line convention (SonarQube's default is ~30 min/line). Both are
     configurable estimates, not measurements.
     """
-    mcfg = (cfg or {}).get('metrics', {})
-    per_sev = {**{'high': 60, 'medium': 30, 'low': 10, 'info': 0},
-               **(mcfg.get('remediation_minutes') or {})}
-    dev_per_line = mcfg.get('dev_minutes_per_line', 30)
+    mcfg = (cfg or {}).get("metrics", {})
+    per_sev = {**{"high": 60, "medium": 30, "low": 10, "info": 0},
+               **(mcfg.get("remediation_minutes") or {})}
+    dev_per_line = mcfg.get("dev_minutes_per_line", 30)
 
     remediation = 0
     for f in findings:
-        sev = f.get('severity') if isinstance(f, dict) else getattr(f, 'severity', 'low')
+        sev = f.get("severity") if isinstance(f, dict) else getattr(f, "severity", "low")
         remediation += per_sev.get(sev, 10)
     dev_cost = max(1, code_lines) * dev_per_line
     ratio = remediation / dev_cost * 100.0
     return {
-        'remediation_minutes': remediation,
-        'development_minutes': dev_cost,
-        'ratio_percent': round(ratio, 2),
-        'rating': tdr_rating(ratio),
+        "remediation_minutes": remediation,
+        "development_minutes": dev_cost,
+        "ratio_percent": round(ratio, 2),
+        "rating": tdr_rating(ratio),
     }
 
 
 def tdr_rating(ratio: float) -> str:
     """SonarQube rating scale."""
     if ratio <= 5:
-        return 'A'
+        return "A"
     if ratio <= 10:
-        return 'B'
+        return "B"
     if ratio <= 20:
-        return 'C'
+        return "C"
     if ratio <= 50:
-        return 'D'
-    return 'E'
+        return "D"
+    return "E"
 
 
-EXCLUDE_DIRS = {'.git', '__pycache__', '.venv', 'venv', 'env', 'node_modules',
-                'dist', 'build', '.eggs', 'site-packages', '.tox', 'target', 'vendor'}
+EXCLUDE_DIRS = {".git", "__pycache__", ".venv", "venv", "env", "node_modules",
+                "dist", "build", ".eggs", "site-packages", ".tox", "target", "vendor"}
+
+
+def _measure_source_file(filepath: Path) -> dict | None:
+    """Measure one non-test source file's metrics, or return None if skipped."""
+    lang = ts_engine.language_for_ext(filepath.suffix)
+    if not lang:
+        return None
+    name = filepath.name.lower()
+    if "test" in name or "spec" in name:
+        return None
+    try:
+        src = filepath.read_text(errors="replace")
+    except OSError:
+        return None
+    measured = file_metrics(src, lang)
+    return measured if measured["loc"] > 0 else None
 
 
 def project_metrics(root, findings=None, cfg: dict = None) -> dict:
     """LOC-weighted project MI plus TDR. Returns {} when there is nothing to measure."""
-    root = Path(root)
+    root = Path(root).resolve()
     files, total_loc, total_code, weighted = 0, 0, 0, 0.0
     worst = None
-    for f in root.rglob('*'):
-        lang = ts_engine.language_for_ext(f.suffix) if f.is_file() else None
-        if not lang or any(p in EXCLUDE_DIRS for p in f.parts):
-            continue
-        name = f.name.lower()
-        if 'test' in name or 'spec' in name:
-            continue  # tests skew MI (repetitive, low-complexity)
-        try:
-            src = f.read_text(errors='replace')
-        except OSError:
-            continue
-        m = file_metrics(src, lang)
-        if m['loc'] == 0:
+    candidates = gitignore_filter.walk_files(
+        root,
+        extensions=set(ts_engine.EXT_LANG),
+        exclude_dirs=EXCLUDE_DIRS,
+        respect_gitignore=True,
+    )
+    for filepath in candidates:
+        measured = _measure_source_file(filepath)
+        if measured is None:
             continue
         files += 1
-        total_loc += m['loc']
-        total_code += m['code_lines']
-        weighted += m['mi'] * m['loc']
-        rel = str(f.relative_to(root))
-        if worst is None or m['mi'] < worst[1]:
-            worst = (rel, m['mi'])
+        total_loc += measured["loc"]
+        total_code += measured["code_lines"]
+        weighted += measured["mi"] * measured["loc"]
+        rel = str(filepath.relative_to(root))
+        if worst is None or measured["mi"] < worst[1]:
+            worst = (rel, measured["mi"])
     if not files:
         return {}
     mi = weighted / max(1, total_loc)
     tdr = technical_debt_ratio(findings or [], total_code, cfg)
     return {
-        'files': files, 'loc': total_loc, 'code_lines': total_code,
-        'maintainability_index': round(mi, 1), 'mi_band': mi_band(mi),
-        'worst_file': worst[0] if worst else None,
-        'worst_file_mi': round(worst[1], 1) if worst else None,
-        'technical_debt': tdr,
+        "files": files, "loc": total_loc, "code_lines": total_code,
+        "maintainability_index": round(mi, 1), "mi_band": mi_band(mi),
+        "worst_file": worst[0] if worst else None,
+        "worst_file_mi": round(worst[1], 1) if worst else None,
+        "technical_debt": tdr,
     }

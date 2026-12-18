@@ -3,9 +3,9 @@ requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ai-repo"
-version = "2.0.0"
-description = "AI-friendly coding project toolkit — taste, slop, drift, sync, ci, health"
+name = "repo-guard"
+version = "3.0.0"
+description = "Repository Quality & Taste Auditor — syntax, test coverage, slop, drift, conventions"
 requires-python = ">=3.11"
 dependencies = [
     "libcst>=1.0.0",
@@ -14,39 +14,67 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# SOTA SAST bridge — optional; quality --security is a no-op without it.
 security = ["semgrep>=1.0"]
 dev = ["pytest>=7", "coverage>=7"]
 
-# Console entry: `ai-repo` dispatches analysis commands to the detector modules
-# (installable everywhere). The full shell CLI (new/init/ci/sync/health) remains
-# ai-repo.sh in a source checkout.
 [project.scripts]
+repo-guard = "ai_repo_cli:main"
 ai-repo = "ai_repo_cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
+packages = ["repo_guard_ui"]
 # Every module in src/ must be listed here. A missing entry is invisible in a
 # dev checkout (src/ is on sys.path) and fatal once installed — adding
 # `scoring.py` without this line broke `ai-repo drift` with ModuleNotFoundError
 # for anyone who pip-installed it. tests/test_packaging.py enforces the match.
 py-modules = [
+    "agent_runtime",
+    "ai_guard",
     "ai_repo_cli",
     "baseline",
+    "cli_scaffolding",
+    "cognitive_complexity",
     "config",
     "coverage_gate",
+    "dashboard_assets",
+    "dashboard_server",
+    "dashboard_views",
+    "dashboard_visuals",
     "dep_graph",
     "drift_detector",
+    "git_forensics",
+    "gitignore_filter",
+    "mcp_guard",
     "metrics",
+    "reachability",
+    "reporters",
+    "sarif_reporter",
+    "sbom",
+    "sbom_parsers",
     "sca",
     "scoring",
+    "secret_engine",
     "security_bridge",
+    "security_rules",
     "slop_detector",
+    "slop_models",
+    "slop_python",
+    "slop_security",
+    "slop_universal",
     "structure_detector",
     "taste_extractor",
+    "taste_python",
+    "taste_render",
+    "taste_universal",
     "ts_engine",
     "vendoring",
+    "vex",
+    "workbench_ops",
 ]
+
+[tool.setuptools.package-data]
+repo_guard_ui = ["dist/*", "dist/assets/*"]
 
 [tool.ruff]
 line-length = 100

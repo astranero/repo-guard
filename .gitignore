@@ -2,6 +2,8 @@
 # (bdist.macosx-*), so committing them creates conflicts across machines.
 build/
 dist/
+!src/repo_guard_ui/dist/
+!src/repo_guard_ui/dist/**
 *.egg-info/
 
 # Python bytecode / caches
@@ -15,6 +17,8 @@ __pycache__/
 .venv/
 venv/
 .env
+frontend/node_modules/
+*.tsbuildinfo
 
 # Magpie plugin data (flashcard decks etc.) — not part of this tool
 .magpie/

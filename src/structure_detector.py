@@ -18,6 +18,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import gitignore_filter
+
 AGENTS_MAX_LINES = 150      # research: token-budget ceiling for context files
 BIG_FILE_LINES = 600        # a single file an agent must hold in context
 
@@ -41,66 +43,85 @@ class StructureFinding:
                 "confidence": self.confidence}
 
 
-def analyze_structure(root: Path, cfg: dict = None) -> list:
+def _check_context_files(root: Path, agents_max: int) -> list:
+    """Check presence and sizing of AGENTS.md, CLAUDE.md symlink, `.ai/`, and README."""
     findings = []
-    root = Path(root)
-    scfg = (cfg or {}).get("structure", {})
-    agents_max = scfg.get("agents_max_lines", AGENTS_MAX_LINES)
-    big_file = scfg.get("big_file_lines", BIG_FILE_LINES)
-
     agents = root / "AGENTS.md"
     if not agents.exists():
         findings.append(StructureFinding(
             "low", "structure",
             "No AGENTS.md — add the standardized machine-readable context layer for AI agents",
-            "AGENTS.md"))
+            "AGENTS.md",
+        ))
     else:
-        n = len(agents.read_text(errors="replace").splitlines())
-        if n > agents_max:
+        line_count = len(agents.read_text(errors="replace").splitlines())
+        if line_count > agents_max:
             findings.append(StructureFinding(
                 "low", "structure",
-                f"AGENTS.md is {n} lines (> {agents_max}) — trim to protect agent prefill/token budget",
-                "AGENTS.md"))
+                f"AGENTS.md is {line_count} lines (> {agents_max}) — trim to protect agent prefill/token budget",
+                "AGENTS.md",
+            ))
 
     claude = root / "CLAUDE.md"
     if claude.exists() and not claude.is_symlink():
         findings.append(StructureFinding(
             "low", "structure",
             "CLAUDE.md is a regular file — symlink it to AGENTS.md so there's one canonical source",
-            "CLAUDE.md"))
+            "CLAUDE.md",
+        ))
     elif claude.is_symlink() and claude.readlink().name != "AGENTS.md":
         findings.append(StructureFinding(
             "low", "structure",
             f"CLAUDE.md symlinks to '{claude.readlink()}', expected AGENTS.md",
-            "CLAUDE.md"))
+            "CLAUDE.md",
+        ))
 
     if not (root / ".ai").is_dir():
         findings.append(StructureFinding(
             "low", "structure",
             "No .ai/ context hub — add .ai/ for rules, memory, and skills separate from code",
-            ".ai/"))
-
-    if not any((root / n).exists() for n in ("README.md", "README.rst", "README")):
+            ".ai/",
+        ))
+    if not any((root / name).exists() for name in ("README.md", "README.rst", "README")):
         findings.append(StructureFinding(
-            "low", "structure", "No README — agents and humans lack an entry point", "README.md"))
+            "low", "structure", "No README — agents and humans lack an entry point", "README.md",
+        ))
+    return findings
 
-    # Oversized source files (god-files) — hard to hold in an agent's context.
-    src_files, test_files = [], []
-    for f in root.rglob("*"):
-        if f.suffix not in CODE_EXTS or any(p in EXCLUDE_DIRS for p in f.parts):
-            continue
-        name = f.name.lower()
-        (test_files if ("test" in name or "spec" in name) else src_files).append(f)
+
+def _scan_large_and_test_files(root: Path, big_file: int) -> tuple[list, list, list]:
+    """Walk code files, flag oversized files, and return `(large_findings, src_files, test_files)`."""
+    findings, src_files, test_files = [], [], []
+    resolved_root = root.resolve()
+    candidates = gitignore_filter.walk_files(
+        resolved_root, extensions=CODE_EXTS, exclude_dirs=EXCLUDE_DIRS, respect_gitignore=True,
+    )
+    for filepath in candidates:
+        name = filepath.name.lower()
+        (test_files if ("test" in name or "spec" in name) else src_files).append(filepath)
         try:
-            n = len(f.read_text(errors="replace").splitlines())
+            line_count = len(filepath.read_text(errors="replace").splitlines())
         except OSError:
             continue
-        if n > big_file:
+        if line_count > big_file:
             findings.append(StructureFinding(
                 "low", "structure",
-                f"Large file ({n} lines > {big_file}) — consider splitting for agent context",
-                str(f.relative_to(root))))
+                f"Large file ({line_count} lines > {big_file}) — consider splitting for agent context",
+                str(filepath.relative_to(resolved_root)),
+            ))
+    return findings, src_files, test_files
 
+
+def analyze_structure(root: Path, cfg: dict = None) -> list:
+    """Audit repository structure, AI context files, god-files, and test health."""
+    root = Path(root)
+    scfg = (cfg or {}).get("structure", {})
+    agents_max = scfg.get("agents_max_lines", AGENTS_MAX_LINES)
+    big_file = scfg.get("big_file_lines", BIG_FILE_LINES)
+
+    findings = _check_context_files(root, agents_max)
+    large_findings, src_files, test_files = _scan_large_and_test_files(root, big_file)
+    findings.extend(large_findings)
     findings.extend(_testing_findings(src_files, test_files, cfg))
     return findings
 
@@ -180,8 +201,12 @@ def main():
     import config as _config
     cfg = _config.load(root)
     findings = _config.filter_disabled(cfg, analyze_structure(root, cfg))
-    n_files = sum(1 for f in root.rglob("*")
-                  if f.suffix in CODE_EXTS and not any(p in EXCLUDE_DIRS for p in f.parts))
+    n_files = len(gitignore_filter.walk_files(
+        root,
+        extensions=CODE_EXTS,
+        exclude_dirs=EXCLUDE_DIRS,
+        respect_gitignore=True,
+    ))
     s = score(findings, n_files)
     if args.json:
         print(json.dumps({

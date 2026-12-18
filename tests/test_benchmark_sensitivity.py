@@ -105,8 +105,12 @@ class TestRuleSignaturesAreSpecific(unittest.TestCase):
     def test_every_signature_names_a_category_the_tool_emits(self):
         import drift_detector as dd
         import slop_detector as sd
+        import slop_models
+        import slop_python
+        import slop_security
+        import slop_universal
         emitted = set()
-        for module in (sd, dd):
+        for module in (sd, slop_models, slop_python, slop_universal, slop_security, dd):
             src = pathlib.Path(module.__file__).read_text()
             import re
             emitted.update(re.findall(r'category="([a-z_]+)"', src))
@@ -120,13 +124,14 @@ class TestThresholdsHaveOneSourceOfTruth(unittest.TestCase):
     """Duplicated defaults drift apart, and the shadowed copy wins silently."""
 
     def test_slop_detector_declares_no_shadow_constants(self):
-        src = (ROOT / "src" / "slop_detector.py").read_text()
         import re
-        for name in ("COMPLEXITY_MAX", "LENGTH_MAX", "DEPTH_MAX", "PARAMS_MAX"):
-            with self.subTest(constant=name):
-                self.assertIsNone(
-                    re.search(rf"^{name}\s*=", src, re.MULTILINE),
-                    f"{name} shadows config.DEFAULTS and cannot take effect")
+        for fname in ("slop_detector.py", "slop_models.py", "slop_python.py", "slop_universal.py"):
+            src = (ROOT / "src" / fname).read_text()
+            for name in ("COMPLEXITY_MAX", "LENGTH_MAX", "DEPTH_MAX", "PARAMS_MAX"):
+                with self.subTest(file=fname, constant=name):
+                    self.assertIsNone(
+                        re.search(rf"^{name}\s*=", src, re.MULTILINE),
+                        f"{name} in {fname} shadows config.DEFAULTS and cannot take effect")
 
     def test_config_defaults_supply_every_complexity_limit(self):
         for key in ("max_complexity", "max_length", "max_depth", "max_params"):

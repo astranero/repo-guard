@@ -1,0 +1,181 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/*
+ * "Obsidian Instrument" Optical Design Grammar (Dual-calibrated WCAG 2.2 AA + APCA)
+ * Four-step OKLCH tonal ladder, halation-safe primary ink (11:1–14:1 contrast),
+ * desaturated dark-mode semantic chroma (C <= 0.16), Inter cv01/ss03 + weight 510.
+ */
+:root {
+  color-scheme: light;
+  --l0: oklch(0.980 0.003 260);
+  --l1: oklch(1.000 0.000 0);
+  --l2: oklch(0.960 0.004 260);
+  --l3: oklch(0.935 0.005 260);
+  --hairline: oklch(0.18 0.01 260 / 0.10);
+  --hairline-strong: oklch(0.18 0.01 260 / 0.18);
+  --top-bevel: oklch(1 0 0 / 0.90);
+  --ink-1: oklch(0.180 0.012 260);
+  --ink-2: oklch(0.450 0.010 260);
+  --ink-3: oklch(0.580 0.010 260);
+  --accent: oklch(0.550 0.190 264);
+  --accent-soft: oklch(0.550 0.190 264 / 0.10);
+  --sev-crit: oklch(0.53 0.20 18);
+  --sev-warn: oklch(0.55 0.18 72);
+  --sev-info: oklch(0.54 0.17 248);
+  --sev-pass: oklch(0.51 0.16 155);
+  --hero-wash: radial-gradient(ellipse 72% 48% at 50% -18%, oklch(0.55 0.19 264 / 0.07), transparent 72%);
+}
+
+html.dark {
+  color-scheme: dark;
+  --l0: oklch(0.155 0.010 260);
+  --l1: oklch(0.185 0.010 260);
+  --l2: oklch(0.220 0.011 260);
+  --l3: oklch(0.260 0.012 260);
+  --hairline: oklch(1 0 0 / 0.07);
+  --hairline-strong: oklch(1 0 0 / 0.13);
+  --top-bevel: oklch(1 0 0 / 0.04);
+  --ink-1: oklch(0.930 0.008 260);
+  --ink-2: oklch(0.740 0.010 260);
+  --ink-3: oklch(0.580 0.010 260);
+  --accent: oklch(0.660 0.160 264);
+  --accent-soft: oklch(0.660 0.160 264 / 0.14);
+  --sev-crit: oklch(0.70 0.16 18);
+  --sev-warn: oklch(0.74 0.15 76);
+  --sev-info: oklch(0.71 0.14 248);
+  --sev-pass: oklch(0.72 0.15 156);
+  --hero-wash: radial-gradient(ellipse 72% 48% at 50% -18%, oklch(0.66 0.16 264 / 0.13), transparent 72%);
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-feature-settings: "cv01" 1, "ss03" 1;
+  background: var(--l0);
+  color: var(--ink-1);
+}
+
+.app-bg {
+  background-color: var(--l0);
+  background-image: var(--hero-wash);
+  background-repeat: no-repeat;
+  background-size: 100% 380px;
+}
+
+.ui-label {
+  font-weight: 510;
+}
+
+.ui-strong {
+  font-weight: 590;
+}
+
+.rg-card {
+  background: var(--l1);
+  border: 1px solid var(--hairline);
+  box-shadow: inset 0 1px 0 0 var(--top-bevel);
+}
+
+.rg-card-hover {
+  transition: border-color 140ms cubic-bezier(0.2, 0, 0, 1), background-color 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.rg-card-hover:hover {
+  border-color: var(--hairline-strong);
+  background: var(--l2);
+}
+
+.rg-surface-alt {
+  background: var(--l2);
+  border: 1px solid var(--hairline);
+}
+
+.rg-divider,
+.rg-divider > * {
+  border-color: var(--hairline);
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+button:focus:not(:focus-visible) {
+  outline: none;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Resizable split-pane separator handle */
+.rg-split-handle {
+  position: relative;
+  width: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  transition: background-color 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.rg-split-handle::after {
+  content: "";
+  width: 1px;
+  height: 100%;
+  background: var(--hairline);
+  transition: width 140ms ease, background-color 140ms ease;
+}
+
+.rg-split-handle:hover::after,
+.rg-split-handle[data-separator="active"]::after,
+.rg-split-handle:focus-visible::after {
+  width: 2px;
+  background: var(--accent);
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: oklch(0.55 0.01 260 / 0.28);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: oklch(0.55 0.01 260 / 0.48);
+}
+
+@keyframes rg-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-up {
+  animation: rg-fade-up 160ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

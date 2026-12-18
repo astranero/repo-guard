@@ -43,7 +43,11 @@ the old one (click 97.9 → 89.5). The old numbers were inflated by a denominato
 that grew with file count. Any threshold above ~80 should be re-checked against
 a fresh run.
 """
+from __future__ import annotations
+
 import math
+from pathlib import Path
+from typing import Any, Iterable
 
 # Deduction points per finding severity. Drift and quality historically used
 # different weights; both are kept so neither detector's balance shifts.
@@ -62,12 +66,12 @@ MIN_KLOC = 0.5
 SCALE = 25.0
 
 
-def deduction_points(findings, points: dict) -> int:
+def deduction_points(findings: Iterable[Any], points: dict[str, int]) -> int:
     """Total weighted deduction points for a finding list."""
     return sum(points.get(getattr(f, "severity", "low"), 0) for f in findings)
 
 
-def health_score(findings, code_lines: int, points: dict) -> float:
+def health_score(findings: Iterable[Any], code_lines: int, points: dict[str, int]) -> float:
     """0-100 health score from finding severity and codebase size.
 
     `code_lines` is the total analysed line count. Passing 0 yields 100.0:
@@ -83,13 +87,12 @@ def health_score(findings, code_lines: int, points: dict) -> float:
     return max(0.0, 100.0 - SCALE * math.log10(1.0 + density))
 
 
-def count_lines(root, rel_paths) -> int:
+def count_lines(root: Path | str, rel_paths: Iterable[str]) -> int:
     """Total line count over `rel_paths`, resolved against `root`.
 
     Unreadable files count as zero rather than raising: a scoring helper must
     not be the thing that crashes a scan.
     """
-    from pathlib import Path
     total = 0
     for rel in rel_paths:
         try:
@@ -99,11 +102,34 @@ def count_lines(root, rel_paths) -> int:
     return total
 
 
-def severity_metadata(findings) -> dict:
+def severity_metadata(findings: list[Any]) -> dict[str, int]:
     """The severity breakdown every report carries."""
     return {
         "total_findings": len(findings),
         "high_severity": sum(1 for f in findings if f.severity == "high"),
         "medium_severity": sum(1 for f in findings if f.severity == "medium"),
         "low_severity": sum(1 for f in findings if f.severity == "low"),
+    }
+
+
+def finding_to_dict(finding: Any) -> dict[str, Any]:
+    """Serialize any detector finding dataclass into a plain dictionary."""
+    return {
+        "severity": finding.severity,
+        "category": finding.category,
+        "message": finding.message,
+        "file": finding.file,
+        "line": finding.line,
+        "confidence": round(finding.confidence, 2),
+    }
+
+
+def report_to_dict(report: Any) -> dict[str, Any]:
+    """Serialize any detector report dataclass into a plain dictionary."""
+    return {
+        "project_name": report.project_name,
+        "files_analyzed": report.files_analyzed,
+        "findings": [f.to_dict() for f in report.findings],
+        "score": round(report.score, 1),
+        "metadata": report.metadata,
     }

@@ -14,100 +14,90 @@ components via Tarjan's algorithm (iterative — no recursion limit risk).
 """
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+import gitignore_filter
 
 # Authoritative stdlib list (3.10+). An import whose root is stdlib can never be
 # an intra-project edge — without this guard a project file named `types.py` or
 # `parser.py` shadows the stdlib module and fabricates cycles.
 _STDLIB = set(getattr(sys, "stdlib_module_names", ()))
 
-# Conventional source roots: a file under one of these is importable by the path
-# *relative to that root*, not by its bare filename.
-SOURCE_ROOT_NAMES = {'src', 'lib', 'app'}
+SOURCE_ROOT_NAMES = {"src", "lib", "app"}
+DOTTED_EXTS = {".py"}
+PATHY_EXTS = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
+EXCLUDE_DIRS = {
+    ".git", "__pycache__", ".venv", "venv", "env", "node_modules",
+    "dist", "build", ".eggs", "site-packages", ".tox", "target", "vendor",
+}
 
-# Extensions we resolve imports for, grouped by resolution strategy.
-DOTTED_EXTS = {'.py'}                                   # module.sub.name
-PATHY_EXTS = {'.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx'}  # './rel/path'
-
-EXCLUDE_DIRS = {'.git', '__pycache__', '.venv', 'venv', 'env', 'node_modules',
-                'dist', 'build', '.eggs', 'site-packages', '.tox', 'target', 'vendor'}
-
-# Python: `import a.b`, `from a.b import c, d`, `from . import x`, `from .mod import y`
-# `names` is captured because `from pkg import mod` imports a *module*, so the
-# real edge target may be `pkg.mod` rather than `pkg`.
 _PY_IMPORT = re.compile(
-    r'^\s*(?:from\s+(?P<from>[.\w]+)\s+import\s+(?P<names>[\w*,\s()]+)'
-    r'|import\s+(?P<import>[.\w]+(?:\s*,\s*[.\w]+)*))',
-    re.MULTILINE)
-# JS/TS: `import ... from './x'`, `require('./x')`, `export ... from './x'`
-_JS_IMPORT = re.compile(
-    r"""(?:from|require\()\s*['"](?P<path>[^'"]+)['"]""")
+    r"^\s*(?:from\s+(?P<from>[.\w]+)\s+import\s+(?P<names>[\w*,\s()]+)"
+    r"|import\s+(?P<import>[.\w]+(?:\s*,\s*[.\w]+)*))",
+    re.MULTILINE,
+)
+_JS_IMPORT = re.compile(r"""(?:from|require\()\s*['"](?P<path>[^'"]+)['"]""")
+
+
+def _is_type_checking_test(test) -> bool:
+    """Return True if an `if` test checks `TYPE_CHECKING`."""
+    import ast
+    if isinstance(test, ast.Name):
+        return test.id == "TYPE_CHECKING"
+    if isinstance(test, ast.Attribute):
+        return test.attr == "TYPE_CHECKING"
+    return False
+
+
+def _yield_stmt_imports(node):
+    """Yield dotted import tokens from one `ast.Import` or `ast.ImportFrom` statement."""
+    import ast
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            yield alias.name
+    elif isinstance(node, ast.ImportFrom):
+        base = ("." * (node.level or 0)) + (node.module or "")
+        yield base
+        sep = "" if base.endswith(".") else "."
+        for alias in node.names:
+            if alias.name != "*":
+                yield f"{base}{sep}{alias.name}"
+
+
+def _yield_regex_imports(src: str):
+    """Fallback regex Python import extraction when AST parsing fails."""
+    for match in _PY_IMPORT.finditer(src):
+        if match.group("from"):
+            yield match.group("from").strip()
+        elif match.group("import"):
+            for token in match.group("import").split(","):
+                yield token.strip()
 
 
 def _py_import_tokens(src: str):
-    """Module-level Python import targets, via AST.
-
-    Deliberately EXCLUDES:
-      - imports under `if TYPE_CHECKING:` — these exist specifically to break
-        runtime cycles, so counting them fabricates cycles (this produced a false
-        11-module "cycle" in click via `globals.py` ⇄ `core.py`);
-      - imports nested inside functions/methods — also a deliberate
-        cycle-breaking / lazy-loading technique.
-
-    Yields dotted tokens; `from pkg import mod` yields both `pkg` and `pkg.mod`
-    because the imported name may itself be a module.
-    Falls back to a regex scan when the file does not parse.
-    """
+    """Module-level Python import targets via AST, excluding `TYPE_CHECKING` and lazy imports."""
     import ast
     try:
         tree = ast.parse(src)
     except SyntaxError:
-        for m in _PY_IMPORT.finditer(src):
-            if m.group('from'):
-                yield m.group('from').strip()
-            elif m.group('import'):
-                for t in m.group('import').split(','):
-                    yield t.strip()
+        yield from _yield_regex_imports(src)
         return
 
-    def is_type_checking(test) -> bool:
-        if isinstance(test, ast.Name):
-            return test.id == 'TYPE_CHECKING'
-        if isinstance(test, ast.Attribute):
-            return test.attr == 'TYPE_CHECKING'
-        return False
-
-    for node in tree.body:                     # module level only
-        if isinstance(node, ast.Import):
-            for a in node.names:
-                yield a.name
-        elif isinstance(node, ast.ImportFrom):
-            base = ('.' * (node.level or 0)) + (node.module or '')
-            yield base
-            for a in node.names:
-                if a.name != '*':
-                    sep = '' if base.endswith('.') else '.'
-                    yield f"{base}{sep}{a.name}"
-        elif isinstance(node, ast.If) and not is_type_checking(node.test):
-            # e.g. `if sys.version_info >= (3, 11): import tomllib`
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            yield from _yield_stmt_imports(node)
+        elif isinstance(node, ast.If) and not _is_type_checking_test(node.test):
             for sub in node.body + node.orelse:
-                if isinstance(sub, ast.Import):
-                    for a in sub.names:
-                        yield a.name
-                elif isinstance(sub, ast.ImportFrom):
-                    base = ('.' * (sub.level or 0)) + (sub.module or '')
-                    yield base
-                    for a in sub.names:
-                        if a.name != '*':
-                            sep = '' if base.endswith('.') else '.'
-                            yield f"{base}{sep}{a.name}"
+                yield from _yield_stmt_imports(sub)
 
 
 def _iter_source_files(root: Path):
-    for f in root.rglob("*"):
-        if f.suffix in (DOTTED_EXTS | PATHY_EXTS) and not any(
-                p in EXCLUDE_DIRS for p in f.parts):
-            yield f
+    yield from gitignore_filter.walk_files(
+        root,
+        extensions=DOTTED_EXTS | PATHY_EXTS,
+        exclude_dirs=EXCLUDE_DIRS,
+        respect_gitignore=True,
+    )
 
 
 def _py_module_keys(rel: Path):
@@ -132,51 +122,81 @@ def _py_module_keys(rel: Path):
     return keys
 
 
+def _build_indexes(files: list[Path], rels: dict[Path, str]) -> tuple[dict, dict]:
+    """Index Python dotted modules and JS/TS POSIX stems to canonical POSIX keys."""
+    dotted_index: dict[str, str] = {}
+    path_index: dict[str, str] = {}
+    for filepath in files:
+        rel_posix = rels[filepath]
+        rel = PurePosixPath(rel_posix)
+        if filepath.suffix in DOTTED_EXTS:
+            for key in _py_module_keys(rel):
+                dotted_index.setdefault(key, rel_posix)
+        else:
+            stem = rel.with_suffix('')
+            path_index.setdefault(stem.as_posix(), rel_posix)
+            if stem.name == 'index':                    # ./dir → ./dir/index.ts
+                path_index.setdefault(stem.parent.as_posix(), rel_posix)
+    return dotted_index, path_index
+
+
+def _collect_py_edges(src: str, me: str, me_path: PurePosixPath, dotted_index: dict) -> set[str]:
+    """Resolve intra-project Python import edges for a single module."""
+    targets: set[str] = set()
+    for token in _py_import_tokens(src):
+        if not token:
+            continue
+        target = _resolve_dotted(token, me_path, dotted_index)
+        if target and target != me:
+            targets.add(target)
+    return targets
+
+
+def _collect_js_edges(src: str, me: str, me_path: PurePosixPath, path_index: dict) -> set[str]:
+    """Resolve intra-project relative JS/TS import edges for a single module."""
+    targets: set[str] = set()
+    for match in _JS_IMPORT.finditer(src):
+        spec = match.group("path")
+        if not spec.startswith("."):
+            continue
+        target = _resolve_relative(spec, me_path, path_index)
+        if target and target != me:
+            targets.add(target)
+    return targets
+
+
+def _collect_file_edges(
+    filepath: Path,
+    me: str,
+    dotted_index: dict,
+    path_index: dict,
+) -> set[str]:
+    """Resolve all intra-project import targets for a single file."""
+    try:
+        src = filepath.read_text(errors="replace")
+    except OSError:
+        return set()
+    me_path = PurePosixPath(me)
+    if filepath.suffix in DOTTED_EXTS:
+        return _collect_py_edges(src, me, me_path, dotted_index)
+    return _collect_js_edges(src, me, me_path, path_index)
+
+
 def build_graph(root: Path) -> tuple:
-    """Return (edges, files) where edges maps rel_path -> set(rel_path).
+    """Return (edges, files) where edges maps POSIX rel_path -> set(POSIX rel_path).
 
     Only intra-project imports become edges.
     """
     root = Path(root)
-    files = [f for f in _iter_source_files(root)]
-    rels = {f: str(f.relative_to(root)) for f in files}
-
-    # Index: dotted module key -> rel path (Python), and normalized path -> rel.
-    dotted_index: dict = {}
-    path_index: dict = {}
-    for f in files:
-        rel = Path(rels[f])
-        if f.suffix in DOTTED_EXTS:
-            for key in _py_module_keys(rel):
-                dotted_index.setdefault(key, rels[f])
-        else:
-            stem = rel.with_suffix('')
-            path_index.setdefault(str(stem), rels[f])
-            if stem.name == 'index':                    # ./dir → ./dir/index.ts
-                path_index.setdefault(str(stem.parent), rels[f])
-
-    edges: dict = {rels[f]: set() for f in files}
-    for f in files:
-        try:
-            src = f.read_text(errors='replace')
-        except OSError:
-            continue
-        me = rels[f]
-        if f.suffix in DOTTED_EXTS:
-            for token in _py_import_tokens(src):
-                if not token:
-                    continue
-                target = _resolve_dotted(token, Path(me), dotted_index)
-                if target and target != me:
-                    edges[me].add(target)
-        else:
-            for m in _JS_IMPORT.finditer(src):
-                spec = m.group('path')
-                if not spec.startswith('.'):
-                    continue                            # bare specifier = package
-                target = _resolve_relative(spec, Path(me), path_index)
-                if target and target != me:
-                    edges[me].add(target)
+    files = list(_iter_source_files(root))
+    # Use POSIX separators consistently so Windows paths match JS/TS specifiers
+    # and config layer rules.
+    rels = {f: f.relative_to(root).as_posix() for f in files}
+    dotted_index, path_index = _build_indexes(files, rels)
+    edges = {
+        rels[f]: _collect_file_edges(f, rels[f], dotted_index, path_index)
+        for f in files
+    }
     return edges, [rels[f] for f in files]
 
 
@@ -211,8 +231,10 @@ def _resolve_dotted(token: str, me: Path, index: dict):
 
 
 def _resolve_relative(spec: str, me: Path, index: dict):
-    """Resolve a JS/TS relative specifier to a project-relative file, or None."""
-    target = (me.parent / spec).as_posix()
+    """Resolve a JS/TS relative specifier to a project-relative POSIX path, or None."""
+    parent_posix = me.parent.as_posix()
+    spec_posix = spec.replace('\\', '/')
+    target = f"{parent_posix}/{spec_posix}" if parent_posix not in ('', '.') else spec_posix
     # normalize ./ and ../ segments
     stack: list = []
     for part in target.split('/'):
@@ -231,57 +253,87 @@ def _resolve_relative(spec: str, me: Path, index: dict):
     return None
 
 
+def _tarjan_pop_component(node: str, stack: list, on_stack: dict) -> list:
+    """Pop one strongly-connected component rooted at `node` off Tarjan's stack."""
+    comp = []
+    while True:
+        member = stack.pop()
+        on_stack[member] = False
+        comp.append(member)
+        if member == node:
+            return comp
+
+
+def _tarjan_step_children(
+    node: str,
+    children,
+    edges: dict,
+    state: dict,
+) -> bool:
+    """Advance one unvisited child for `node`, returning True if DFS descended."""
+    for child in children:
+        if child not in edges:
+            continue
+        if child not in state["index"]:
+            idx = state["counter"]
+            state["counter"] = idx + 1
+            state["index"][child] = state["low"][child] = idx
+            state["stack"].append(child)
+            state["on_stack"][child] = True
+            state["work"].append((child, iter(sorted(edges.get(child, ())))))
+            return True
+        if state["on_stack"].get(child):
+            state["low"][node] = min(state["low"][node], state["index"][child])
+    return False
+
+
+def _tarjan_dfs_from(start: str, edges: dict, state: dict, result: list) -> None:
+    """Run iterative Tarjan DFS starting at `start` and append any cycles to `result`."""
+    idx = state["counter"]
+    state["counter"] = idx + 1
+    state["index"][start] = state["low"][start] = idx
+    state["stack"].append(start)
+    state["on_stack"][start] = True
+    state["work"].append((start, iter(sorted(edges.get(start, ())))))
+
+    while state["work"]:
+        node, children = state["work"][-1]
+        if _tarjan_step_children(node, children, edges, state):
+            continue
+        state["work"].pop()
+        if state["work"]:
+            parent = state["work"][-1][0]
+            state["low"][parent] = min(state["low"][parent], state["low"][node])
+        if state["low"][node] == state["index"][node]:
+            comp = _tarjan_pop_component(node, state["stack"], state["on_stack"])
+            if len(comp) > 1 or node in edges.get(node, ()):
+                result.append(sorted(comp))
+
+
 def find_cycles(edges: dict) -> list:
     """Strongly-connected components with >1 node, or self-loops (Tarjan, iterative)."""
-    index_of: dict = {}
-    low: dict = {}
-    on_stack: dict = {}
-    stack: list = []
+    state = {"index": {}, "low": {}, "on_stack": {}, "stack": [], "work": [], "counter": 0}
     result: list = []
-    counter = [0]
-
     for start in edges:
-        if start in index_of:
-            continue
-        work = [(start, iter(sorted(edges.get(start, ()))))]
-        index_of[start] = low[start] = counter[0]
-        counter[0] += 1
-        stack.append(start)
-        on_stack[start] = True
-
-        while work:
-            node, children = work[-1]
-            advanced = False
-            for child in children:
-                if child not in edges:
-                    continue
-                if child not in index_of:
-                    index_of[child] = low[child] = counter[0]
-                    counter[0] += 1
-                    stack.append(child)
-                    on_stack[child] = True
-                    work.append((child, iter(sorted(edges.get(child, ())))))
-                    advanced = True
-                    break
-                if on_stack.get(child):
-                    low[node] = min(low[node], index_of[child])
-            if advanced:
-                continue
-            work.pop()
-            if work:
-                parent = work[-1][0]
-                low[parent] = min(low[parent], low[node])
-            if low[node] == index_of[node]:
-                comp = []
-                while True:
-                    w = stack.pop()
-                    on_stack[w] = False
-                    comp.append(w)
-                    if w == node:
-                        break
-                if len(comp) > 1 or node in edges.get(node, ()):
-                    result.append(sorted(comp))
+        if start not in state["index"]:
+            _tarjan_dfs_from(start, edges, state, result)
     return result
+
+
+def _layer_of(rel: str, layers: list):
+    """Return the most-specific layer spec whose path matches `rel`."""
+    rel_posix = rel.replace('\\', '/')
+    best = None
+    best_len = -1
+    for spec in layers:
+        raw_path = spec.get('path')
+        if not raw_path:
+            continue
+        layer_path = raw_path.replace('\\', '/')
+        if layer_path in rel_posix and len(layer_path) > best_len:
+            best = spec
+            best_len = len(layer_path)
+    return best
 
 
 def layer_violations(edges: dict, layers: list) -> list:
@@ -295,24 +347,14 @@ def layer_violations(edges: dict, layers: list) -> list:
     if not layers:
         return []
 
-    def layer_of(rel: str):
-        best = None
-        for spec in layers:
-            p = spec.get('path')
-            if p and p in rel:
-                # longest path wins (most specific)
-                if best is None or len(p) > len(best.get('path', '')):
-                    best = spec
-        return best
-
     out = []
     for src, dsts in edges.items():
-        ls = layer_of(src)
+        ls = _layer_of(src, layers)
         if not ls:
             continue
         allowed = set(ls.get('may_depend_on') or [])
         for dst in sorted(dsts):
-            ld = layer_of(dst)
+            ld = _layer_of(dst, layers)
             if not ld or ld['name'] == ls['name']:
                 continue
             if ld['name'] not in allowed:

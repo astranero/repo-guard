@@ -54,6 +54,15 @@ class TestPackagingCompleteness(unittest.TestCase):
         self.assertIn(f"def {func}(", (SRC / f"{module}.py").read_text(),
                       f"{module}.py does not define {func}()")
 
+    def test_workbench_ui_assets_are_packaged(self):
+        text = (ROOT / "pyproject.toml").read_text()
+        self.assertIn('"repo_guard_ui"', text)
+        self.assertIn("repo_guard_ui =", text)
+        self.assertTrue(
+            (SRC / "repo_guard_ui" / "dist" / "index.html").is_file(),
+            "src/repo_guard_ui/dist/index.html missing — run `npm run build` in frontend/",
+        )
+
 
 class TestDeclaredDependencies(unittest.TestCase):
     """Runtime imports must be covered by `dependencies`, or a clean install

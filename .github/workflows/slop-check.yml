@@ -14,17 +14,17 @@ jobs:
   quality:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # --diff needs both sides of the comparison in the local clone.
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
 
-      - name: Install ai-repo
-        run: pip install ai-repo
+      - name: Install repo-guard
+        run: pip install repo-guard
 
       # Optional but recommended: raises security recall 0.71 -> 0.86 (F1 0.92).
       # semgrep is a standalone TOOL, so pipx keeps it out of the app's env.
@@ -34,22 +34,27 @@ jobs:
         continue-on-error: true
 
       - name: Check changed files only
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          THRESHOLD: "70"
         run: |
-          ai-repo check . \
-            --diff "origin/${{ github.base_ref }}...HEAD" \
-            --threshold 70 \
-            | tee check_output.txt
+          set -o pipefail
+          repo-guard check . \
+            --diff "origin/$BASE_REF...HEAD" \
+            --threshold "$THRESHOLD" \
+            2>&1 | tee check_output.txt
 
       - name: Comment on the pull request
         if: always()
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const fs = require('fs');
+            if (!fs.existsSync('check_output.txt')) return;
             const output = fs.readFileSync('check_output.txt', 'utf8');
-            github.rest.issues.createComment({
+            await github.rest.issues.createComment({
               issue_number: context.issue.number,
               owner: context.repo.owner,
               repo: context.repo.repo,
-              body: '## ai-repo\n\n```\n' + output.slice(0, 60000) + '\n```',
+              body: '## repo-guard\n\n```\n' + output.slice(0, 60000) + '\n```',
             });
