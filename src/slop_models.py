@@ -141,11 +141,11 @@ def get_changed_files(root: Path, diff_range: str) -> list[Path]:
                 if filepath.exists():
                     files.append(filepath)
         return files
-    except Exception:
+    except (subprocess.SubprocessError, OSError):
         return []
 
 
-def _rescore(report: SlopReport, root: Path | str | None = None) -> list[SlopFinding]:
+def rescore(report: SlopReport, root: Path | str | None = None) -> list[SlopFinding]:
     """Recompute health score and severity metadata after external merges."""
     report.score = scoring.health_score(
         report.findings,
@@ -154,6 +154,9 @@ def _rescore(report: SlopReport, root: Path | str | None = None) -> list[SlopFin
     )
     report.metadata = scoring.severity_metadata(report.findings)
     return report.findings
+
+
+_rescore = rescore
 
 
 def _resolve_baseline_path(baseline_arg: str | Path, root: Path) -> Path:

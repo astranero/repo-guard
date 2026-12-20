@@ -267,12 +267,14 @@ def _write(files: dict) -> pathlib.Path:
 
 
 def quality_findings(files: dict):
+    """Run PythonSlopDetector against an in-memory file mapping."""
     root = _write(files)
     return sd.PythonSlopDetector(root, {}).analyze_files(
         [root / n for n in files]).findings
 
 
 def drift_findings(files: dict):
+    """Run DriftDetector against an in-memory file mapping."""
     root = _write(files)
     return dd.DriftDetector(root).analyze_files([root / n for n in files]).findings
 
@@ -283,6 +285,26 @@ def _fires(findings, rule: str) -> bool:
     return any(f.category in categories and needle in f.message for f in findings)
 
 
+def _record_case(stats: dict, misses: list, rule: str, label: str, hit: bool, files: dict) -> None:
+    if label == "bad":
+        stats["TP" if hit else "FN"] += 1
+        if not hit:
+            misses.append(("FN", rule, files))
+    else:
+        stats["FP" if hit else "TN"] += 1
+        if hit:
+            misses.append(("FP", rule, files))
+
+
+def _print_misses(misses: list) -> None:
+    for kind, rule, files in misses:
+        print(f"\n  {kind}  {rule}")
+        for name, src in files.items():
+            lines = src.splitlines()
+            first = lines[0] if lines else ""
+            print(f"      {name}: {first[:70]}")
+
+
 def run(cases, classify, verbose=False):
     """Score one case table, returning per-rule and overall counts."""
     per_rule = {}
@@ -290,24 +312,14 @@ def run(cases, classify, verbose=False):
     for rule, label, files in cases:
         hit = _fires(classify(files), rule)
         stats = per_rule.setdefault(rule, {"TP": 0, "FP": 0, "TN": 0, "FN": 0})
-        if label == "bad":
-            stats["TP" if hit else "FN"] += 1
-            if not hit:
-                misses.append(("FN", rule, files))
-        else:
-            stats["FP" if hit else "TN"] += 1
-            if hit:
-                misses.append(("FP", rule, files))
+        _record_case(stats, misses, rule, label, hit, files)
     if verbose:
-        for kind, rule, files in misses:
-            print(f"\n  {kind}  {rule}")
-            for name, src in files.items():
-                first = src.splitlines()[0] if src.splitlines() else ""
-                print(f"      {name}: {first[:70]}")
+        _print_misses(misses)
     return per_rule
 
 
 def report(per_rule, title):
+    """Print per-rule precision/recall/F1 table and return totals."""
     print(f"\n{title}")
     print("-" * 72)
     print(f"{'rule':32} {'TP':>3} {'FP':>3} {'TN':>3} {'FN':>3} "

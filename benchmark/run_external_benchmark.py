@@ -252,11 +252,9 @@ TAINT_CASES: list[tuple[str, bool, dict[str, str]]] = [
 
 
 # ── 2. CredData-Style Secret Detection Corpus (40 cases: 20 bad, 20 hard traps) ─
-def _build_secret_cases() -> list[tuple[str, bool, str, str]]:
-    gh_tok = "ghp_" + "9kLmN2pQrStUvWxYz7482916350AbCdEfGhJ"
+def _build_positive_secret_cases(gh_tok: str) -> list[tuple[str, bool, str, str]]:
     gh_fg = "github_pat_" + "11AB8C9D0E2F4G6H8J0K2L_9mNpQrStUvWxYzAbCdEfGhJkMnPqRsTuVwXyZ7482916350aBcDeFgH"
-    aws_key = "AKIA" + "47CR9K2M8N7P5Q3R"
-    aws_tmp = "ASIA" + "47CR9K2M8N7P5Q3R"
+    aws_key, aws_tmp = "AKIA" + "47CR9K2M8N7P5Q3R", "ASIA" + "47CR9K2M8N7P5Q3R"
     stripe_key = "sk_live_" + "51H9qX2K8vM3nP7wR4tY6uZ1cB8vN2mK"
     slack_tok = "xoxb-" + "849201746382-7391048265912-kLmNpQrStUvWxYzAbCdEfGhJ"
     ant_key = "sk-ant-" + "api03-8fK2mN9pQ4rS7tU1vW5xY3zA6bC9dE2fG5hJ8kL1mN4pQ7rS"
@@ -268,14 +266,11 @@ def _build_secret_cases() -> list[tuple[str, bool, str, str]]:
     b64_wrapped = base64.b64encode(gh_tok.encode()).decode()
     b64_double = base64.b64encode(b64_wrapped.encode()).decode()
     db_url = "postgresql://admin:" + "P9xK2mQ7vL4nR8wT@db.prod.internal:5432/app"
-    url_wrapped = urllib.parse.quote(db_url, safe="")
-    json_wrapped = json.dumps({"token": stripe_key})
+    url_wrapped, json_wrapped = urllib.parse.quote(db_url, safe=""), json.dumps({"token": stripe_key})
     pem_hdr = "-----BEGIN RSA " + "PRIVATE KEY-----"
     webhook_sec = "whsec_" + "7mK9pQ2rS5tU8vW1xY4zA7bC0dE3fG6hJ9kL2mN5pQ"
     jwt_sec = "K9pQ2rS5tU8vW1xY4zA7bC0dE3fG6hJ9kL2mN5pQ8rS"
-
     return [
-        # 20 Positives
         ("aws-access-key", True, "cfg.py", f'AWS_ACCESS_KEY_ID = "{aws_key}"\n'),
         ("aws-temp-key", True, "cfg.py", f'AWS_SESSION_KEY = "{aws_tmp}"\n'),
         ("github-pat", True, "cfg.py", f'GITHUB_TOKEN = "{gh_tok}"\n'),
@@ -296,7 +291,11 @@ def _build_secret_cases() -> list[tuple[str, bool, str, str]]:
         ("generic-bpe-token", True, "auth.py", f'API_SECRET = "{high_ent}"\n'),
         ("webhook-secret", True, "hook.py", f'WEBHOOK_SECRET = "{webhook_sec}"\n'),
         ("jwt-signing-secret", True, "jwt_cfg.py", f'JWT_SECRET = "{jwt_sec}"\n'),
-        # 20 Hard Negative Traps (must NOT flag)
+    ]
+
+
+def _build_negative_secret_cases(gh_tok: str) -> list[tuple[str, bool, str, str]]:
+    return [
         ("trap-uuid-v4", False, "ids.py", 'REQUEST_TOKEN = "550e8400-e29b-41d4-a716-446655440000"\n'),
         ("trap-git-sha256", False, "lock.py", 'CHECKSUM_HASH = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"\n'),
         ("trap-git-sha1", False, "git.py", 'COMMIT_TOKEN = "11d5960a326750d5838078e36cf38b85af677262"\n'),
@@ -318,6 +317,11 @@ def _build_secret_cases() -> list[tuple[str, bool, str, str]]:
         ("trap-comment-line", False, "cfg.py", f'# Example token format: {gh_tok}\n'),
         ("trap-short-val", False, "cfg.py", 'API_KEY = "abc"\n'),
     ]
+
+
+def _build_secret_cases() -> list[tuple[str, bool, str, str]]:
+    gh_tok = "ghp_" + "9kLmN2pQrStUvWxYz7482916350AbCdEfGhJ"
+    return _build_positive_secret_cases(gh_tok) + _build_negative_secret_cases(gh_tok)
 
 
 # ── 3. OWASP 2025 & AI-Guard Corpus (30 cases: 15 vulnerable, 15 safe) ───────
@@ -367,11 +371,28 @@ def _score_counts(tp: int, fp: int, tn: int, fn: int) -> dict[str, Any]:
     }
 
 
-def run_all() -> dict[str, Any]:
-    """Run all three benchmark suites (100 total cases) and return structured metrics."""
-    # 1. Cross-File Taint (30 repos)
-    tp = fp = tn = fn = 0
-    taint_misses: list[str] = []
+def _tally_result(
+    counts: list[int],
+    misses: list[str],
+    expected_bad: bool,
+    flagged: bool,
+    label: str,
+) -> None:
+    if expected_bad and flagged:
+        counts[0] += 1
+    elif expected_bad:
+        counts[3] += 1
+        misses.append(f"FN: {label}")
+    elif flagged:
+        counts[1] += 1
+        misses.append(f"FP: {label}")
+    else:
+        counts[2] += 1
+
+
+def _run_taint_suite() -> dict[str, Any]:
+    counts = [0, 0, 0, 0]
+    misses: list[str] = []
     for name, expected_bad, files in TAINT_CASES:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -379,78 +400,61 @@ def run_all() -> dict[str, Any]:
                 p = root / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(code, encoding="utf-8")
-            rep = taint_engine.analyze_cross_file_taint(root)
-            flagged = len(rep["cross_file_findings"]) > 0
-        if expected_bad and flagged:
-            tp += 1
-        elif expected_bad and not flagged:
-            fn += 1
-            taint_misses.append(f"FN: {name}")
-        elif not expected_bad and flagged:
-            fp += 1
-            taint_misses.append(f"FP: {name}")
-        else:
-            tn += 1
-    taint_score = _score_counts(tp, fp, tn, fn)
+            flagged = len(taint_engine.analyze_cross_file_taint(root)["cross_file_findings"]) > 0
+        _tally_result(counts, misses, expected_bad, flagged, name)
+    return {**_score_counts(*counts), "misses": misses}
 
-    # 2. CredData-Style Secrets (40 cases)
-    tp = fp = tn = fn = 0
-    secret_misses: list[str] = []
+
+def _run_secret_suite() -> dict[str, Any]:
+    counts = [0, 0, 0, 0]
+    misses: list[str] = []
     for name, expected_bad, fname, code in _build_secret_cases():
         hits = list(security_rules.scan_provider_secrets(code, fname))
-        existing = {h.line for h in hits}
-        hits.extend(secret_engine.scan_bpe_and_encoded_secrets(code, fname, existing_lines=existing))
-        flagged = len(hits) > 0
-        if expected_bad and flagged:
-            tp += 1
-        elif expected_bad and not flagged:
-            fn += 1
-            secret_misses.append(f"FN: {name}")
-        elif not expected_bad and flagged:
-            fp += 1
-            secret_misses.append(f"FP: {name} -> {[h.message for h in hits]}")
-        else:
-            tn += 1
-    secret_score = _score_counts(tp, fp, tn, fn)
+        hits.extend(secret_engine.scan_bpe_and_encoded_secrets(code, fname, existing_lines={h.line for h in hits}))
+        label = f"{name} -> {[h.message for h in hits]}" if (not expected_bad and hits) else name
+        _tally_result(counts, misses, expected_bad, bool(hits), label)
+    return {**_score_counts(*counts), "misses": misses}
 
-    # 3. OWASP 2025 & AI-Guard (30 cases)
-    tp = fp = tn = fn = 0
-    owasp_misses: list[str] = []
+
+def _eval_owasp_case(kind: str, code: str) -> bool:
+    if kind == "unicode":
+        return len(ai_guard.scan_unicode_threats(code, "sample.py")) > 0
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        f = root / "sample.py"
+        f.write_text(code, encoding="utf-8")
+        rep = slop_python.PythonSlopDetector(root, {}).analyze_files([f])
+        return any(
+            x.category == "security" or "bare" in x.message.lower() or "catch-all" in x.message.lower()
+            for x in rep.findings
+        )
+
+
+def _run_owasp_suite() -> dict[str, Any]:
+    counts = [0, 0, 0, 0]
+    misses: list[str] = []
     for name, expected_bad, kind, code in OWASP_CASES:
-        if kind == "unicode":
-            flagged = len(ai_guard.scan_unicode_threats(code, "sample.py")) > 0
-        else:
-            with tempfile.TemporaryDirectory() as tmp:
-                root = pathlib.Path(tmp)
-                f = root / "sample.py"
-                f.write_text(code, encoding="utf-8")
-                rep = slop_python.PythonSlopDetector(root, {}).analyze_files([f])
-                flagged = any(
-                    x.category == "security" or "bare" in x.message.lower() or "catch-all" in x.message.lower()
-                    for x in rep.findings
-                )
-        if expected_bad and flagged:
-            tp += 1
-        elif expected_bad and not flagged:
-            fn += 1
-            owasp_misses.append(f"FN: {name}")
-        elif not expected_bad and flagged:
-            fp += 1
-            owasp_misses.append(f"FP: {name}")
-        else:
-            tn += 1
-    owasp_score = _score_counts(tp, fp, tn, fn)
+        _tally_result(counts, misses, expected_bad, _eval_owasp_case(kind, code), name)
+    return {**_score_counts(*counts), "misses": misses}
 
-    tot_tp = taint_score["tp"] + secret_score["tp"] + owasp_score["tp"]
-    tot_fp = taint_score["fp"] + secret_score["fp"] + owasp_score["fp"]
-    tot_tn = taint_score["tn"] + secret_score["tn"] + owasp_score["tn"]
-    tot_fn = taint_score["fn"] + secret_score["fn"] + owasp_score["fn"]
 
+def run_all() -> dict[str, Any]:
+    """Run all three benchmark suites (100 total cases) and return structured metrics."""
+    taint_score = _run_taint_suite()
+    secret_score = _run_secret_suite()
+    owasp_score = _run_owasp_suite()
+    suites = (taint_score, secret_score, owasp_score)
+    overall = _score_counts(
+        sum(s["tp"] for s in suites),
+        sum(s["fp"] for s in suites),
+        sum(s["tn"] for s in suites),
+        sum(s["fn"] for s in suites),
+    )
     return {
-        "cross_file_taint": {**taint_score, "misses": taint_misses},
-        "creddata_secrets": {**secret_score, "misses": secret_misses},
-        "owasp_2025_sast": {**owasp_score, "misses": owasp_misses},
-        "overall": _score_counts(tot_tp, tot_fp, tot_tn, tot_fn),
+        "cross_file_taint": taint_score,
+        "creddata_secrets": secret_score,
+        "owasp_2025_sast": owasp_score,
+        "overall": overall,
     }
 
 

@@ -17,10 +17,10 @@ from slop_models import (
     check_function_metrics,
 )
 from slop_security import (
-    _comment_byte_ranges,
-    _scan_fallback_dangerous_calls,
-    _scan_ts_dangerous_calls,
-    _scan_universal_secrets,
+    comment_byte_ranges,
+    scan_fallback_dangerous_calls,
+    scan_ts_dangerous_calls,
+    scan_universal_secrets,
 )
 
 _BARE_CATCH_LINES = frozenset({
@@ -71,11 +71,11 @@ class UniversalSlopDetector:
         try:
             raw_bytes = filepath.read_bytes()
             source = raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        except Exception:
+        except (OSError, UnicodeDecodeError, AttributeError):
             try:
                 source = filepath.read_text()
                 raw_bytes = source.encode("utf-8", errors="replace")
-            except Exception:
+            except (OSError, UnicodeDecodeError):
                 return
         lines = source.splitlines()
         if not lines:
@@ -172,11 +172,11 @@ class UniversalSlopDetector:
         rel_path: str,
     ) -> None:
         """Run secret scanning, offline OWASP/CWE patterns, and AST/fallback dangerous-call checks."""
-        _scan_universal_secrets(source, lines, lang, rel_path, self.findings)
-        if not (lang and _scan_ts_dangerous_calls(source, lang, rel_path, self.findings)):
-            _scan_fallback_dangerous_calls(lines, rel_path, self.findings)
-        comment_ranges, parsed_ts = _comment_byte_ranges(source, lang)
-        ranges = comment_ranges if parsed_ts else None
+        scan_universal_secrets(source, lines, lang, rel_path, self.findings)
+        if not (lang and scan_ts_dangerous_calls(source, lang, rel_path, self.findings)):
+            scan_fallback_dangerous_calls(lines, rel_path, self.findings)
+        ranges_list, parsed_ts = comment_byte_ranges(source, lang)
+        ranges = ranges_list if parsed_ts else None
         import secret_engine
         existing_sec = {f.line for f in self.findings if f.file == rel_path and f.category == "security"}
         self.findings.extend(

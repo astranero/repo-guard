@@ -46,6 +46,83 @@ def lockfile_digest(root: Path, lockfiles: list[str]) -> str:
     return hasher.hexdigest()
 
 
+_NOT_AFFECTED_REACH = frozenset({"Unreachable Dependency", "Test/Dev-Only"})
+_AFFECTED_REACH = frozenset({"Reachable Function", "Reachable Dependency", "Reachable by Inclusion"})
+
+
+def _primary_vuln_id(aliases: list[Any], ids: list[Any]) -> str:
+    """Select the first CVE alias when present, otherwise the primary advisory ID."""
+    for alias in aliases:
+        if str(alias).upper().startswith("CVE-"):
+            return alias
+    return ids[0]
+
+
+def _classify_vex_disposition(
+    vuln: dict[str, Any],
+    cve_id: str,
+    reach: str,
+    valid_until: str,
+) -> tuple[str, str, str, str]:
+    """Determine `(status, justification, impact, action)` for one vulnerability."""
+    is_kev = bool(vuln.get("kev"))
+    epss = vuln.get("epss")
+    epss_low = epss is None or float(epss) < 0.01
+    if reach in _NOT_AFFECTED_REACH and not is_kev and epss_low:
+        impact = (
+            f"Static reachability classified {vuln.get('name')}@{vuln.get('version')} as "
+            f"'{reach}' with no production import path (valid until {valid_until})."
+        )
+        return "not_affected", "vulnerable_code_not_in_execute_path", impact, ""
+    if reach in _AFFECTED_REACH:
+        fix_ver = vuln.get("fixed_version")
+        if fix_ver:
+            action = f"Upgrade {vuln.get('name')} from {vuln.get('version')} to {fix_ver} or later."
+        else:
+            action = f"Mitigate or replace {vuln.get('name')}@{vuln.get('version')} per advisory {cve_id}."
+        return "affected", "", "", action
+    return "under_investigation", "", "", ""
+
+
+def _build_vex_statement(
+    vuln: dict[str, Any],
+    now_iso: str,
+    valid_until: str,
+    artifact_digest: str,
+) -> dict[str, Any]:
+    """Build one OpenVEX 0.2.0 statement with Living VEX validity horizon metadata."""
+    aliases = vuln.get("aliases") or []
+    ids = vuln.get("ids") or ["UNKNOWN"]
+    cve_id = _primary_vuln_id(aliases, ids)
+    default_purl = f"pkg:generic/{vuln.get('name', 'unknown')}@{vuln.get('version', '0')}"
+    purl = str(vuln.get("purl") or default_purl)
+    reach = str(vuln.get("reachability") or "Potentially Reachable")
+    status, justification, impact, action = _classify_vex_disposition(vuln, cve_id, reach, valid_until)
+    other_ids = [a for a in (list(aliases) + list(ids)) if a != cve_id][:5]
+    stmt: dict[str, Any] = {
+        "vulnerability": {"name": cve_id, "aliases": other_ids},
+        "products": [{"@id": purl}],
+        "status": status,
+        "timestamp": now_iso,
+        "x_repo_guard_horizon": {
+            "valid_until": valid_until,
+            "artifact_sha256": artifact_digest,
+            "reachability": reach,
+            "kev_at_triage": bool(vuln.get("kev")),
+            "epss_at_triage": vuln.get("epss"),
+        },
+    }
+    optional_fields = (
+        ("justification", justification),
+        ("impact_statement", impact),
+        ("action_statement", action),
+    )
+    for key, value in optional_fields:
+        if value:
+            stmt[key] = value
+    return stmt
+
+
 def build_openvex(
     project_name: str,
     vulnerabilities: list[dict[str, Any]],
@@ -58,64 +135,7 @@ def build_openvex(
     now = datetime.datetime.now(datetime.timezone.utc)
     now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     valid_until = (now + datetime.timedelta(days=validity_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    statements: list[dict[str, Any]] = []
-    for v in vulnerabilities:
-        aliases = v.get("aliases") or []
-        ids = v.get("ids") or ["UNKNOWN"]
-        cve_id = next((a for a in aliases if str(a).upper().startswith("CVE-")), ids[0])
-        purl = str(v.get("purl") or f"pkg:generic/{v.get('name', 'unknown')}@{v.get('version', '0')}")
-        reach = str(v.get("reachability") or "Potentially Reachable")
-        is_kev = bool(v.get("kev"))
-        epss = v.get("epss")
-
-        # Only auto-draft `not_affected` for unreachable / test-only non-KEV low-EPSS vulns.
-        epss_low = epss is None or float(epss) < 0.01
-        if reach in ("Unreachable Dependency", "Test/Dev-Only") and not is_kev and epss_low:
-            status = "not_affected"
-            justification = "vulnerable_code_not_in_execute_path"
-            impact = (
-                f"Static reachability classified {v.get('name')}@{v.get('version')} as "
-                f"'{reach}' with no production import path (valid until {valid_until})."
-            )
-            action = ""
-        elif reach in ("Reachable Function", "Reachable Dependency", "Reachable by Inclusion"):
-            status = "affected"
-            justification = ""
-            impact = ""
-            fix_ver = v.get("fixed_version")
-            action = (
-                f"Upgrade {v.get('name')} from {v.get('version')} to {fix_ver} or later."
-                if fix_ver
-                else f"Mitigate or replace {v.get('name')}@{v.get('version')} per advisory {cve_id}."
-            )
-        else:
-            status = "under_investigation"
-            justification = ""
-            impact = ""
-            action = ""
-
-        stmt: dict[str, Any] = {
-            "vulnerability": {"name": cve_id, "aliases": [a for a in (list(aliases) + list(ids)) if a != cve_id][:5]},
-            "products": [{"@id": purl}],
-            "status": status,
-            "timestamp": now_iso,
-            "x_repo_guard_horizon": {
-                "valid_until": valid_until,
-                "artifact_sha256": artifact_digest,
-                "reachability": reach,
-                "kev_at_triage": is_kev,
-                "epss_at_triage": epss,
-            },
-        }
-        if justification:
-            stmt["justification"] = justification
-        if impact:
-            stmt["impact_statement"] = impact
-        if action:
-            stmt["action_statement"] = action
-        statements.append(stmt)
-
+    statements = [_build_vex_statement(v, now_iso, valid_until, artifact_digest) for v in vulnerabilities]
     return {
         "@context": OPENVEX_CONTEXT,
         "@id": f"https://repo-guard.local/vex/{project_name}/{uuid.uuid4()}",
@@ -123,6 +143,78 @@ def build_openvex(
         "timestamp": now_iso,
         "version": 1,
         "statements": statements,
+    }
+
+
+def _index_vulns_by_id(vulns: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Index live vulnerability records by uppercase alias and primary ID."""
+    by_id: dict[str, dict[str, Any]] = {}
+    for vuln in vulns:
+        for cid in (*(vuln.get("aliases") or ()), *(vuln.get("ids") or ())):
+            by_id[str(cid).upper()] = vuln
+    return by_id
+
+
+def _check_horizon_expiry(horizon: dict[str, Any], now_dt: datetime.datetime) -> str | None:
+    """Return an expiration reason if the statement's `valid_until` has passed."""
+    valid_until_str = str(horizon.get("valid_until") or "")
+    if not valid_until_str:
+        return None
+    try:
+        exp = datetime.datetime.fromisoformat(valid_until_str.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return f"expired on {valid_until_str}" if now_dt > exp else None
+
+
+def _check_live_escalation(horizon: dict[str, Any], live: dict[str, Any] | None) -> list[str]:
+    """Return KEV or EPSS escalation reasons comparing live signals to triage baseline."""
+    if not live:
+        return []
+    reasons: list[str] = []
+    if live.get("kev") and not horizon.get("kev_at_triage"):
+        reasons.append("CVE newly added to CISA KEV")
+    old_epss = horizon.get("epss_at_triage")
+    new_epss = live.get("epss")
+    has_epss = isinstance(new_epss, (int, float)) and isinstance(old_epss, (int, float))
+    if has_epss and (new_epss - old_epss) >= 0.10:
+        reasons.append(f"EPSS spiked {old_epss:.2f} -> {new_epss:.2f}")
+    return reasons
+
+
+def _statement_invalidation_reasons(
+    stmt: dict[str, Any],
+    by_id: dict[str, dict[str, Any]],
+    current_digest: str,
+    now_dt: datetime.datetime,
+) -> tuple[str, list[str]]:
+    """Evaluate expiry, digest drift, and threat escalations for one `not_affected` claim."""
+    vuln_name = str((stmt.get("vulnerability") or {}).get("name") or "UNKNOWN")
+    horizon = stmt.get("x_repo_guard_horizon") or {}
+    reasons: list[str] = []
+    expired = _check_horizon_expiry(horizon, now_dt)
+    if expired:
+        reasons.append(expired)
+    pinned_digest = str(horizon.get("artifact_sha256") or "")
+    if pinned_digest and current_digest and pinned_digest != current_digest:
+        reasons.append("lockfile SHA-256 changed since triage")
+    reasons.extend(_check_live_escalation(horizon, by_id.get(vuln_name.upper())))
+    return vuln_name, reasons
+
+
+def _stale_vex_alert(vuln_name: str, reasons: list[str]) -> dict[str, Any]:
+    """Build a standardized finding payload for an invalidated Living VEX claim."""
+    return {
+        "severity": "high" if any("KEV" in r for r in reasons) else "medium",
+        "category": "supply_chain",
+        "rule_id": "repo-guard/vex/stale-statement",
+        "cwe": "CWE-1395",
+        "owasp": "A03:2025 Software Supply Chain Failures",
+        "message": f"Living VEX `not_affected` claim for {vuln_name} invalidated ({'; '.join(reasons)})",
+        "file": ".ai/vex.openvex.json",
+        "line": 0,
+        "confidence": 0.96,
+        "remediation": "Re-verify reachability and regenerate a fresh OpenVEX document (`repo-guard vex`).",
     }
 
 
@@ -135,54 +227,14 @@ def validate_living_vex(
 ) -> list[dict[str, Any]]:
     """Detect expired, hash-drifted, KEV-escalated, or EPSS-spiked Living VEX claims."""
     now_dt = now or datetime.datetime.now(datetime.timezone.utc)
-    by_id: dict[str, dict[str, Any]] = {}
-    for v in current_vulns:
-        for cid in [*(v.get("aliases") or ()), *(v.get("ids") or ())]:
-            by_id[str(cid).upper()] = v
-
+    by_id = _index_vulns_by_id(current_vulns)
     alerts: list[dict[str, Any]] = []
     for stmt in vex_doc.get("statements") or ():
         if not isinstance(stmt, dict) or stmt.get("status") != "not_affected":
             continue
-        vuln_name = str((stmt.get("vulnerability") or {}).get("name") or "UNKNOWN")
-        horizon = stmt.get("x_repo_guard_horizon") or {}
-        reasons: list[str] = []
-
-        valid_until_str = str(horizon.get("valid_until") or "")
-        if valid_until_str:
-            try:
-                exp = datetime.datetime.fromisoformat(valid_until_str.replace("Z", "+00:00"))
-                if now_dt > exp:
-                    reasons.append(f"expired on {valid_until_str}")
-            except ValueError:
-                pass
-
-        pinned_digest = str(horizon.get("artifact_sha256") or "")
-        if pinned_digest and current_digest and pinned_digest != current_digest:
-            reasons.append("lockfile SHA-256 changed since triage")
-
-        live = by_id.get(vuln_name.upper())
-        if live:
-            if live.get("kev") and not horizon.get("kev_at_triage"):
-                reasons.append("CVE newly added to CISA KEV")
-            old_epss = horizon.get("epss_at_triage")
-            new_epss = live.get("epss")
-            if isinstance(new_epss, (int, float)) and isinstance(old_epss, (int, float)) and (new_epss - old_epss) >= 0.10:
-                reasons.append(f"EPSS spiked {old_epss:.2f} -> {new_epss:.2f}")
-
+        vuln_name, reasons = _statement_invalidation_reasons(stmt, by_id, current_digest, now_dt)
         if reasons:
-            alerts.append({
-                "severity": "high" if any("KEV" in r for r in reasons) else "medium",
-                "category": "supply_chain",
-                "rule_id": "repo-guard/vex/stale-statement",
-                "cwe": "CWE-1395",
-                "owasp": "A03:2025 Software Supply Chain Failures",
-                "message": f"Living VEX `not_affected` claim for {vuln_name} invalidated ({'; '.join(reasons)})",
-                "file": ".ai/vex.openvex.json",
-                "line": 0,
-                "confidence": 0.96,
-                "remediation": "Re-verify reachability and regenerate a fresh OpenVEX document (`repo-guard vex`).",
-            })
+            alerts.append(_stale_vex_alert(vuln_name, reasons))
     return alerts
 
 

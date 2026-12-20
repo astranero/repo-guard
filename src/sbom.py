@@ -20,36 +20,27 @@ from pathlib import Path
 from typing import Any
 
 from sarif_reporter import DEFAULT_TOOL_NAME, get_tool_version
+from sbom_audit import audit_supply_chain, find_typosquat_match, score_sbom_quality
 from sbom_parsers import SbomComponent, make_purl, parse_all_ecosystems
 
 CYCLONEDX_SCHEMA = "http://cyclonedx.org/schema/bom-1.6.schema.json"
 CYCLONEDX_SPEC_VERSION = "1.6"
 SPDX_VERSION = "SPDX-2.3"
 
-# High-value packages frequently targeted by typosquatting / AI slopsquatting.
-_POPULAR_PYPI = frozenset({
-    "requests", "urllib3", "numpy", "pandas", "scipy", "matplotlib", "scikit-learn",
-    "torch", "tensorflow", "transformers", "fastapi", "flask", "django", "pydantic",
-    "sqlalchemy", "pytest", "click", "typer", "httpx", "aiohttp", "beautifulsoup4",
-    "pillow", "cryptography", "pyyaml", "boto3", "openai", "anthropic", "langchain",
-    "uvicorn", "gunicorn", "celery", "redis", "psycopg2", "pymongo", "jinja2",
-    "colorama", "setuptools", "wheel", "paramiko", "pyjwt", "alembic", "starlette",
-})
-_POPULAR_NPM = frozenset({
-    "react", "react-dom", "next", "express", "lodash", "axios", "typescript", "vite",
-    "webpack", "eslint", "prettier", "tailwindcss", "zod", "prisma", "mongoose",
-    "jsonwebtoken", "bcrypt", "dotenv", "chalk", "commander", "yargs", "moment",
-    "dayjs", "uuid", "cors", "helmet", "socket.io", "graphql", "apollo-server",
-    "svelte", "vue", "angular", "rxjs", "playwright", "vitest", "jest", "esbuild",
-})
-# Legitimate ecosystem packages that are 1 edit away from a popular package name.
-_KNOWN_SAFE_NEIGHBORS = frozenset({
-    "urllib", "urllib2", "urllib5", "pyjwt", "pyyaml", "pillow-simd", "clickhouse",
-    "pytest-cov", "flask-cors", "cors-anywhere", "types", "tslib", "esbuild-wasm",
-    "lodash-es", "react-is", "vue-router", "next-auth", "zod-to-json-schema",
-    "httpx-ws", "anyio", "rich", "idna", "certifi", "h11", "httpcore", "sniffio",
-})
-_COPYLEFT_PREFIXES = ("GPL", "AGPL", "LGPL", "SSPL", "EUPL", "CPAL")
+__all__ = [
+    "CYCLONEDX_SCHEMA",
+    "CYCLONEDX_SPEC_VERSION",
+    "SPDX_VERSION",
+    "SbomComponent",
+    "SbomInventory",
+    "audit_supply_chain",
+    "build_cyclonedx",
+    "build_spdx",
+    "collect_inventory",
+    "find_typosquat_match",
+    "main",
+    "score_sbom_quality",
+]
 
 
 @dataclass
@@ -151,37 +142,67 @@ def _cdx_component(comp: SbomComponent, *, eu_cra: bool = False) -> dict[str, An
     return entry
 
 
+_CDX_SEVERITIES = frozenset({"critical", "high", "medium", "low"})
+
+
+def _cdx_vuln_rating(v: dict[str, Any]) -> dict[str, Any]:
+    """Build a CycloneDX 1.6 CVSSv31 rating entry from an SCA vulnerability record."""
+    sev = str(v.get("severity") or "medium").lower()
+    sev_cdx = sev if sev in _CDX_SEVERITIES else "medium"
+    rating: dict[str, Any] = {"severity": sev_cdx, "method": "CVSSv31"}
+    if isinstance(v.get("cvss_score"), (int, float)):
+        rating["score"] = float(v["cvss_score"])
+    return rating
+
+
+def _cdx_vuln_target(
+    v: dict[str, Any],
+    bom_refs_by_key: dict[tuple[str, str, str], str],
+) -> tuple[str, str, str, str]:
+    """Resolve `(eco, name, ver, bom_ref)` for a CycloneDX VDR vulnerability record."""
+    eco = str(v.get("ecosystem") or "")
+    name = str(v.get("name") or "")
+    ver = str(v.get("version") or "")
+    ref = bom_refs_by_key.get((eco, name, ver)) or make_purl(eco, name, ver)
+    return eco, name, ver, ref
+
+
+def _cdx_vuln_references(v: dict[str, Any], primary_id: str) -> list[dict[str, Any]]:
+    """Build up to five CycloneDX alias reference objects excluding `primary_id`."""
+    aliases = [a for a in (v.get("aliases") or []) if a != primary_id]
+    return [{"id": alias, "source": {"name": "CVE/Alias"}} for alias in aliases[:5]]
+
+
+def _cdx_vuln_entry(
+    v: dict[str, Any],
+    bom_refs_by_key: dict[tuple[str, str, str], str],
+) -> dict[str, Any]:
+    """Serialize one SCA vulnerability record into a CycloneDX 1.6 VDR object."""
+    eco, name, ver, ref = _cdx_vuln_target(v, bom_refs_by_key)
+    primary_id = (v.get("ids") or ["UNKNOWN"])[0]
+    url = v.get("url") or f"https://osv.dev/vulnerability/{primary_id}"
+    desc = v.get("summary") or f"Known vulnerability in {name} {ver} ({eco})."
+    item: dict[str, Any] = {
+        "id": primary_id,
+        "source": {"name": "OSV", "url": url},
+        "ratings": [_cdx_vuln_rating(v)],
+        "description": desc,
+        "affects": [{"ref": ref}],
+    }
+    refs = _cdx_vuln_references(v, primary_id)
+    if refs:
+        item["references"] = refs
+    if v.get("fixed_version"):
+        item["recommendation"] = f"Upgrade {name} to {v['fixed_version']} or later."
+    return item
+
+
 def _cdx_vulnerabilities(
     vulns: list[dict[str, Any]],
     bom_refs_by_key: dict[tuple[str, str, str], str],
 ) -> list[dict[str, Any]]:
     """Build CycloneDX 1.6 VDR `vulnerabilities` objects from SCA records."""
-    cdx_vulns: list[dict[str, Any]] = []
-    for v in vulns:
-        eco = str(v.get("ecosystem") or "")
-        name = str(v.get("name") or "")
-        ver = str(v.get("version") or "")
-        ref = bom_refs_by_key.get((eco, name, ver)) or make_purl(eco, name, ver)
-        sev = str(v.get("severity") or "medium").lower()
-        sev_cdx = "critical" if sev == "critical" else (sev if sev in ("high", "medium", "low") else "medium")
-        primary_id = (v.get("ids") or ["UNKNOWN"])[0]
-        rating: dict[str, Any] = {"severity": sev_cdx, "method": "CVSSv31"}
-        if isinstance(v.get("cvss_score"), (int, float)):
-            rating["score"] = float(v["cvss_score"])
-        item: dict[str, Any] = {
-            "id": primary_id,
-            "source": {"name": "OSV", "url": v.get("url") or f"https://osv.dev/vulnerability/{primary_id}"},
-            "ratings": [rating],
-            "description": v.get("summary") or f"Known vulnerability in {name} {ver} ({eco}).",
-            "affects": [{"ref": ref}],
-        }
-        aliases = [a for a in (v.get("aliases") or []) if a != primary_id]
-        if aliases:
-            item["references"] = [{"id": alias, "source": {"name": "CVE/Alias"}} for alias in aliases[:5]]
-        if v.get("fixed_version"):
-            item["recommendation"] = f"Upgrade {name} to {v['fixed_version']} or later."
-        cdx_vulns.append(item)
-    return cdx_vulns
+    return [_cdx_vuln_entry(v, bom_refs_by_key) for v in vulns]
 
 
 def build_cyclonedx(
@@ -308,182 +329,6 @@ def build_spdx(
         "packages": packages,
         "relationships": relationships,
     }
-
-
-def _grade(score: float) -> str:
-    """Convert a 0-100 score into an A-F letter grade."""
-    if score >= 90:
-        return "A"
-    if score >= 80:
-        return "B"
-    if score >= 70:
-        return "C"
-    if score >= 55:
-        return "D"
-    return "F"
-
-
-def score_sbom_quality(
-    inventory: SbomInventory,
-    vulns: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Compute an NTIA / CycloneDX SBOM completeness & supply-chain quality score."""
-    total = len(inventory.components)
-    if total == 0:
-        return {
-            "score": None,
-            "grade": "N/A",
-            "total_components": 0,
-            "direct_components": 0,
-            "hashed_components": 0,
-            "licensed_components": 0,
-            "pinned_components": 0,
-            "vuln_count": len(vulns or []),
-            "breakdown": {},
-        }
-    versioned = sum(1 for c in inventory.components if bool(c.version))
-    purled = sum(1 for c in inventory.components if bool(c.purl))
-    hashed = sum(1 for c in inventory.components if bool(c.hashes))
-    licensed = sum(1 for c in inventory.components if bool(c.licenses))
-    pinned = sum(1 for c in inventory.components if c.pinned)
-    direct = sum(1 for c in inventory.components if c.direct)
-    with_edges = sum(1 for c in inventory.components if bool(c.dependencies))
-
-    ver_pct = versioned / total * 100.0
-    purl_pct = purled / total * 100.0
-    hash_pct = hashed / total * 100.0
-    pin_pct = pinned / total * 100.0
-    lic_pct = licensed / total * 100.0
-    graph_pct = 100.0 if (with_edges > 0 or direct > 0) else 40.0
-    lock_penalty = min(20.0, len(inventory.missing_lockfiles) * 10.0)
-    vuln_penalty = min(30.0, len(vulns or []) * 10.0)
-
-    raw = (
-        0.25 * ver_pct
-        + 0.15 * purl_pct
-        + 0.25 * hash_pct
-        + 0.20 * pin_pct
-        + 0.10 * graph_pct
-        + 0.05 * lic_pct
-        - lock_penalty
-        - vuln_penalty
-    )
-    final = round(max(0.0, min(100.0, raw)), 1)
-    return {
-        "score": final,
-        "grade": _grade(final),
-        "total_components": total,
-        "direct_components": direct,
-        "hashed_components": hashed,
-        "licensed_components": licensed,
-        "pinned_components": pinned,
-        "vuln_count": len(vulns or []),
-        "breakdown": {
-            "version_pct": round(ver_pct, 1),
-            "purl_pct": round(purl_pct, 1),
-            "hash_pct": round(hash_pct, 1),
-            "pin_pct": round(pin_pct, 1),
-            "license_pct": round(lic_pct, 1),
-            "graph_pct": round(graph_pct, 1),
-        },
-    }
-
-
-def _edit_distance_one(a: str, b: str) -> bool:
-    """Return True if strings `a` and `b` differ by exactly one character edit or swap."""
-    if a == b or abs(len(a) - len(b)) > 1:
-        return False
-    if len(a) == len(b):
-        diffs = [i for i, (ca, cb) in enumerate(zip(a, b)) if ca != cb]
-        if len(diffs) == 1:
-            return True
-        if len(diffs) == 2 and diffs[1] == diffs[0] + 1:
-            i, j = diffs
-            return a[i] == b[j] and a[j] == b[i]
-        return False
-    shorter, longer = (a, b) if len(a) < len(b) else (b, a)
-    i = j = mismatches = 0
-    while i < len(shorter) and j < len(longer):
-        if shorter[i] == longer[j]:
-            i += 1
-            j += 1
-        else:
-            mismatches += 1
-            if mismatches > 1:
-                return False
-            j += 1
-    return True
-
-
-def find_typosquat_match(ecosystem: str, name: str) -> str | None:
-    """Return the popular package name if `name` looks like a 1-edit typosquat, else None."""
-    norm = re.sub(r"[-_.]+", "-", name.strip().lower())
-    if len(norm) < 5 or norm in _KNOWN_SAFE_NEIGHBORS:
-        return None
-    pool = _POPULAR_PYPI if ecosystem == "PyPI" else (_POPULAR_NPM if ecosystem == "npm" else frozenset())
-    if not pool or norm in pool:
-        return None
-    for popular in pool:
-        if _edit_distance_one(norm, popular):
-            return popular
-    return None
-
-
-def audit_supply_chain(inventory: SbomInventory, cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Run offline supply-chain hygiene, anti-slopsquatting, and license-policy checks."""
-    findings: list[dict[str, Any]] = []
-    scfg = (cfg or {}).get("sbom") or {}
-    denied = {lic.upper() for lic in (scfg.get("denied_licenses") or [])}
-    flag_copyleft = bool(scfg.get("flag_copyleft", False))
-
-    for manifest in inventory.missing_lockfiles:
-        findings.append({
-            "severity": "medium",
-            "category": "supply_chain",
-            "rule_id": "repo-guard/supply-chain/missing-lockfile",
-            "cwe": "CWE-829",
-            "owasp": "A03:2025 Software Supply Chain Failures",
-            "message": f"Manifest '{manifest}' has dependencies without a committed lockfile — builds are non-reproducible",
-            "file": manifest,
-            "line": 0,
-            "confidence": 0.90,
-            "remediation": "Generate and commit a lockfile (uv.lock, package-lock.json, pnpm-lock.yaml, or Cargo.lock) with integrity hashes.",
-        })
-
-    for comp in inventory.components:
-        suspect = find_typosquat_match(comp.ecosystem, comp.name)
-        if suspect:
-            findings.append({
-                "severity": "high",
-                "category": "supply_chain",
-                "rule_id": "repo-guard/supply-chain/slopsquatting",
-                "cwe": "CWE-829",
-                "owasp": "A03:2025 Software Supply Chain Failures",
-                "message": (
-                    f"Potential slopsquatting/typosquatting package '{comp.name}' ({comp.ecosystem}) "
-                    f"— 1 edit from popular package '{suspect}'"
-                ),
-                "file": comp.manifest,
-                "line": 0,
-                "confidence": 0.85,
-                "remediation": f"Verify '{comp.name}' is intentional and legitimate; if hallucinated, replace with '{suspect}'.",
-            })
-        for lic in comp.licenses:
-            up = lic.upper()
-            if up in denied or (flag_copyleft and up.startswith(_COPYLEFT_PREFIXES)):
-                findings.append({
-                    "severity": "medium",
-                    "category": "license",
-                    "rule_id": "repo-guard/sbom/license-policy",
-                    "cwe": "CWE-1357",
-                    "owasp": "A03:2025 Software Supply Chain Failures",
-                    "message": f"Dependency '{comp.name}@{comp.version}' uses restricted license '{lic}'",
-                    "file": comp.manifest,
-                    "line": 0,
-                    "confidence": 0.95,
-                    "remediation": "Review legal compatibility or replace with a permissively licensed alternative (MIT/Apache-2.0/BSD).",
-                })
-    return findings
 
 
 def _format_text_summary(inventory: SbomInventory, vulns: list[dict[str, Any]]) -> str:

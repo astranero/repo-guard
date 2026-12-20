@@ -15,13 +15,25 @@ LIMITATION: only *pinned/resolved* versions can be checked. A range like
 and reported separately rather than silently ignored. Lockfiles
 (`package-lock.json`, `Cargo.lock`) give the most accurate results.
 """
+import concurrent.futures
 import json
 import math
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 import sbom_parsers
+from sca_cache import (
+    OSV_DETAIL_TTL as _OSV_DETAIL_TTL,
+    batch_cache_key as _batch_cache_key,
+    cache_disabled as _cache_disabled,
+    cache_get as _cache_get,
+    cache_set as _cache_set,
+    dep_slot_key as _dep_slot_key,
+    detail_cache_key as _detail_cache_key,
+    load_cached_batch as _load_cached_batch,
+)
 
 OSV_BATCH_URL = "https://api.osv.dev/v1/querybatch"
 OSV_VULN_URL = "https://api.osv.dev/v1/vulns/"
@@ -29,7 +41,20 @@ TIMEOUT = 20
 MAX_QUERIES = 1000         # keep a single scan bounded (batched in chunks of 500)
 OSV_BATCH_CHUNK = 500
 MAX_DETAIL_LOOKUPS = 40    # severity + fixed-version detail lookups
+_DETAIL_MAX_WORKERS = 6
 _OSV_EXCLUDED_ECOSYSTEMS = frozenset({"GitHubActions"})
+
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _can_use_cache(url: str = OSV_BATCH_URL) -> bool:
+    """Bypass cache when URL, urlopen, or query_osv is overridden (test determinism)."""
+    return (
+        url == OSV_BATCH_URL
+        and urllib.request.urlopen is _ORIG_URLOPEN
+        and query_osv is _ORIG_QUERY_OSV
+        and not _cache_disabled()
+    )
 
 
 def parse_manifests(root) -> dict:
@@ -60,6 +85,26 @@ def parse_manifests(root) -> dict:
     }
 
 
+def _is_safe_http_url(url: str) -> bool:
+    """Reject non-HTTP(S) schemes such as file:// to prevent CWE-939 scheme abuse."""
+    scheme = urllib.parse.urlparse(url).scheme.lower()
+    return scheme in ("https", "http")
+
+
+def _fetch_osv_chunk(chunk: list, timeout: int, url: str) -> tuple[list, str | None]:
+    """Send one OSV querybatch HTTP chunk and return `(results, error)`."""
+    queries = [{"package": {"name": n, "ecosystem": eco}, "version": v} for eco, n, v in chunk]
+    body = json.dumps({"queries": queries}).encode()
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+            payload = json.loads(resp.read().decode())
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError,
+            json.JSONDecodeError, ValueError) as exc:
+        return [], f"{type(exc).__name__}: dependency database unreachable"
+    return payload.get("results", []), None
+
+
 def query_osv(deps, timeout: int = TIMEOUT, url: str = OSV_BATCH_URL):
     """Batch-query OSV in chunks of 500. Returns `(results, error)` parallel to `deps`.
 
@@ -68,21 +113,27 @@ def query_osv(deps, timeout: int = TIMEOUT, url: str = OSV_BATCH_URL):
     """
     if not deps:
         return [], None
+    if not _is_safe_http_url(url):
+        return [], "ValueError: unsupported URL scheme"
     capped = list(deps[:MAX_QUERIES])
+    use_cache = _can_use_cache(url)
+    cache_key = _batch_cache_key(capped) if use_cache else ""
+    if use_cache:
+        hit = _load_cached_batch(cache_key, capped)
+        if hit is not None:
+            return hit, None
     all_results: list = []
     for offset in range(0, len(capped), OSV_BATCH_CHUNK):
-        chunk = capped[offset:offset + OSV_BATCH_CHUNK]
-        queries = [{"package": {"name": n, "ecosystem": eco}, "version": v} for eco, n, v in chunk]
-        body = json.dumps({"queries": queries}).encode()
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode())
-        except (urllib.error.URLError, urllib.error.HTTPError, OSError,
-                json.JSONDecodeError, ValueError) as exc:
-            return [], f"{type(exc).__name__}: dependency database unreachable"
-        all_results.extend(payload.get("results", []))
+        chunk_res, err = _fetch_osv_chunk(capped[offset:offset + OSV_BATCH_CHUNK], timeout, url)
+        if err is not None:
+            return [], err
+        all_results.extend(chunk_res)
+    if use_cache and len(all_results) == len(capped):
+        _cache_set(cache_key, {_dep_slot_key(d): r for d, r in zip(capped, all_results)})
     return all_results, None
+
+
+_ORIG_QUERY_OSV = query_osv
 
 
 _SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2}
@@ -275,19 +326,35 @@ def _extract_cvss_score(vuln: dict) -> float | None:
     return max(scores) if scores else None
 
 
+def _affected_matches_pkg(aff: dict, target_lower: str) -> bool:
+    """Return True if an OSV `affected` entry applies to `target_lower`."""
+    if not target_lower:
+        return True
+    pkg = aff.get("package")
+    aff_pkg = str(pkg.get("name") or "").lower() if isinstance(pkg, dict) else ""
+    return not aff_pkg or aff_pkg == target_lower
+
+
+def _first_fixed_in_ranges(ranges) -> str | None:
+    """Return the first `fixed` version reported across OSV range event lists."""
+    for rng in ranges or ():
+        if not isinstance(rng, dict):
+            continue
+        for ev in rng.get("events") or ():
+            if isinstance(ev, dict) and ev.get("fixed"):
+                return str(ev["fixed"])
+    return None
+
+
 def _extract_fixed_version(vuln: dict, pkg_name: str = "") -> str | None:
     """Return the first fixed version string reported in OSV `affected[].ranges`."""
     target_lower = pkg_name.lower()
     for aff in vuln.get("affected") or ():
-        if not isinstance(aff, dict):
+        if not isinstance(aff, dict) or not _affected_matches_pkg(aff, target_lower):
             continue
-        aff_pkg = str((aff.get("package") or {}).get("name") or "").lower()
-        if target_lower and aff_pkg and aff_pkg != target_lower:
-            continue
-        for rng in aff.get("ranges") or ():
-            for ev in (rng.get("events") or ()) if isinstance(rng, dict) else ():
-                if isinstance(ev, dict) and ev.get("fixed"):
-                    return str(ev["fixed"])
+        fixed = _first_fixed_in_ranges(aff.get("ranges"))
+        if fixed is not None:
+            return fixed
     return None
 
 
@@ -306,18 +373,25 @@ def _extract_vuln_symbols(vuln: dict) -> list[str]:
 
 def _fetch_vuln_detail(vuln_id: str, pkg_name: str = "") -> dict:
     """Fetch full OSV advisory detail for `vuln_id` returning severity + upgrade metadata."""
+    use_cache = _can_use_cache()
+    cache_key = _detail_cache_key(vuln_id, pkg_name) if use_cache else ""
+    if use_cache:
+        cached = _cache_get(cache_key, _OSV_DETAIL_TTL)
+        if isinstance(cached, dict):
+            return cached
     default = {
         "severity": "medium", "cvss_score": None, "aliases": [], "symbols": [],
         "summary": "", "fixed_version": None, "url": f"https://osv.dev/vulnerability/{vuln_id}",
     }
+    detail_url = OSV_VULN_URL + urllib.parse.quote(vuln_id, safe="-_.")
     try:
-        with urllib.request.urlopen(OSV_VULN_URL + vuln_id, timeout=TIMEOUT) as resp:
+        with urllib.request.urlopen(detail_url, timeout=TIMEOUT) as resp:  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
             vuln = json.loads(resp.read().decode())
-    except Exception:
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, json.JSONDecodeError, ValueError):
         return default
     if not isinstance(vuln, dict):
         return default
-    return {
+    detail = {
         "severity": _severity_of(vuln),
         "cvss_score": _extract_cvss_score(vuln),
         "aliases": [str(a) for a in (vuln.get("aliases") or ())[:5]],
@@ -326,6 +400,106 @@ def _fetch_vuln_detail(vuln_id: str, pkg_name: str = "") -> dict:
         "fixed_version": _extract_fixed_version(vuln, pkg_name),
         "url": f"https://osv.dev/vulnerability/{vuln_id}",
     }
+    if use_cache:
+        _cache_set(cache_key, detail)
+    return detail
+
+
+def _default_vuln_detail(ids: list[str]) -> dict:
+    """Return fallback advisory detail metadata when OSV detail lookup is skipped."""
+    return {
+        "severity": "medium",
+        "cvss_score": None,
+        "aliases": [],
+        "summary": "",
+        "fixed_version": None,
+        "url": f"https://osv.dev/vulnerability/{ids[0]}" if ids else "",
+    }
+
+
+def _build_vulnerable_entry(
+    dep: tuple[str, str, str],
+    ids: list[str],
+    detail: dict,
+    parsed: dict,
+) -> dict:
+    """Assemble one structured SCA finding dictionary for a vulnerable dependency."""
+    eco, name, ver = dep
+    manifest_by_dep = parsed.get("manifest_by_dep") or {}
+    purl_by_dep = parsed.get("purl_by_dep") or {}
+    default_manifest = parsed["files"][0] if parsed["files"] else ""
+    return {
+        "ecosystem": eco,
+        "name": name,
+        "version": ver,
+        "purl": purl_by_dep.get(dep) or sbom_parsers.make_purl(eco, name, ver),
+        "manifest": manifest_by_dep.get(dep) or default_manifest,
+        "ids": ids[:5],
+        "aliases": detail["aliases"],
+        "symbols": detail.get("symbols") or [],
+        "count": len(ids),
+        "severity": detail["severity"],
+        "cvss_score": detail["cvss_score"],
+        "summary": detail["summary"],
+        "fixed_version": detail["fixed_version"],
+        "url": detail["url"],
+    }
+
+
+def _fetch_details_parallel(
+    to_fetch: list[tuple[int, str, str]],
+    matched: list[tuple[tuple[str, str, str], list[str], bool]],
+) -> dict[int, dict]:
+    """Fetch OSV advisory details concurrently up to `_DETAIL_MAX_WORKERS` threads."""
+    if not to_fetch:
+        return {}
+    if len(to_fetch) == 1:
+        idx, vid, pkg = to_fetch[0]
+        return {idx: _fetch_vuln_detail(vid, pkg)}
+    details: dict[int, dict] = {}
+    workers = min(_DETAIL_MAX_WORKERS, len(to_fetch))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_fetch_vuln_detail, vid, pkg): idx
+            for idx, vid, pkg in to_fetch
+        }
+        for fut in concurrent.futures.as_completed(futures):
+            idx = futures[fut]
+            try:
+                details[idx] = fut.result()
+            except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError, RuntimeError):
+                details[idx] = _default_vuln_detail(matched[idx][1])
+    return details
+
+
+def _collect_vulnerable_entries(
+    deps: list,
+    results: list,
+    parsed: dict,
+    detail_budget: int,
+) -> list[dict]:
+    """Match OSV batch results to dependencies and enrich up to `detail_budget` advisories."""
+    matched: list[tuple[tuple[str, str, str], list[str], bool]] = []
+    to_fetch: list[tuple[int, str, str]] = []
+    budget = detail_budget
+    for dep, res in zip(deps, results):
+        vulns = (res or {}).get("vulns") or []
+        if not vulns:
+            continue
+        ids = [v.get("id") for v in vulns if v.get("id")]
+        fetch = budget > 0 and bool(ids)
+        if fetch:
+            budget -= 1
+            to_fetch.append((len(matched), ids[0], dep[1]))
+        matched.append((dep, ids, fetch))
+
+    details_by_idx = _fetch_details_parallel(to_fetch, matched)
+    return [
+        _build_vulnerable_entry(
+            dep, ids, details_by_idx.get(idx) or _default_vuln_detail(ids), parsed,
+        )
+        for idx, (dep, ids, _) in enumerate(matched)
+    ]
 
 
 def scan(root, cfg: dict = None, fetch_details: bool = True) -> dict:
@@ -333,8 +507,6 @@ def scan(root, cfg: dict = None, fetch_details: bool = True) -> dict:
     _ = cfg
     parsed = parse_manifests(root)
     deps = parsed["deps"]
-    manifest_by_dep = parsed.get("manifest_by_dep") or {}
-    purl_by_dep = parsed.get("purl_by_dep") or {}
     out = {
         "manifests": parsed["files"],
         "dependencies": len(deps),
@@ -352,33 +524,5 @@ def scan(root, cfg: dict = None, fetch_details: bool = True) -> dict:
         return out
 
     detail_budget = MAX_DETAIL_LOOKUPS if fetch_details else 0
-    for (eco, name, ver), res in zip(deps, results):
-        vulns = (res or {}).get("vulns") or []
-        if not vulns:
-            continue
-        ids = [v.get("id") for v in vulns if v.get("id")]
-        detail = {
-            "severity": "medium", "cvss_score": None, "aliases": [],
-            "summary": "", "fixed_version": None,
-            "url": f"https://osv.dev/vulnerability/{ids[0]}" if ids else "",
-        }
-        if detail_budget > 0 and ids:
-            detail_budget -= 1
-            detail = _fetch_vuln_detail(ids[0], name)
-        out["vulnerable"].append({
-            "ecosystem": eco,
-            "name": name,
-            "version": ver,
-            "purl": purl_by_dep.get((eco, name, ver)) or sbom_parsers.make_purl(eco, name, ver),
-            "manifest": manifest_by_dep.get((eco, name, ver)) or (parsed["files"][0] if parsed["files"] else ""),
-            "ids": ids[:5],
-            "aliases": detail["aliases"],
-            "symbols": detail.get("symbols") or [],
-            "count": len(ids),
-            "severity": detail["severity"],
-            "cvss_score": detail["cvss_score"],
-            "summary": detail["summary"],
-            "fixed_version": detail["fixed_version"],
-            "url": detail["url"],
-        })
+    out["vulnerable"] = _collect_vulnerable_entries(deps, results, parsed, detail_budget)
     return out

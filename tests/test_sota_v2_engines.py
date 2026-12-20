@@ -6,7 +6,6 @@ from __future__ import annotations
 import base64
 import datetime
 import json
-import os
 import pathlib
 import subprocess
 import sys
@@ -59,6 +58,16 @@ class TestBpeSecretEngine(unittest.TestCase):
         hits = secret_engine.scan_bpe_and_encoded_secrets(src, "loader.py")
         self.assertEqual(len(hits), 1)
         self.assertIn("Encoded/obfuscated", hits[0].message)
+
+    def test_template_interpolation_placeholders_not_flagged_as_secrets(self):
+        src = (
+            'OPENAI_API_KEY = "{openai_key}"\n'
+            'ENCODED_TOKEN = "${b64_wrapped}"\n'
+            'WEBHOOK_SECRET = "{{webhook_sec}}"\n'
+            'AUTH_TOKEN = "%(runtime_token)s"\n'
+        )
+        hits = secret_engine.scan_bpe_and_encoded_secrets(src, "fixture.py")
+        self.assertEqual(hits, [])
 
 
 class TestMcpAndSupplyChainGuard(unittest.TestCase):
@@ -240,6 +249,8 @@ class TestAgentHooksMcpServerAndForensics(unittest.TestCase):
             "rg_analyze_project", "rg_list_projects", "rg_check_diff",
             "rg_verify_package", "rg_hotspot_context", "rg_audit_mcp",
             "rg_generate_sbom", "rg_fix_plan",
+            "repo_guard_get_repair_slice", "repo_guard_apply_and_verify",
+            "rg_arch_health", "rg_audit_iac",
         })
         call_resp = agent_runtime.handle_mcp_request({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",

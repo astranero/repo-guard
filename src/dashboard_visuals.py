@@ -17,13 +17,16 @@ def _esc(value: Any) -> str:
     return html.escape(str(value), quote=True)
 
 
-def _split_path(path: str) -> tuple[str, str]:
+def split_path(path: str) -> tuple[str, str]:
     """Split a POSIX path into `(basename, parent_dir)` for scannable display."""
     norm = str(path or ".").replace("\\", "/")
     if "/" not in norm:
         return norm, ""
     parent, name = norm.rsplit("/", 1)
     return name or norm, parent
+
+
+_split_path = split_path
 
 
 def render_code_snippet(snippet: list[dict[str, Any]] | None) -> str:
@@ -54,28 +57,24 @@ def _treemap_tone(risk: float, max_risk: float) -> tuple[str, str]:
     return "var(--info-bg)", "var(--info-bd)"
 
 
-def _layout_labeled_treemap(
-    items: list[dict[str, Any]], width: float = 960.0, height: float = 236.0,
-) -> list[dict[str, Any]]:
-    """Compute a proportional multi-row treemap guaranteeing every tile fits a readable label."""
-    if not items:
-        return []
-    # Clamp weight floor so no tile collapses into an unreadable unlabeled sliver.
+def _apply_weight_floor(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Attach a clamped `_w` weight so no tile collapses into an unlabeled sliver."""
     raw_weights = [float(max(30, int(x.get("loc") or 30))) for x in items]
-    max_w = max(raw_weights)
-    floor_w = max(30.0, max_w * 0.22)
-    weighted = [{**it, "_w": max(w, floor_w)} for it, w in zip(items, raw_weights)]
+    floor_w = max(30.0, max(raw_weights) * 0.22)
+    return [{**it, "_w": max(w, floor_w)} for it, w in zip(items, raw_weights)]
 
-    num_rows = 1 if len(weighted) <= 3 else (2 if len(weighted) <= 7 else 3)
-    total_w = sum(x["_w"] for x in weighted)
-    row_target = total_w / num_rows
+
+def _partition_treemap_rows(weighted: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Pack weighted tiles into 1-3 balanced horizontal rows (max 4 tiles per row)."""
+    count = len(weighted)
+    num_rows = 1 if count <= 3 else (2 if count <= 7 else 3)
+    row_target = sum(x["_w"] for x in weighted) / num_rows
 
     rows: list[list[dict[str, Any]]] = []
     cur_row: list[dict[str, Any]] = []
     cur_sum = 0.0
-    max_per_row = 4
     for it in weighted:
-        too_full = (cur_sum + it["_w"] > row_target * 1.18) or len(cur_row) >= max_per_row
+        too_full = (cur_sum + it["_w"] > row_target * 1.18) or len(cur_row) >= 4
         if cur_row and too_full and len(rows) < num_rows - 1:
             rows.append(cur_row)
             cur_row, cur_sum = [], 0.0
@@ -83,63 +82,95 @@ def _layout_labeled_treemap(
         cur_sum += it["_w"]
     if cur_row:
         rows.append(cur_row)
+    return rows
 
+
+def _rows_to_rects(
+    rows: list[list[dict[str, Any]]], width: float, height: float,
+) -> list[dict[str, Any]]:
+    """Convert row partitions into positioned `(x, y, w, h)` rectangles."""
     rects: list[dict[str, Any]] = []
     row_h = height / max(1, len(rows))
     y = 0.0
     for row in rows:
-        row_sum = sum(r["_w"] for r in row)
+        row_sum = max(1.0, sum(r["_w"] for r in row))
         x = 0.0
-        for r in row:
-            w = (r["_w"] / max(1.0, row_sum)) * width
-            rects.append({**r, "x": x, "y": y, "w": w, "h": row_h})
-            x += w
+        for item in row:
+            tile_w = (item["_w"] / row_sum) * width
+            rects.append({**item, "x": x, "y": y, "w": tile_w, "h": row_h})
+            x += tile_w
         y += row_h
     return rects
 
 
-def render_hotspot_treemap(forensics: dict[str, Any] | None, hotspots: list[dict[str, Any]]) -> str:
-    """Render a zero-CDN interactive inline SVG File Hotspot Treemap with zero unlabeled boxes."""
-    raw_items: list[dict[str, Any]] = []
+def _layout_labeled_treemap(
+    items: list[dict[str, Any]], width: float = 960.0, height: float = 236.0,
+) -> list[dict[str, Any]]:
+    """Compute a proportional multi-row treemap guaranteeing every tile fits a readable label."""
+    if not items:
+        return []
+    weighted = _apply_weight_floor(items)
+    rows = _partition_treemap_rows(weighted)
+    return _rows_to_rects(rows, width, height)
+
+
+def _select_treemap_items(
+    forensics: dict[str, Any] | None, hotspots: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Select up to 10 hotspot records from git forensics or static finding risk."""
     f_hotspots = (forensics or {}).get("hotspots") or []
     if f_hotspots:
-        raw_items = f_hotspots[:10]
-    elif hotspots:
-        raw_items = [
-            {"file": h["file"], "loc": max(40, h["total"] * 35), "commits": 0, "hotspot_risk": float(h["risk"])}
-            for h in hotspots[:10]
-        ]
+        return f_hotspots[:10]
+    return [
+        {"file": h["file"], "loc": max(40, h["total"] * 35), "commits": 0, "hotspot_risk": float(h["risk"])}
+        for h in hotspots[:10]
+    ]
+
+
+def _format_tile_labels(
+    fp: str, loc: int, commits: int, width: float, risk: Any,
+) -> tuple[str, str, str]:
+    """Build truncated title, subtitle, and tooltip strings for one treemap tile."""
+    short = Path(fp).name or fp
+    c_word = "commit" if commits == 1 else "commits"
+    sub = f"{loc} lines · {commits} {c_word}" if commits else f"{loc} lines"
+    max_chars = max(8, int((width - 22) / 7.8))
+    disp = short if len(short) <= max_chars else short[: max_chars - 1] + "…"
+    sub_chars = max(8, int((width - 22) / 6.4))
+    disp_sub = sub if len(sub) <= sub_chars else f"{loc}L · {commits}c"
+    tip = f"{fp} — {loc} lines, {commits} {c_word}, risk score {risk}"
+    return disp, disp_sub, tip
+
+
+def _render_treemap_tile(rect: dict[str, Any], max_risk: float) -> str:
+    """Render one accessible interactive SVG tile group for the hotspot treemap."""
+    risk = float(rect.get("hotspot_risk") or 0.0)
+    fill, stroke = _treemap_tone(risk, max_risk)
+    fp = str(rect.get("file") or "")
+    w, h = rect["w"], rect["h"]
+    loc = int(rect.get("loc") or 0)
+    commits = int(rect.get("commits") or 0)
+    disp, disp_sub, tip = _format_tile_labels(fp, loc, commits, w, rect.get("hotspot_risk", 0))
+    mid_y = rect["y"] + min(28.0, h * 0.42)
+    return (
+        f'<g class="tm-tile" data-jump-file="{_esc(fp)}" tabindex="0" role="button" aria-label="{_esc(tip)}">'
+        f'<title>{_esc(tip)}</title>'
+        f'<rect x="{rect["x"] + 3:.1f}" y="{rect["y"] + 3:.1f}" width="{max(8.0, w - 6):.1f}" '
+        f'height="{max(8.0, h - 6):.1f}" rx="8" fill="{fill}" stroke="{stroke}" stroke-width="1.25" />'
+        f'<text x="{rect["x"] + 13:.1f}" y="{mid_y:.1f}" class="tm-lbl">{_esc(disp)}</text>'
+        f'<text x="{rect["x"] + 13:.1f}" y="{mid_y + 18:.1f}" class="tm-sub">{_esc(disp_sub)}</text>'
+        f'</g>'
+    )
+
+
+def render_hotspot_treemap(forensics: dict[str, Any] | None, hotspots: list[dict[str, Any]]) -> str:
+    """Render a zero-CDN interactive inline SVG File Hotspot Treemap with zero unlabeled boxes."""
+    raw_items = _select_treemap_items(forensics, hotspots)
     if not raw_items:
         return ""
 
     max_risk = max((float(i.get("hotspot_risk") or 0.0) for i in raw_items), default=1.0)
-    rects = _layout_labeled_treemap(raw_items)
-    tiles: list[str] = []
-    for r in rects:
-        fill, stroke = _treemap_tone(float(r.get("hotspot_risk") or 0.0), max_risk)
-        fp = str(r.get("file") or "")
-        short = Path(fp).name or fp
-        w, h = r["w"], r["h"]
-        loc = int(r.get("loc") or 0)
-        commits = int(r.get("commits") or 0)
-        c_word = "commit" if commits == 1 else "commits"
-        sub = f"{loc} lines · {commits} {c_word}" if commits else f"{loc} lines"
-        max_chars = max(8, int((w - 22) / 7.8))
-        disp = short if len(short) <= max_chars else short[: max_chars - 1] + "…"
-        sub_chars = max(8, int((w - 22) / 6.4))
-        disp_sub = sub if len(sub) <= sub_chars else f"{loc}L · {commits}c"
-        mid_y = r["y"] + min(28.0, h * 0.42)
-        tip = f"{fp} — {loc} lines, {commits} {c_word}, risk score {r.get('hotspot_risk', 0)}"
-        tiles.append(
-            f'<g class="tm-tile" data-jump-file="{_esc(fp)}" tabindex="0" role="button" aria-label="{_esc(tip)}">'
-            f'<title>{_esc(tip)}</title>'
-            f'<rect x="{r["x"] + 3:.1f}" y="{r["y"] + 3:.1f}" width="{max(8.0, w - 6):.1f}" '
-            f'height="{max(8.0, h - 6):.1f}" rx="8" fill="{fill}" stroke="{stroke}" stroke-width="1.25" />'
-            f'<text x="{r["x"] + 13:.1f}" y="{mid_y:.1f}" class="tm-lbl">{_esc(disp)}</text>'
-            f'<text x="{r["x"] + 13:.1f}" y="{mid_y + 18:.1f}" class="tm-sub">{_esc(disp_sub)}</text>'
-            f'</g>'
-        )
-
+    tiles = [_render_treemap_tile(r, max_risk) for r in _layout_labeled_treemap(raw_items)]
     legend = (
         '<div class="treemap-legend" aria-label="Treemap risk legend">'
         '<span class="leg-item"><span class="leg-swatch" style="background:var(--bad)"></span>High risk</span>'
@@ -159,11 +190,61 @@ def render_hotspot_treemap(forensics: dict[str, Any] | None, hotspots: list[dict
     )
 
 
+def _render_coupling_card(coupled: list[dict[str, Any]]) -> str:
+    """Render the Temporal Change Coupling card."""
+    rows = []
+    for item in coupled[:6]:
+        na, _ = split_path(item["file_a"])
+        nb, _ = split_path(item["file_b"])
+        sh = int(item["shared_commits"])
+        rows.append(
+            f'<tr><td><div class="mono" title="{_esc(item["file_a"])}"><strong>{_esc(na)}</strong></div>'
+            f'<div class="sub-line mono" title="{_esc(item["file_b"])}">↔ {_esc(nb)}</div></td>'
+            f'<td class="tnum" style="white-space:nowrap">{sh} {"commit" if sh == 1 else "commits"}</td>'
+            f'<td class="tnum"><strong>{item["coupling_pct"]}%</strong></td></tr>'
+        )
+    body = "".join(rows) or (
+        '<tr><td colspan="3" class="meta">No strong hidden coupling detected (files rarely forced to change together).</td></tr>'
+    )
+    return (
+        '<article class="card"><div class="sec-head"><h2 class="sec-title">Temporal Change Coupling</h2>'
+        '<p class="sec-sub">Files frequently edited together</p></div>'
+        '<div class="table-wrap"><table><thead><tr>'
+        '<th scope="col">Paired Files</th><th scope="col">Shared</th><th scope="col">Co-Change</th>'
+        f'</tr></thead><tbody>{body}</tbody></table></div></article>'
+    )
+
+
+def _render_bus_factor_card(bus_risks: list[dict[str, Any]]) -> str:
+    """Render the Bus-Factor Knowledge Silos card."""
+    rows = []
+    for item in bus_risks[:6]:
+        name, parent = split_path(item["file"])
+        parent_html = f'<div class="sub-line mono">{_esc(parent)}</div>' if parent else ""
+        rows.append(
+            f'<tr><td><div class="mono" title="{_esc(item["file"])}"><strong>{_esc(name)}</strong></div>'
+            f'{parent_html}</td>'
+            f'<td class="tnum">{item["commits"]}</td>'
+            f'<td class="tnum"><span class="badge sev-medium">{item["ownership_pct"]}% single owner</span></td></tr>'
+        )
+    body = "".join(rows) or (
+        '<tr><td colspan="3" class="meta">Knowledge is well distributed across active hotspot files.</td></tr>'
+    )
+    return (
+        '<article class="card"><div class="sec-head"><h2 class="sec-title">Bus-Factor Knowledge Silos</h2>'
+        '<p class="sec-sub">Active files owned &gt;=80% by one author</p></div>'
+        '<div class="table-wrap"><table><thead><tr>'
+        '<th scope="col">Hotspot File</th><th scope="col">Commits</th><th scope="col">Ownership</th>'
+        f'</tr></thead><tbody>{body}</tbody></table></div></article>'
+    )
+
+
 def render_behavioral_cards(forensics: dict[str, Any] | None) -> str:
     """Render plain-English Git Forensics summary strip, Temporal Change Coupling, and Bus Factor cards."""
     if not forensics or not forensics.get("available"):
         return ""
     window = forensics.get("window_days", 180)
+    bus = forensics.get("bus_factor_risks") or []
     strip = (
         '<div class="metric-strip">'
         f'<div class="metric-box"><div class="k">Recent Commits</div>'
@@ -176,55 +257,13 @@ def render_behavioral_cards(forensics: dict[str, Any] | None) -> str:
         f'<div class="v tnum">{forensics.get("rapid_churn_files", 0)}</div>'
         '<div class="s">edited repeatedly in 14d</div></div>'
         f'<div class="metric-box"><div class="k">Single-Owner Files</div>'
-        f'<div class="v tnum">{len(forensics.get("bus_factor_risks") or [])}</div>'
+        f'<div class="v tnum">{len(bus)}</div>'
         '<div class="s">&gt;80% edits by 1 author</div></div>'
         '</div>'
     )
-
-    coupled = forensics.get("change_coupling") or []
-    couple_rows = []
-    for c in coupled[:6]:
-        na, da = _split_path(c["file_a"])
-        nb, db = _split_path(c["file_b"])
-        sh = int(c["shared_commits"])
-        couple_rows.append(
-            f'<tr><td><div class="mono" title="{_esc(c["file_a"])}"><strong>{_esc(na)}</strong></div>'
-            f'<div class="sub-line mono" title="{_esc(c["file_b"])}">↔ {_esc(nb)}</div></td>'
-            f'<td class="tnum" style="white-space:nowrap">{sh} {"commit" if sh == 1 else "commits"}</td>'
-            f'<td class="tnum"><strong>{c["coupling_pct"]}%</strong></td></tr>'
-        )
-    couple_html = "".join(couple_rows) or (
-        '<tr><td colspan="3" class="meta">No strong hidden coupling detected (files rarely forced to change together).</td></tr>'
-    )
-
-    bus = forensics.get("bus_factor_risks") or []
-    bus_rows = []
-    for b in bus[:6]:
-        name, parent = _split_path(b["file"])
-        parent_html = f'<div class="sub-line mono">{_esc(parent)}</div>' if parent else ""
-        bus_rows.append(
-            f'<tr><td><div class="mono" title="{_esc(b["file"])}"><strong>{_esc(name)}</strong></div>'
-            f'{parent_html}</td>'
-            f'<td class="tnum">{b["commits"]}</td>'
-            f'<td class="tnum"><span class="badge sev-medium">{b["ownership_pct"]}% single owner</span></td></tr>'
-        )
-    bus_html = "".join(bus_rows) or (
-        '<tr><td colspan="3" class="meta">Knowledge is well distributed across active hotspot files.</td></tr>'
-    )
-
-    return (
-        f'{strip}<div class="two-col">'
-        '<article class="card"><div class="sec-head"><h2 class="sec-title">Temporal Change Coupling</h2>'
-        '<p class="sec-sub">Files frequently edited together</p></div>'
-        '<div class="table-wrap"><table><thead><tr>'
-        '<th scope="col">Paired Files</th><th scope="col">Shared</th><th scope="col">Co-Change</th>'
-        f'</tr></thead><tbody>{couple_html}</tbody></table></div></article>'
-        '<article class="card"><div class="sec-head"><h2 class="sec-title">Bus-Factor Knowledge Silos</h2>'
-        '<p class="sec-sub">Active files owned &gt;=80% by one author</p></div>'
-        '<div class="table-wrap"><table><thead><tr>'
-        '<th scope="col">Hotspot File</th><th scope="col">Commits</th><th scope="col">Ownership</th>'
-        f'</tr></thead><tbody>{bus_html}</tbody></table></div></article></div>'
-    )
+    couple_card = _render_coupling_card(forensics.get("change_coupling") or [])
+    bus_card = _render_bus_factor_card(bus)
+    return f'{strip}<div class="two-col">{couple_card}{bus_card}</div>'
 
 
 def render_trend_sparklines(history: list[dict[str, Any]] | None) -> str:

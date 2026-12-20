@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""
+v4_cli — CLI command adapters for repo-guard v4.0 engines.
+
+Keeps `ai_repo_cli.py` concise while exposing every v4.0 subsystem (`daemon`,
+`lsp`, `fleet`, `bench`, `iac`, `arch`, `ai-appsec`, `polyglot-taint`,
+`audit-agent-env`, `verify-provenance`, `spdx3`, `csaf-vex`, `malware`,
+`verify-secrets`) with consistent `--json` and exit-code semantics.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+
+def _emit_json_or_summary(payload: dict[str, Any], as_json: bool, headline: str) -> None:
+    """Print structured JSON when requested, otherwise a compact summary line."""
+    if as_json:
+        print(json.dumps(payload, indent=2, default=str))
+        return
+    print(headline)
+
+
+def _cmd_iac(argv: list[str]) -> int:
+    """Run daemonless IaC security audit across GitHub Actions, Terraform, K8s/Helm & OCI."""
+    import iac_scanner
+
+    p = argparse.ArgumentParser(prog="repo-guard iac")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--plan", action="append", default=[], help="Terraform show -json plan file")
+    p.add_argument("--oci", action="append", default=[], help="OCI/Docker image tarball (.tar)")
+    p.add_argument("--external", action="store_true", help="Also run optional zizmor/helm bridges")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    rep = iac_scanner.analyze_iac(
+        Path(args.path),
+        oci_tarballs=[Path(x) for x in args.oci] or None,
+        tf_plans=[Path(x) for x in args.plan] or None,
+        run_external=args.external,
+    )
+    findings = rep.get("findings") or []
+    _emit_json_or_summary(rep, args.as_json, f"IaC audit: {len(findings)} finding(s)")
+    return 1 if any(f.get("severity") == "high" for f in findings) else 0
+
+
+def _cmd_arch(argv: list[str]) -> int:
+    """Run LCOM4 cohesion, Robert Martin SDP, hidden coupling, and anti-lasagna checks."""
+    import arch_health
+    import git_forensics
+
+    p = argparse.ArgumentParser(prog="repo-guard arch")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    root = Path(args.path).resolve()
+    forensics = git_forensics.analyze_git_forensics(root, [])
+    rep = arch_health.analyze_architecture_health(root, forensics=forensics)
+    score = rep.get("architecture_health_score", 100.0)
+    count = len(rep.get("findings") or [])
+    _emit_json_or_summary(rep, args.as_json, f"Architecture health: {score}/100 ({count} finding(s))")
+    return 1 if any(f.get("severity") == "high" for f in (rep.get("findings") or [])) else 0
+
+
+def _cmd_ai_appsec(argv: list[str]) -> int:
+    """Run deterministic OWASP LLM01-10 & Agentic ASI01-10 static dataflow rules."""
+    import ai_appsec
+
+    p = argparse.ArgumentParser(prog="repo-guard ai-appsec")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    rep = ai_appsec.analyze_ai_appsec(Path(args.path))
+    findings = rep.get("findings") or []
+    _emit_json_or_summary(rep, args.as_json, f"AI AppSec: {len(findings)} finding(s) across {rep.get('files_scanned', 0)} file(s)")
+    return 1 if any(f.get("severity") == "high" for f in findings) else 0
+
+
+def _cmd_polyglot_taint(argv: list[str]) -> int:
+    """Run Tree-sitter stack-graph cross-file taint across Python, TS/JS, Go & Rust."""
+    import polyglot_taint
+
+    p = argparse.ArgumentParser(prog="repo-guard polyglot-taint")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    rep = polyglot_taint.analyze_polyglot_taint(Path(args.path))
+    findings = rep.get("findings") or []
+    _emit_json_or_summary(
+        rep, args.as_json,
+        f"Polyglot taint: {len(findings)} finding(s) across {rep.get('files_scanned', 0)} file(s) "
+        f"(call resolution {rep.get('call_resolution_pct', 100.0)}%)",
+    )
+    return 1 if findings else 0
+
+
+def _cmd_audit_agent_env(argv: list[str]) -> int:
+    """Audit IDE extensions, agent skills/hooks lockfile drift, and planted binaries."""
+    import mcp_trust
+
+    p = argparse.ArgumentParser(prog="repo-guard audit-agent-env")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--pin", action="store_true", help="Write/refresh .repo-guard/agent-env-lock.json")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    root = Path(args.path).resolve()
+    if args.pin:
+        pinned = mcp_trust.pin_agent_env(root)
+        _emit_json_or_summary(pinned, args.as_json, f"Pinned {len(pinned.get('entries') or {})} agent env file(s)")
+        return 0
+    env_rep = mcp_trust.audit_agent_env(root)
+    planted = mcp_trust.detect_workspace_binary_planting(root)
+    findings = list(env_rep.get("findings") or []) + list(planted)
+    payload = {**env_rep, "binary_planting": planted, "findings": findings}
+    _emit_json_or_summary(payload, args.as_json, f"Agent env audit: {len(findings)} finding(s)")
+    return 1 if any(f.get("severity") == "high" for f in findings) else 0
+
+
+def _cmd_verify_provenance(argv: list[str]) -> int:
+    """Verify an offline .sigstore / SLSA v1.0 DSSE provenance bundle against policy."""
+    import compliance_v4
+
+    p = argparse.ArgumentParser(prog="repo-guard verify-provenance")
+    p.add_argument("bundle", help="Path to .sigstore JSON bundle")
+    p.add_argument("--sha256", dest="artifact_sha256", default=None)
+    p.add_argument("--repo", dest="expected_source_repo", default=None)
+    p.add_argument("--commit", dest="expected_commit", default=None)
+    p.add_argument("--identity", dest="cert_identity", default=None)
+    p.add_argument("--issuer", dest="cert_oidc_issuer", default=None)
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    res = compliance_v4.verify_provenance_bundle(
+        Path(args.bundle),
+        artifact_sha256=args.artifact_sha256,
+        expected_source_repo=args.expected_source_repo,
+        expected_commit=args.expected_commit,
+        cert_identity=args.cert_identity,
+        cert_oidc_issuer=args.cert_oidc_issuer,
+    )
+    status = "VERIFIED" if res.get("passed") else "FAILED"
+    _emit_json_or_summary(res, args.as_json, f"Provenance policy: {status} (crypto_verified={res.get('crypto_verified')})")
+    return 0 if res.get("passed") else 1
+
+
+def _cmd_spdx_jsonld(argv: list[str]) -> int:
+    """Emit SPDX 3.0.1 JSON-LD SBOM (+ optional separate Security VEX) and CRA/BSI/CISA verdicts."""
+    import compliance_v4
+    import reporters
+    import sbom
+
+    p = argparse.ArgumentParser(prog="repo-guard spdx3")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("-o", "--output", default=None, help="Write SPDX 3.0.1 JSON-LD file")
+    p.add_argument("--vex-output", default=None, help="Write separate SPDX 3.0.1 Security VEX file")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    root = Path(args.path).resolve()
+    inv = sbom.collect_inventory(root)
+    doc = compliance_v4.build_spdx3_jsonld(inv)
+    has_sec_txt = (root / ".well-known" / "security.txt").is_file() or (root / "security.txt").is_file()
+    verdicts = compliance_v4.evaluate_compliance_frameworks(doc, security_txt_present=has_sec_txt)
+    if args.output:
+        reporters.write_report_file(args.output, json.dumps(doc, indent=2) + "\n")
+    if args.vex_output:
+        vdoc = compliance_v4.build_spdx3_security_vex(inv.project_name, [])
+        reporters.write_report_file(args.vex_output, json.dumps(vdoc, indent=2) + "\n")
+    payload = {"spdx3": doc, "compliance_verdicts": verdicts}
+    _emit_json_or_summary(
+        payload, args.as_json,
+        f"SPDX 3.0.1 generated ({len(inv.components)} component(s)); CRA={verdicts['eu_cra_floor']['passed']}",
+    )
+    return 0
+
+
+def _cmd_csaf_vex(argv: list[str]) -> int:
+    """Emit standalone OASIS CSAF 2.0 VEX document for a project."""
+    import compliance_v4
+    import reachability
+    import reporters
+    import sbom
+    import sca
+
+    p = argparse.ArgumentParser(prog="repo-guard csaf-vex")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("-o", "--output", default=None)
+    p.add_argument("--no-sca", action="store_true")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    root = Path(args.path).resolve()
+    inv = sbom.collect_inventory(root)
+    vulns = [] if args.no_sca else (sca.scan(root).get("vulnerable") or [])
+    summary = inv.to_summary_dict(vulns)
+    reachability.enrich_sbom_and_vulns(root, summary, allow_network=not args.no_sca)
+    doc = compliance_v4.build_csaf2_vex(inv.project_name, summary.get("vulnerabilities") or [])
+    if args.output:
+        reporters.write_report_file(args.output, json.dumps(doc, indent=2) + "\n")
+    _emit_json_or_summary(doc, args.as_json, f"CSAF 2.0 VEX generated ({len(doc.get('vulnerabilities') or [])} advisory(ies))")
+    return 0
+
+
+def _cmd_malware(argv: list[str]) -> int:
+    """Run sandboxed 3-signal behavioral malware scanner on archives or installed packages."""
+    import package_malware
+
+    p = argparse.ArgumentParser(prog="repo-guard malware")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--archive", default=None, help="Scan a specific .whl/.zip/.tgz/.tar.gz package archive")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    if args.archive:
+        rep = package_malware.scan_package_archive(Path(args.archive))
+    else:
+        target = Path(args.path).resolve()
+        if target.name in ("site-packages", "dist-packages", "node_modules"):
+            rep = package_malware.scan_installed_packages(target)
+        else:
+            rep = package_malware.scan_repo_dependencies(target)
+    findings = rep.get("findings") or []
+    _emit_json_or_summary(rep, args.as_json, f"Package malware scan: {len(findings)} finding(s)")
+    return 1 if any(f.get("severity") == "high" for f in findings) else 0
+
+
+def _cmd_verify_secrets(argv: list[str]) -> int:
+    """Inspect a candidate secret offline (PyPI Macaroon) or via opt-in live verification."""
+    import secret_verifier
+
+    p = argparse.ArgumentParser(prog="repo-guard verify-secrets")
+    p.add_argument("--provider", required=True)
+    p.add_argument("--token-env", required=True, help="Environment variable holding candidate token")
+    p.add_argument("--verify", action="store_true", help="Opt-in live read-only provider verification")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    import os
+    raw = os.environ.get(args.token_env, "")
+    buf = secret_verifier.SecretBuffer(raw)
+    res = secret_verifier.verify_secret(args.provider, buf, allow_network=args.verify)
+    _emit_json_or_summary(res, args.as_json, f"Secret verification ({args.provider}): {res.get('status')}")
+    return 1 if res.get("status") == "verified_active" else 0
+
+
+_V4_HANDLERS = {
+    "daemon": lambda a: __import__("query_engine").cmd_daemon(a),
+    "lsp": lambda a: __import__("lsp_server").cmd_lsp(a),
+    "fleet": lambda a: __import__("fleet_bench").cmd_fleet(a),
+    "bench": lambda a: __import__("fleet_bench").cmd_bench(a),
+    "iac": _cmd_iac,
+    "arch": _cmd_arch,
+    "ai-appsec": _cmd_ai_appsec,
+    "polyglot-taint": _cmd_polyglot_taint,
+    "audit-agent-env": _cmd_audit_agent_env,
+    "verify-provenance": _cmd_verify_provenance,
+    "spdx3": _cmd_spdx_jsonld,
+    "csaf-vex": _cmd_csaf_vex,
+    "malware": _cmd_malware,
+    "verify-secrets": _cmd_verify_secrets,
+}
+
+
+def dispatch_command(cmd: str, rest: list[str]) -> int | None:
+    """Dispatch a repo-guard v4.0 subcommand, or return None if `cmd` is not a v4 command."""
+    handler = _V4_HANDLERS.get(cmd)
+    return handler(rest) if handler is not None else None
+
+
+dispatch_v4 = dispatch_command

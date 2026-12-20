@@ -19,6 +19,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import tempfile
@@ -28,18 +29,22 @@ from typing import Any
 
 from slop_models import SlopFinding
 
+_LOGGER = logging.getLogger(__name__)
 _SCHEMA_VERSION = "v1"
 _MAX_ENTRIES = 50_000
 _ENGINE_FILES = (
     "analysis_cache.py",
     "cognitive_complexity.py",
+    "cognitive_rules.py",
     "secret_engine.py",
     "security_rules.py",
     "slop_models.py",
     "slop_python.py",
+    "slop_python_checks.py",
     "slop_security.py",
     "slop_universal.py",
     "ts_engine.py",
+    "ts_queries.py",
 )
 
 
@@ -78,8 +83,8 @@ def _source_files_fingerprint() -> str:
             try:
                 hasher.update(fname.encode("utf-8"))
                 hasher.update(fpath.read_bytes())
-            except OSError:
-                pass
+            except OSError as exc:
+                _LOGGER.debug("Skip engine fingerprint read for %s: %s", fname, exc)
     return hasher.hexdigest()[:20]
 
 
@@ -160,7 +165,8 @@ class AnalysisCache:
                 """
             )
             self._conn = conn
-        except Exception:
+        except (sqlite3.Error, OSError) as exc:
+            _LOGGER.debug("SQLite analysis cache unavailable: %s", exc)
             self._conn = None
 
     def make_key(
@@ -193,7 +199,8 @@ class AnalysisCache:
                 return None
             self.hits += 1
             return _deserialize_findings(row[0])
-        except Exception:
+        except (sqlite3.Error, json.JSONDecodeError, ValueError, IndexError, TypeError) as exc:
+            _LOGGER.debug("SQLite cache read failed for %s: %s", key, exc)
             return None
 
     def put(self, key: str, findings: list[SlopFinding]) -> None:
@@ -202,8 +209,8 @@ class AnalysisCache:
             return
         try:
             self._pending.append((key, _serialize_findings(findings), int(time.time())))
-        except Exception:
-            pass
+        except (TypeError, ValueError) as exc:
+            _LOGGER.debug("SQLite cache serialize skipped for %s: %s", key, exc)
 
     def flush(self) -> None:
         """Commit queued writes and prune oldest entries if cache exceeds cap."""
@@ -226,7 +233,8 @@ class AnalysisCache:
                         "SELECT cache_key FROM file_findings ORDER BY last_used ASC LIMIT ?)",
                         (excess,),
                     )
-        except Exception:
+        except (sqlite3.Error, OSError) as exc:
+            _LOGGER.debug("SQLite cache flush failed: %s", exc)
             self._pending.clear()
 
     def close(self) -> None:
@@ -236,8 +244,8 @@ class AnalysisCache:
         try:
             self.flush()
             self._conn.close()
-        except Exception:
-            pass
+        except (sqlite3.Error, OSError) as exc:
+            _LOGGER.debug("SQLite cache close error: %s", exc)
         finally:
             self._conn = None
 

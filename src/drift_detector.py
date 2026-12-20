@@ -8,9 +8,9 @@ dead private helpers, naming drift, and multi-tier code clones.
 """
 from __future__ import annotations
 
-import argparse
 import ast as _ast
 import json
+import logging
 import re
 import sys
 from collections import defaultdict
@@ -20,11 +20,13 @@ from typing import Any
 
 import config as _config
 import dep_graph
-import gitignore_filter
+import drift_clones
 import scoring
 import ts_engine
 import vendoring
 from slop_models import get_changed_files, print_reflect_report
+
+_LOGGER = logging.getLogger(__name__)
 
 ANALYZABLE_EXTS = set(ts_engine.EXT_LANG) | {".h", ".hpp", ".hh"}
 VENDOR_DIRS = vendoring.VENDOR_DIRS
@@ -38,13 +40,19 @@ _FUNC_DECL_RE = re.compile(
     r"^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:pub\s+)?"
     r"(?:def|fn|func|function)\s+([A-Za-z_][A-Za-z0-9_]*)"
 )
-_DEAD_CODE_EXCLUDE = {
-    ".git", "__pycache__", ".venv", "venv", "node_modules", "build", "dist", ".tox",
-}
-_DISCOVER_EXCLUDE = {
-    ".git", "__pycache__", ".venv", "venv", ".tox", "node_modules", "site-packages",
-}
-_SEV_ICONS = {"high": "🔴", "medium": "🟡"}
+_ORIG_BUILD_GRAPH = dep_graph.build_graph
+
+__all__ = [
+    "ANALYZABLE_EXTS",
+    "DriftDetector",
+    "DriftFinding",
+    "DriftReport",
+    "VENDOR_DIRS",
+    "get_changed_files",
+    "main",
+    "print_reflect_report",
+    "ts_engine",
+]
 
 
 @dataclass
@@ -81,12 +89,56 @@ class DriftReport:
 class DriftDetector:
     """Deterministic structural drift detection using AST analysis and import graphs."""
 
+    _sites = staticmethod(drift_clones.distinct_sites)
+    _scan_py_defs_and_uses = staticmethod(drift_clones.scan_py_defs_and_uses)
+    _collect_private_defs = staticmethod(drift_clones.collect_private_defs)
+    _record_tree_uses = staticmethod(drift_clones.record_tree_uses)
+
     def __init__(self, root: Path):
         self.root = root
         self.findings: list[DriftFinding] = []
         self._functions: list[dict[str, Any]] = []
         self.cfg = _config.load(root)
         self.skips = vendoring.SkipLog()
+        self._source_cache: dict[Path, str] = {}
+        self._ast_cache: dict[Path, _ast.Module | None] = {}
+        self._line_counts: dict[str, int] = {}
+
+    def _read_source_cached(self, filepath: Path, *, strict: bool = False) -> str | None:
+        """Read and cache file text once per `DriftDetector` instance."""
+        cached = self._source_cache.get(filepath)
+        if cached is not None:
+            return cached
+        try:
+            text = filepath.read_text() if strict else filepath.read_text(errors="replace")
+        except (OSError, UnicodeDecodeError) as exc:
+            _LOGGER.debug("Skipping unreadable file %s: %s", filepath, exc)
+            return None
+        self._source_cache[filepath] = text
+        return text
+
+    def _parse_py_ast(self, filepath: Path) -> _ast.Module | None:
+        """Parse and cache a Python file's `ast.Module` once per `DriftDetector` instance."""
+        if filepath in self._ast_cache:
+            return self._ast_cache[filepath]
+        source = self._read_source_cached(filepath)
+        if source is None:
+            self._ast_cache[filepath] = None
+            return None
+        try:
+            tree = _ast.parse(source)
+        except SyntaxError:
+            tree = None
+        self._ast_cache[filepath] = tree
+        return tree
+
+    def _total_analyzed_lines(self, analyzed: list[str]) -> int:
+        """Sum cached line counts for analyzed files, falling back for unreadable ones."""
+        missing = [rel for rel in analyzed if rel not in self._line_counts]
+        total = sum(self._line_counts.get(rel, 0) for rel in analyzed)
+        if missing:
+            total += scoring.count_lines(self.root, missing)
+        return total
 
     def analyze_files(self, files: list[Path], *, respect_gitignore: bool = True) -> DriftReport:
         """Analyze candidate files and return a scored DriftReport."""
@@ -114,7 +166,7 @@ class DriftDetector:
         self.findings = _config.filter_disabled(self.cfg, self.findings)
         report.score = scoring.health_score(
             self.findings,
-            scoring.count_lines(self.root, report.files_analyzed),
+            self._total_analyzed_lines(report.files_analyzed),
             scoring.DRIFT_POINTS,
         )
         report.findings = self.findings
@@ -126,9 +178,8 @@ class DriftDetector:
 
     def _analyze_file(self, filepath: Path) -> None:
         """Run per-file fragmentation, naming, layer, import-ratio, and signature passes."""
-        try:
-            source = filepath.read_text()
-        except Exception:
+        source = self._read_source_cached(filepath, strict=True)
+        if source is None:
             return
         ext = filepath.suffix.lower()
         if ext not in ANALYZABLE_EXTS:
@@ -136,9 +187,10 @@ class DriftDetector:
 
         rel_path = str(filepath.relative_to(self.root))
         lines = source.splitlines()
+        self._line_counts[rel_path] = len(lines)
         lang = ts_engine.language_for_ext(ext)
 
-        self._check_pattern_fragmentation(lines, rel_path)
+        self._check_pattern_fragmentation(lines, rel_path, source=source)
         skip_rest = self._check_naming_drift(source, lines, ext, lang, rel_path)
         if skip_rest:
             return
@@ -147,8 +199,24 @@ class DriftDetector:
         self._check_import_ratio(lines, rel_path)
         self._collect_function_signatures(source, lang, rel_path)
 
-    def _check_pattern_fragmentation(self, lines: list[str], rel_path: str) -> None:
+    @staticmethod
+    def _might_have_fragmentation(source: str | None) -> bool:
+        """Fast necessary-condition precheck before scanning lines for mixed error idioms."""
+        if source is None:
+            return True
+        low_src = source.lower()
+        return sum(1 for kw in _ERROR_KEYWORDS if low_src.count(kw) > 2) >= 3
+
+    def _check_pattern_fragmentation(
+        self,
+        lines: list[str],
+        rel_path: str,
+        *,
+        source: str | None = None,
+    ) -> None:
         """Flag files mixing three or more conflicting error-handling idioms."""
+        if not self._might_have_fragmentation(source):
+            return
         error_patterns: defaultdict[str, list[int]] = defaultdict(list)
         for idx, line in enumerate(lines, 1):
             lower = line.lower()
@@ -274,9 +342,11 @@ class DriftDetector:
 
     def _check_import_ratio(self, lines: list[str], rel_path: str) -> None:
         """Flag compact modules with abnormally high unique import density."""
+        if len(lines) >= 200 or len(lines) <= 20:
+            return
         prefixes = ("import ", "from ", "use ")
         import_patterns = {line.strip() for line in lines if line.strip().startswith(prefixes)}
-        if len(import_patterns) <= 20 or len(lines) >= 200:
+        if len(import_patterns) <= 20:
             return
         import_ratio = len(import_patterns) / len(lines)
         if import_ratio > 0.3:
@@ -312,58 +382,12 @@ class DriftDetector:
         for sig in sigs:
             self._functions.append({**sig, "file": rel_path})
 
-    @staticmethod
-    def _record_tree_uses(tree: _ast.AST, used: set[str]) -> None:
-        """Collect all referenced identifier, attribute, and imported names in `tree`."""
-        for node in _ast.walk(tree):
-            if isinstance(node, _ast.Name):
-                used.add(node.id)
-            elif isinstance(node, _ast.Attribute):
-                used.add(node.attr)
-            elif isinstance(node, _ast.ImportFrom):
-                used.update(alias.name for alias in node.names)
-
-    @classmethod
-    def _scan_py_defs_and_uses(
-        cls,
-        filepath: Path,
-        root: Path,
-        defined: dict[str, tuple[str, int]],
-        used: set[str],
-    ) -> None:
-        """Parse one Python file and record module-level private defs and referenced names."""
-        try:
-            tree = _ast.parse(filepath.read_text(errors="replace"))
-        except (SyntaxError, OSError):
-            return
-        rel = str(filepath.relative_to(root))
-        if "test" not in rel.lower() and "spec" not in rel.lower():
-            for node in tree.body:
-                if (
-                    isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef))
-                    and node.name.startswith("_")
-                    and not node.name.startswith("__")
-                ):
-                    defined.setdefault(node.name, (rel, node.lineno))
-        cls._record_tree_uses(tree, used)
-
     def _detect_dead_private_code(self, analyzed: list[str]) -> None:
         """Flag repo-wide unreferenced private Python helper functions."""
-        defined: dict[str, tuple[str, int]] = {}
-        used: set[str] = set()
-        py_files = gitignore_filter.walk_files(
-            self.root,
-            extensions={".py"},
-            exclude_dirs=_DEAD_CODE_EXCLUDE,
-            respect_gitignore=True,
+        dead_defs = drift_clones.find_dead_private_defs(
+            self.root, analyzed, self._read_source_cached, self._parse_py_ast, self._ast_cache,
         )
-        for filepath in py_files:
-            self._scan_py_defs_and_uses(filepath, self.root, defined, used)
-
-        scope = set(analyzed) if analyzed else None
-        for name, (rel, line) in sorted(defined.items()):
-            if name in used or (scope and rel not in scope):
-                continue
+        for name, rel, line in dead_defs:
             self.findings.append(
                 DriftFinding(
                     severity="low",
@@ -442,8 +466,11 @@ class DriftDetector:
         if not acfg.get("detect_cycles", True) and not layers:
             return
         try:
-            edges, _files = dep_graph.build_graph(self.root)
-        except Exception:
+            edges = drift_clones.build_cached_dep_graph(
+                self.root, self._read_source_cached, self._parse_py_ast, _ORIG_BUILD_GRAPH,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            _LOGGER.debug("Dependency graph analysis skipped: %s", exc)
             return
         if not edges:
             return
@@ -454,37 +481,10 @@ class DriftDetector:
         self._emit_coupling(edges, scope, acfg.get("max_fanout", 12))
         self._emit_layer_violations(edges, layers, scope)
 
-    @staticmethod
-    def _sites(group: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Return distinct `(file, line)` occurrences in deterministic order."""
-        seen: dict[tuple[str, int], dict[str, Any]] = {}
-        for fn in group:
-            seen.setdefault((fn["file"], fn["line"]), fn)
-        return [seen[k] for k in sorted(seen)]
-
     def _emit_clone(self, sites: list[dict[str, Any]], kind: str) -> None:
         """Record an identical (Type-1) or renamed (Type-2) duplicate-code finding."""
         first = sites[0]
-        others = ", ".join(f"{s['file']}:{s['line']}" for s in sites[1:][:4])
-        n = len(sites)
-        if kind == "identical":
-            names = sorted({s["name"] for s in sites})
-            shown = ", ".join(f"'{x}'" for x in names[:4])
-            if len(names) > 4:
-                shown += f", +{len(names) - 4} more"
-            subject = (
-                f"{n} functions share an identical body ({first['length']} lines): {shown}"
-                if len(names) > 1
-                else f"Duplicated function '{first['name']}' ({first['length']} lines) — {n} identical copies"
-            )
-            msg = f"{subject}; at {others}"
-            sev = "medium" if n > 2 else "low"
-        else:
-            msg = (
-                f"Function '{first['name']}' is structurally identical to {n - 1} other(s) "
-                f"(renamed copy) — refactor to share; see {others}"
-            )
-            sev = "low"
+        sev, msg = drift_clones.format_clone_message(sites, kind)
         self.findings.append(
             DriftFinding(
                 severity=sev,
@@ -496,154 +496,36 @@ class DriftDetector:
             )
         )
 
-    def _detect_exact_and_renamed_clones(self) -> set[tuple[str, int]]:
-        """Detect Type-1 identical and Type-2 renamed clones; return flagged site keys."""
-        flagged: set[tuple[str, int]] = set()
-        by_raw: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
-        by_struct: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
-        for fn in self._functions:
-            by_raw[fn["raw"]].append(fn)
-            by_struct[fn["struct"]].append(fn)
-
-        for group in by_raw.values():
-            sites = self._sites(group)
-            if len(sites) >= 2:
-                self._emit_clone(sites, "identical")
-                flagged.update((s["file"], s["line"]) for s in sites)
-
-        for group in by_struct.values():
-            sites = self._sites(group)
-            if len(sites) >= 2 and len({s["raw"] for s in sites}) >= 2:
-                self._emit_clone(sites, "renamed")
-                flagged.update((s["file"], s["line"]) for s in sites)
-        return flagged
-
-    def _scan_similarity_bucket(
-        self,
-        group: list[dict[str, Any]],
-        flagged: set[tuple[str, int]],
-        threshold: float,
-        budget: list[int],
-    ) -> None:
-        """Pairwise Jaccard similarity check inside one size-bucketed function group."""
-        for i, left in enumerate(group):
-            left_key = (left["file"], left["line"])
-            if left_key in flagged:
-                continue
-            for right in group[i + 1:]:
-                if budget[0] <= 0:
-                    return
-                budget[0] -= 1
-                right_key = (right["file"], right["line"])
-                if right_key in flagged:
-                    continue
-                sim = ts_engine.jaccard(left["shingles"], right["shingles"])
-                if sim >= threshold:
-                    self.findings.append(
-                        DriftFinding(
-                            severity="info",
-                            category="similar_code",
-                            message=(
-                                f"Function '{left['name']}' is {sim:.0%} similar to "
-                                f"'{right['name']}' at {right['file']}:{right['line']} — "
-                                "consider extracting shared logic"
-                            ),
-                            file=left["file"],
-                            line=left["line"],
-                            confidence=round(sim, 2),
-                        )
-                    )
-                    flagged.add(left_key)
-                    flagged.add(right_key)
-                    break
-
     def _detect_clones(self) -> None:
         """Detect Type-1 identical, Type-2 renamed, and Type-3 near-similar clones."""
-        if len(self._functions) < 2:
-            return
-        flagged = self._detect_exact_and_renamed_clones()
         similarity = self.cfg.get("clone", {}).get("similarity", 0.80)
-        buckets: defaultdict[int, list[dict[str, Any]]] = defaultdict(list)
-        for fn in self._functions:
-            if (fn["file"], fn["line"]) not in flagged:
-                buckets[round(fn["length"] / 5)].append(fn)
-        budget = [20000]
-        for group in buckets.values():
-            self._scan_similarity_bucket(group, flagged, similarity, budget)
+        exact_groups, similar_pairs = drift_clones.find_clone_groups(self._functions, similarity=similarity)
+        for kind, sites in exact_groups:
+            self._emit_clone(sites, kind)
+        for left, right, sim in similar_pairs:
+            self.findings.append(
+                DriftFinding(
+                    severity="info",
+                    category="similar_code",
+                    message=(
+                        f"Function '{left['name']}' is {sim:.0%} similar to "
+                        f"'{right['name']}' at {right['file']}:{right['line']} — "
+                        "consider extracting shared logic"
+                    ),
+                    file=left["file"],
+                    line=left["line"],
+                    confidence=round(sim, 2),
+                )
+            )
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    """Create the argument parser supporting flags before or after positional path."""
-    parser = argparse.ArgumentParser(
-        description="Detect structural code drift — fragmentation, architecture, clones"
-    )
-    parser.add_argument("path", nargs="?", default=None, help="Project root or single file (default: .)")
-    parser.add_argument("--dir", dest="dir_path", default=None, help="Project directory alias")
-    parser.add_argument("--threshold", "-t", type=float, default=70.0, help="Minimum score (default: 70)")
-    parser.add_argument("--diff", "-d", default=None, help="Git diff range to analyze")
-    parser.add_argument("--files", "-f", nargs="+", default=None, help="Specific files to analyze")
-    parser.add_argument("--json", action="store_true", help="Output JSON report")
-    parser.add_argument("--reflect", action="store_true", help="Condensed output for AI loops")
-    return parser
-
-
-def _discover_drift_files(
-    args: argparse.Namespace,
-    root: Path,
-    single_file: Path | None,
-) -> tuple[list[Path], bool]:
-    """Return `(files, explicit_files)` for drift analysis."""
-    if args.diff:
-        files = get_changed_files(root, args.diff)
-        if not files:
-            print(f"Error: no changed files in diff '{args.diff}'", file=sys.stderr)
-            sys.exit(1)
-        return files, False
-    if args.files:
-        return [root / f for f in args.files], True
-    if single_file is not None:
-        return [single_file], True
-    files = gitignore_filter.walk_files(
-        root, extensions=ANALYZABLE_EXTS, exclude_dirs=_DISCOVER_EXCLUDE, respect_gitignore=True,
-    )
-    return files, False
-
-
-def _print_text(report: DriftReport, threshold: float) -> None:
-    """Print human-readable terminal drift report."""
-    print(f"\n{'=' * 60}")
-    print(f"  CODE HEALTH — {report.project_name}")
-    print(f"{'=' * 60}")
-    print(f"  Health: {report.score:.1f}/100  (threshold: {threshold})")
-    print(f"  Files: {len(report.files_analyzed)}")
-    print(f"  Findings: {report.metadata.get('total_findings', 0)}")
-    skipped = report.metadata.get("skipped", {})
-    if skipped.get("total"):
-        bits = ", ".join(f"{k}: {v}" for k, v in skipped.get("by_reason", {}).items())
-        print(f"  Skipped:  {skipped['total']} file(s) — {bits}")
-    for key, label in (("high_severity", "High"), ("medium_severity", "Medium"), ("low_severity", "Low")):
-        if report.metadata.get(key, 0) > 0:
-            print(f"    ⚠ {label}: {report.metadata[key]}")
-    print(f"{'=' * 60}")
-
-    if report.findings:
-        print("\nFindings:\n")
-        for finding in sorted(report.findings, key=lambda x: -x.confidence):
-            icon = _SEV_ICONS.get(finding.severity, "🟢")
-            loc = f"{finding.file}:{finding.line}" if finding.line else finding.file
-            print(f"  {icon} [{finding.category}] {finding.message}")
-            print(f"     → {loc}")
-    else:
-        print("\n  No drift detected. Clean structure!\n")
-
-    passed = report.score >= threshold
-    op = ">=" if passed else "<"
-    print(f"\n  {'✅ PASS' if passed else '❌ FAIL'} (score {report.score:.1f} {op} {threshold})\n")
+_build_parser = drift_clones.build_drift_parser
+_print_text = drift_clones.print_drift_text
 
 
 def main() -> None:
     """CLI entrypoint for `drift_detector` (`repo-guard drift`)."""
-    args = _build_parser().parse_args()
+    args = drift_clones.build_drift_parser().parse_args()
     raw_target = args.dir_path or args.path or "."
     target = Path(raw_target).resolve()
     if not target.exists():
@@ -652,7 +534,7 @@ def main() -> None:
 
     single_file: Path | None = target if target.is_file() else None
     root = target.parent if single_file is not None else target
-    files, explicit_files = _discover_drift_files(args, root, single_file)
+    files, explicit_files = drift_clones.discover_drift_files(args, root, single_file, ANALYZABLE_EXTS)
 
     report = DriftDetector(root).analyze_files(files, respect_gitignore=not explicit_files)
     if single_file is not None:
@@ -663,7 +545,7 @@ def main() -> None:
     elif args.json:
         print(json.dumps(report.to_dict(), indent=2))
     else:
-        _print_text(report, args.threshold)
+        drift_clones.print_drift_text(report, args.threshold)
 
     if report.score < args.threshold:
         sys.exit(1)

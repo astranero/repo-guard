@@ -83,14 +83,23 @@ def _has_security_finding(code: str, lang: str) -> bool:
     return False
 
 
+def _sard_label(path: pathlib.Path) -> str | None:
+    name = path.name.lower()
+    parent = path.parent.name.lower()
+    if "_bad" in name or "bad" in parent:
+        return "bad"
+    if "_good" in name or "good" in parent:
+        return "good"
+    return None
+
+
 def _load_sard(root: pathlib.Path):
     cases = []
+    valid_ext = set(EXT.values())
     for f in root.rglob("*"):
-        if f.suffix.lstrip(".") not in EXT.values() and f.suffix not in (".py", ".js"):
+        if f.suffix.lstrip(".") not in valid_ext and f.suffix not in (".py", ".js"):
             continue
-        name = f.name.lower()
-        label = "bad" if "_bad" in name or "bad" in f.parent.name.lower() else \
-                "good" if "_good" in name or "good" in f.parent.name.lower() else None
+        label = _sard_label(f)
         if label is None:
             continue
         lang = "py" if f.suffix == ".py" else "js"
@@ -101,24 +110,26 @@ def _load_sard(root: pathlib.Path):
     return cases
 
 
-def run(cases):
+def _prf(d: dict[str, int]) -> tuple[float, float, float]:
+    tp, fp, fn = d["tp"], d["fp"], d["fn"]
+    p = tp / (tp + fp) if tp + fp else 1.0
+    r = tp / (tp + fn) if tp + fn else 1.0
+    f1 = 2 * p * r / (p + r) if p + r else 0.0
+    return p, r, f1
+
+
+def _score_cases(cases):
     from collections import defaultdict
     per = defaultdict(lambda: {"tp": 0, "fp": 0, "tn": 0, "fn": 0})
     for cwe, label, lang, code in cases:
         found = _has_security_finding(code, lang)
-        cat = cwe
-        if label == "bad":
-            per[cat]["tp" if found else "fn"] += 1
-        else:
-            per[cat]["fp" if found else "tn"] += 1
+        bucket = ("tp" if found else "fn") if label == "bad" else ("fp" if found else "tn")
+        per[cwe][bucket] += 1
+    return per
 
-    def prf(d):
-        tp, fp, fn = d["tp"], d["fp"], d["fn"]
-        p = tp / (tp + fp) if tp + fp else 1.0
-        r = tp / (tp + fn) if tp + fn else 1.0
-        f1 = 2 * p * r / (p + r) if p + r else 0.0
-        return p, r, f1
 
+def run(cases):
+    per = _score_cases(cases)
     print(f"{'CWE':<28} {'TP':>3} {'FP':>3} {'TN':>3} {'FN':>3}  {'Prec':>5} {'Rec':>5} {'F1':>5}")
     print("-" * 72)
     tot = {"tp": 0, "fp": 0, "tn": 0, "fn": 0}
@@ -126,10 +137,10 @@ def run(cases):
         d = per[cwe]
         for k in tot:
             tot[k] += d[k]
-        p, r, f1 = prf(d)
+        p, r, f1 = _prf(d)
         print(f"{cwe:<28} {d['tp']:>3} {d['fp']:>3} {d['tn']:>3} {d['fn']:>3}  {p:>5.2f} {r:>5.2f} {f1:>5.2f}")
     print("-" * 72)
-    p, r, f1 = prf(tot)
+    p, r, f1 = _prf(tot)
     acc = (tot["tp"] + tot["tn"]) / max(1, sum(tot.values()))
     print(f"{'OVERALL':<28} {tot['tp']:>3} {tot['fp']:>3} {tot['tn']:>3} {tot['fn']:>3}  {p:>5.2f} {r:>5.2f} {f1:>5.2f}")
     print(f"\nAccuracy: {acc:.0%}   (built-in engine; install semgrep for the gap CWEs)")

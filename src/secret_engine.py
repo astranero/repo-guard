@@ -67,6 +67,9 @@ _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F
 _ISO_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$")
 _PURE_HEX_RE = re.compile(r"^[0-9a-fA-F]{32,128}$")
 _PATH_LIKE_RE = re.compile(r"^(?:\.?/|[A-Za-z]:\\|https?://|pkg:|urn:)")
+_TEMPLATE_INTERP_RE = re.compile(
+    r"^(?:\{[A-Za-z_][A-Za-z0-9_.\[\]'\":-]*\}|\$\{[^}]+\}|%\([^)]+\)[sdfr]|\{\{[^}]+\}\})$"
+)
 _BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/=])([A-Za-z0-9+/]{24,}={0,2})(?![A-Za-z0-9+/=])")
 _SECRET_ASSIGN_RE = re.compile(
     r"\b([A-Za-z_][A-Za-z0-9_]*(?:secret|token|api[_-]?key|passwd|password|credential|auth[_-]?key|private[_-]?key)[A-Za-z0-9_]*)"
@@ -109,34 +112,77 @@ def bpe_token_efficiency(text: str) -> float:
     return len(cleaned) / max(1, count)
 
 
-def is_likely_high_randomness_secret(value: str) -> bool:
-    """Classify a candidate string using Betterleaks-calibrated BPE Token Efficiency."""
-    s = value.strip()
-    if len(s) < 12 or " " in s or _UUID_RE.match(s) or _ISO_TS_RE.match(s) or _PATH_LIKE_RE.match(s):
-        return False
-    # Ignore pure lowercase hex digests unless explicitly labeled as a secret elsewhere.
-    if _PURE_HEX_RE.match(s) and s == s.lower():
-        return False
-    # Require mixed character classes (at least 2 of upper, lower, digit, symbol).
-    classes = sum((
+def _is_non_secret_shape(s: str) -> bool:
+    if len(s) < 12 or " " in s:
+        return True
+    if _UUID_RE.match(s) or _ISO_TS_RE.match(s) or _PATH_LIKE_RE.match(s) or _TEMPLATE_INTERP_RE.match(s):
+        return True
+    return bool(_PURE_HEX_RE.match(s) and s == s.lower())
+
+
+def _char_class_count(s: str) -> int:
+    return sum((
         any(c.isupper() for c in s),
         any(c.islower() for c in s),
         any(c.isdigit() for c in s),
         any(not c.isalnum() for c in s),
     ))
-    if classes < 2:
+
+
+def _is_benign_base64_prose(s: str) -> bool:
+    if len(s) < 16 or len(s) % 4 != 0 or not _BASE64_CANDIDATE_RE.fullmatch(s):
         return False
-    # If value is Base64-encoded benign natural-language prose, don't flag raw Base64 entropy.
-    if len(s) >= 16 and len(s) % 4 == 0 and _BASE64_CANDIDATE_RE.fullmatch(s):
+    try:
+        decoded_txt = base64.b64decode(s, validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return False
+    words = decoded_txt.strip().split()
+    return len(words) >= 3 and all(ch.isalpha() or ch in " .,;:!?'-_\n\r\t" for ch in decoded_txt)
+
+
+def is_likely_high_randomness_secret(value: str) -> bool:
+    """Classify a candidate string using Betterleaks-calibrated BPE Token Efficiency."""
+    s = value.strip()
+    if _is_non_secret_shape(s) or _char_class_count(s) < 2 or _is_benign_base64_prose(s):
+        return False
+    return bpe_token_efficiency(s) <= 2.35
+
+
+def _decode_base64_chunks(blob: str) -> list[str]:
+    out_items: list[str] = []
+    for match in _BASE64_CANDIDATE_RE.finditer(blob):
+        raw = match.group(1)
+        if len(raw) % 4 != 0:
+            continue
         try:
-            decoded_txt = base64.b64decode(s, validate=True).decode("utf-8")
-            words = decoded_txt.strip().split()
-            if len(words) >= 3 and all(ch.isalpha() or ch in " .,;:!?'-_\n\r\t" for ch in decoded_txt):
-                return False
-        except Exception:
-            pass
-    eff = bpe_token_efficiency(s)
-    return eff <= 2.35
+            out = base64.b64decode(raw, validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if len(out) >= 8 and all(ch.isprintable() or ch in "\n\r\t" for ch in out):
+            out_items.append(out)
+    return out_items
+
+
+def _decode_json_values(blob: str) -> list[str]:
+    stripped = blob.strip()
+    if not (stripped.startswith("{") and stripped.endswith("}")):
+        return []
+    try:
+        parsed = json.loads(stripped)
+    except (json.JSONDecodeError, ValueError):
+        return []
+    if not isinstance(parsed, dict):
+        return []
+    return [val for val in parsed.values() if isinstance(val, str) and len(val) >= 10]
+
+
+def _unwrap_single_blob(blob: str) -> list[str]:
+    candidates: list[str] = []
+    if "%" in blob:
+        candidates.append(urllib.parse.unquote(blob))
+    candidates.extend(_decode_base64_chunks(blob))
+    candidates.extend(_decode_json_values(blob))
+    return candidates
 
 
 def unwrap_encoded_layers(text: str, max_depth: int = 3) -> list[str]:
@@ -147,43 +193,43 @@ def unwrap_encoded_layers(text: str, max_depth: int = 3) -> list[str]:
     for _ in range(max_depth):
         next_frontier: list[str] = []
         for blob in frontier:
-            # 1. URL decode
-            if "%" in blob:
-                unq = urllib.parse.unquote(blob)
-                if unq not in seen:
-                    seen.add(unq)
-                    decoded.append(unq)
-                    next_frontier.append(unq)
-            # 2. Embedded Base64 chunks
-            for match in _BASE64_CANDIDATE_RE.finditer(blob):
-                raw = match.group(1)
-                if len(raw) % 4 != 0:
-                    continue
-                try:
-                    out = base64.b64decode(raw, validate=True).decode("utf-8")
-                except Exception:
-                    continue
-                if len(out) >= 8 and all(ch.isprintable() or ch in "\n\r\t" for ch in out) and out not in seen:
-                    seen.add(out)
-                    decoded.append(out)
-                    next_frontier.append(out)
-            # 3. Embedded JSON string objects
-            stripped = blob.strip()
-            if stripped.startswith("{") and stripped.endswith("}"):
-                try:
-                    parsed = json.loads(stripped)
-                except Exception:
-                    parsed = None
-                if isinstance(parsed, dict):
-                    for val in parsed.values():
-                        if isinstance(val, str) and len(val) >= 10 and val not in seen:
-                            seen.add(val)
-                            decoded.append(val)
-                            next_frontier.append(val)
-        frontier = next_frontier
-        if not frontier:
+            for cand in _unwrap_single_blob(blob):
+                if cand not in seen:
+                    seen.add(cand)
+                    decoded.append(cand)
+                    next_frontier.append(cand)
+        if not next_frontier:
             break
+        frontier = next_frontier
     return decoded
+
+
+def _check_bpe_line(raw: str, rel_path: str, line_no: int, security_rules: Any) -> SlopFinding | None:
+    assign_m = _SECRET_ASSIGN_RE.search(raw)
+    if assign_m:
+        var_name, val = assign_m.group(1), assign_m.group(2)
+        if not security_rules.is_placeholder_secret(val) and is_likely_high_randomness_secret(val):
+            eff = bpe_token_efficiency(val)
+            return SlopFinding(
+                severity="high",
+                category="security",
+                message=f"High-randomness secret assigned to '{var_name}' (BPE efficiency {eff:.2f} <= 2.35) [CWE-798]",
+                file=rel_path,
+                line=line_no,
+                confidence=0.90,
+            )
+    for decoded in unwrap_encoded_layers(raw, max_depth=3):
+        hits = security_rules.scan_provider_secrets(decoded, rel_path)
+        if hits:
+            return SlopFinding(
+                severity="high",
+                category="security",
+                message=f"Encoded/obfuscated {hits[0].message}",
+                file=rel_path,
+                line=line_no,
+                confidence=0.94,
+            )
+    return None
 
 
 def scan_bpe_and_encoded_secrets(
@@ -200,40 +246,45 @@ def scan_bpe_and_encoded_secrets(
         stripped = raw.strip()
         if line_no in seen or not stripped or stripped.startswith(("#", "//", "/*", "*")):
             continue
-        # Check assigned secret candidates with BPE Token Efficiency.
-        assign_m = _SECRET_ASSIGN_RE.search(raw)
-        if assign_m:
-            var_name, val = assign_m.group(1), assign_m.group(2)
-            if not security_rules.is_placeholder_secret(val) and is_likely_high_randomness_secret(val):
-                seen.add(line_no)
-                eff = bpe_token_efficiency(val)
-                findings.append(SlopFinding(
-                    severity="high",
-                    category="security",
-                    message=(
-                        f"High-randomness secret assigned to '{var_name}' "
-                        f"(BPE efficiency {eff:.2f} <= 2.35) [CWE-798]"
-                    ),
-                    file=rel_path,
-                    line=line_no,
-                    confidence=0.90,
-                ))
-                continue
-        # Check recursively decoded Base64 / URL / JSON blobs for provider tokens.
-        for decoded in unwrap_encoded_layers(raw, max_depth=3):
-            hits = security_rules.scan_provider_secrets(decoded, rel_path)
-            if hits:
-                seen.add(line_no)
-                findings.append(SlopFinding(
-                    severity="high",
-                    category="security",
-                    message=f"Encoded/obfuscated {hits[0].message}",
-                    file=rel_path,
-                    line=line_no,
-                    confidence=0.94,
-                ))
-                break
+        hit = _check_bpe_line(raw, rel_path, line_no, security_rules)
+        if hit is not None:
+            seen.add(line_no)
+            findings.append(hit)
     return findings
+
+
+def _make_history_finding(commit_sha: str, rel: str, line: int, message: str) -> dict[str, Any]:
+    return {
+        "severity": "high",
+        "category": "security",
+        "rule_id": "repo-guard/security/git-history-secret",
+        "cwe": "CWE-798",
+        "owasp": "A07:2025 Authentication Failures",
+        "message": f"Historical secret in commit {commit_sha}: {message}",
+        "file": rel,
+        "line": line,
+        "confidence": 0.94,
+        "remediation": "Rotate the leaked credential immediately and purge it from git history (`git filter-repo`).",
+    }
+
+
+def _scan_dulwich_blob(repo: Any, change: Any, seen_blobs: set[bytes], commit_sha: str, security_rules: Any) -> list[dict[str, Any]]:
+    new_obj = getattr(change, "new", None)
+    sha = getattr(new_obj, "sha", None)
+    if not new_obj or not sha or sha in seen_blobs:
+        return []
+    seen_blobs.add(sha)
+    rel = new_obj.path.decode("utf-8", "replace") if isinstance(new_obj.path, bytes) else str(new_obj.path)
+    if "test" in rel.lower() or rel.endswith((".lock", ".png", ".jpg", ".pdf", ".woff2")):
+        return []
+    try:
+        raw_bytes = repo[sha].as_raw_string()
+        if len(raw_bytes) > 250_000 or b"\x00" in raw_bytes[:512]:
+            return []
+        text = raw_bytes.decode("utf-8", "replace")
+    except (KeyError, AttributeError, OSError, ValueError):
+        return []
+    return [_make_history_finding(commit_sha, rel, hit.line, hit.message) for hit in security_rules.scan_provider_secrets(text, rel)]
 
 
 def _scan_git_history_dulwich(root: Path, max_commits: int) -> list[dict[str, Any]] | None:
@@ -246,46 +297,33 @@ def _scan_git_history_dulwich(root: Path, max_commits: int) -> list[dict[str, An
 
     try:
         repo = Repo(str(root))
-    except Exception:
+        walker = repo.get_walker(max_entries=max_commits)
+    except (OSError, KeyError, ValueError):
         return []
     findings: list[dict[str, Any]] = []
     seen_blobs: set[bytes] = set()
-    try:
-        walker = repo.get_walker(max_entries=max_commits)
-    except Exception:
-        return []
     for entry in walker:
-        commit = entry.commit
-        commit_sha = commit.id.decode("ascii", "replace")[:10]
+        commit_sha = entry.commit.id.decode("ascii", "replace")[:10]
         for change in entry.changes():
-            new_obj = getattr(change, "new", None)
-            if not new_obj or not getattr(new_obj, "sha", None) or new_obj.sha in seen_blobs:
-                continue
-            seen_blobs.add(new_obj.sha)
-            rel = new_obj.path.decode("utf-8", "replace") if isinstance(new_obj.path, bytes) else str(new_obj.path)
-            if "test" in rel.lower() or rel.endswith((".lock", ".png", ".jpg", ".pdf", ".woff2")):
-                continue
-            try:
-                blob = repo[new_obj.sha]
-                raw_bytes = blob.as_raw_string()
-                if len(raw_bytes) > 250_000 or b"\x00" in raw_bytes[:512]:
-                    continue
-                text = raw_bytes.decode("utf-8", "replace")
-            except Exception:
-                continue
-            for hit in security_rules.scan_provider_secrets(text, rel):
-                findings.append({
-                    "severity": "high",
-                    "category": "security",
-                    "rule_id": "repo-guard/security/git-history-secret",
-                    "cwe": "CWE-798",
-                    "owasp": "A07:2025 Authentication Failures",
-                    "message": f"Historical secret in commit {commit_sha}: {hit.message}",
-                    "file": rel,
-                    "line": hit.line,
-                    "confidence": 0.94,
-                    "remediation": "Rotate the leaked credential immediately and purge it from git history (`git filter-repo`).",
-                })
+            findings.extend(_scan_dulwich_blob(repo, change, seen_blobs, commit_sha, security_rules))
+    return findings
+
+
+def _parse_git_log_secrets(stdout: str, security_rules: Any) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    seen_hits: set[tuple[str, str]] = set()
+    cur_commit, cur_file = "", ""
+    for line in stdout.splitlines():
+        if line.startswith("__COMMIT__"):
+            cur_commit = line[10:].strip()
+        elif line.startswith("+++ b/"):
+            cur_file = line[6:].strip()
+        elif line.startswith("+") and not line.startswith("+++") and "test" not in cur_file.lower():
+            for hit in security_rules.scan_provider_secrets(line[1:], cur_file):
+                key = (cur_file, hit.message)
+                if key not in seen_hits:
+                    seen_hits.add(key)
+                    findings.append(_make_history_finding(cur_commit, cur_file, 0, hit.message))
     return findings
 
 
@@ -306,29 +344,4 @@ def scan_git_history_secrets(root: Path | str, max_commits: int = 200) -> list[d
         )
     except (subprocess.SubprocessError, OSError):
         return []
-    findings: list[dict[str, Any]] = []
-    seen_hits: set[tuple[str, str]] = set()
-    cur_commit, cur_file = "", ""
-    for line in proc.stdout.splitlines():
-        if line.startswith("__COMMIT__"):
-            cur_commit = line[10:].strip()
-        elif line.startswith("+++ b/"):
-            cur_file = line[6:].strip()
-        elif line.startswith("+") and not line.startswith("+++") and "test" not in cur_file.lower():
-            for hit in security_rules.scan_provider_secrets(line[1:], cur_file):
-                key = (cur_file, hit.message)
-                if key not in seen_hits:
-                    seen_hits.add(key)
-                    findings.append({
-                        "severity": "high",
-                        "category": "security",
-                        "rule_id": "repo-guard/security/git-history-secret",
-                        "cwe": "CWE-798",
-                        "owasp": "A07:2025 Authentication Failures",
-                        "message": f"Historical secret in commit {cur_commit}: {hit.message}",
-                        "file": cur_file,
-                        "line": 0,
-                        "confidence": 0.94,
-                        "remediation": "Rotate the leaked credential immediately and scrub it from git history (`git filter-repo`).",
-                    })
-    return findings
+    return _parse_git_log_secrets(proc.stdout, security_rules)

@@ -109,42 +109,53 @@ def _is_unicode_tag(ch: str) -> bool:
     return (0xE0000 <= cp <= 0xE007F) or (0xE0100 <= cp <= 0xE01EF)
 
 
+def _scan_unicode_line(
+    line: str, line_no: int, rel_path: str,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Scan one line for Bidi controls, invisible Unicode tags, and zero-width characters."""
+    hits: list[dict[str, Any]] = []
+    bidi_found = [f"U+{ord(ch):04X}" for ch in line if ch in _BIDI_CHARS]
+    if bidi_found:
+        hits.append({
+            "severity": "high",
+            "category": "ai_guard",
+            "rule_id": "repo-guard/ai-guard/trojan-source-bidi",
+            "cwe": "CWE-1007",
+            "owasp": "OWASP Agentic Top 10 (ASI01)",
+            "message": f"Trojan Source bidirectional Unicode control character(s) detected: {', '.join(sorted(set(bidi_found))[:4])}",
+            "file": rel_path,
+            "line": line_no,
+            "confidence": 0.99,
+            "remediation": "Remove all Bidi override/isolate control characters (CVE-2021-42574) and verify actual execution order.",
+        })
+    tags_found = [f"U+{ord(ch):04X}" for ch in line if _is_unicode_tag(ch)]
+    if tags_found:
+        hits.append({
+            "severity": "high",
+            "category": "ai_guard",
+            "rule_id": "repo-guard/ai-guard/unicode-tag-smuggling",
+            "cwe": "CWE-1007",
+            "owasp": "OWASP Agentic Top 10 (ASI01)",
+            "message": f"Invisible Unicode Tag / Variation Selector smuggling detected ({len(tags_found)} chars — hidden LLM prompt injection risk)",
+            "file": rel_path,
+            "line": line_no,
+            "confidence": 0.99,
+            "remediation": "Strip invisible Unicode U+E0000-U+E01EF characters and inspect who introduced the hidden payload.",
+        })
+    # Ignore BOM at byte 0 of line 1; flag mid-file BOM or stealth zero-width chars.
+    check_line = line[1:] if (line_no == 1 and line.startswith("\ufeff")) else line
+    has_zw = any(ch in _ZERO_WIDTH_CHARS for ch in check_line)
+    return hits, has_zw
+
+
 def scan_unicode_threats(text: str, rel_path: str, *, is_ai_rule: bool = False) -> list[dict[str, Any]]:
     """Detect Trojan Source Bidi controls and invisible Unicode tag smuggling."""
     findings: list[dict[str, Any]] = []
     zw_lines: list[int] = []
     for line_no, line in enumerate(text.splitlines(), 1):
-        bidi_found = [f"U+{ord(ch):04X}" for ch in line if ch in _BIDI_CHARS]
-        if bidi_found:
-            findings.append({
-                "severity": "high",
-                "category": "ai_guard",
-                "rule_id": "repo-guard/ai-guard/trojan-source-bidi",
-                "cwe": "CWE-1007",
-                "owasp": "OWASP Agentic Top 10 (ASI01)",
-                "message": f"Trojan Source bidirectional Unicode control character(s) detected: {', '.join(sorted(set(bidi_found))[:4])}",
-                "file": rel_path,
-                "line": line_no,
-                "confidence": 0.99,
-                "remediation": "Remove all Bidi override/isolate control characters (CVE-2021-42574) and verify actual execution order.",
-            })
-        tags_found = [f"U+{ord(ch):04X}" for ch in line if _is_unicode_tag(ch)]
-        if tags_found:
-            findings.append({
-                "severity": "high",
-                "category": "ai_guard",
-                "rule_id": "repo-guard/ai-guard/unicode-tag-smuggling",
-                "cwe": "CWE-1007",
-                "owasp": "OWASP Agentic Top 10 (ASI01)",
-                "message": f"Invisible Unicode Tag / Variation Selector smuggling detected ({len(tags_found)} chars — hidden LLM prompt injection risk)",
-                "file": rel_path,
-                "line": line_no,
-                "confidence": 0.99,
-                "remediation": "Strip invisible Unicode U+E0000-U+E01EF characters and inspect who introduced the hidden payload.",
-            })
-        # Ignore BOM at byte 0 of line 1; flag mid-file BOM or stealth zero-width chars.
-        check_line = line[1:] if (line_no == 1 and line.startswith("\ufeff")) else line
-        if any(ch in _ZERO_WIDTH_CHARS for ch in check_line):
+        line_hits, has_zw = _scan_unicode_line(line, line_no, rel_path)
+        findings.extend(line_hits)
+        if has_zw:
             zw_lines.append(line_no)
 
     if zw_lines and (is_ai_rule or len(zw_lines) >= 2):
@@ -163,25 +174,35 @@ def scan_unicode_threats(text: str, rel_path: str, *, is_ai_rule: bool = False) 
     return findings
 
 
+def _record_unique_file(path: Path, seen: set[Path], out: list[Path]) -> None:
+    """Append `path` to `out` if it is a regular non-symlink file not yet recorded."""
+    if not path.is_file() or path.is_symlink():
+        return
+    resolved = path.resolve()
+    if resolved not in seen:
+        seen.add(resolved)
+        out.append(path)
+
+
+def _iter_rule_folder_files(folder: Path) -> list[Path]:
+    """Return sorted AI rule files inside `folder` if it exists."""
+    if not folder.is_dir():
+        return []
+    return [
+        child for child in sorted(folder.rglob("*"))
+        if child.is_file() and child.suffix.lower() in (".md", ".mdc", ".txt", ".rules")
+    ]
+
+
 def _discover_ai_rule_files(root: Path) -> list[Path]:
     """Find AI instruction/context/rules files in a repository."""
     found: list[Path] = []
     seen: set[Path] = set()
-
-    def add(p: Path) -> None:
-        if p.is_file() and not p.is_symlink():
-            rp = p.resolve()
-            if rp not in seen:
-                seen.add(rp)
-                found.append(p)
-
     for rel in ("AGENTS.md", "CLAUDE.md", ".cursorrules", ".windsurfrules", ".clinerules", ".github/copilot-instructions.md"):
-        add(root / rel)
+        _record_unique_file(root / rel, seen, found)
     for folder in (root / ".cursor" / "rules", root / ".ai" / "rules", root / ".ai" / "skills"):
-        if folder.is_dir():
-            for child in sorted(folder.rglob("*")):
-                if child.is_file() and child.suffix.lower() in (".md", ".mdc", ".txt", ".rules"):
-                    add(child)
+        for child in _iter_rule_folder_files(folder):
+            _record_unique_file(child, seen, found)
     return found
 
 
@@ -313,30 +334,38 @@ def _gha_injection_finding(rel: str, line_no: int) -> dict[str, Any]:
     }
 
 
+def _check_docker_from(stripped: str, line_no: int, rel: str) -> dict[str, Any] | None:
+    """Check a Dockerfile `FROM` instruction for unpinned base images."""
+    parts = stripped.split()
+    img = parts[1] if len(parts) > 1 else ""
+    unpinned = (
+        img.lower() != "scratch" and not img.startswith("$")
+        and "@sha256:" not in img and (img.endswith(":latest") or ":" not in img)
+    )
+    if not unpinned:
+        return None
+    return {
+        "severity": "medium", "category": "supply_chain",
+        "rule_id": "repo-guard/iac/docker-unpinned-base", "cwe": "CWE-829",
+        "owasp": "A03:2025 Software Supply Chain Failures",
+        "message": f"Dockerfile base image '{img}' is unpinned (missing version tag or @sha256 digest)",
+        "file": rel, "line": line_no, "confidence": 0.92,
+        "remediation": "Pin the base image to an explicit version and immutable SHA-256 digest.",
+    }
+
+
 def _check_docker_instruction(
     stripped: str, line_no: int, rel: str,
 ) -> tuple[dict[str, Any] | None, bool]:
     """Evaluate one non-comment Dockerfile line; return `(finding_or_None, sets_non_root_user)`."""
     upper = stripped.upper()
     if upper.startswith("FROM "):
-        img = stripped.split()[1] if len(stripped.split()) > 1 else ""
-        unpinned = (
-            img.lower() != "scratch" and not img.startswith("$")
-            and "@sha256:" not in img and (img.endswith(":latest") or ":" not in img)
-        )
-        if unpinned:
-            return ({
-                "severity": "medium", "category": "supply_chain",
-                "rule_id": "repo-guard/iac/docker-unpinned-base", "cwe": "CWE-829",
-                "owasp": "A03:2025 Software Supply Chain Failures",
-                "message": f"Dockerfile base image '{img}' is unpinned (missing version tag or @sha256 digest)",
-                "file": rel, "line": line_no, "confidence": 0.92,
-                "remediation": "Pin the base image to an explicit version and immutable SHA-256 digest.",
-            }, False)
-    elif upper.startswith("USER "):
-        user_val = stripped.split()[1].strip().lower() if len(stripped.split()) > 1 else ""
+        return _check_docker_from(stripped, line_no, rel), False
+    if upper.startswith("USER "):
+        parts = stripped.split()
+        user_val = parts[1].strip().lower() if len(parts) > 1 else ""
         return None, bool(user_val and user_val not in ("root", "0", "0:0"))
-    elif upper.startswith("RUN ") and _DOCKER_PIPE_SH_RE.search(stripped):
+    if upper.startswith("RUN ") and _DOCKER_PIPE_SH_RE.search(stripped):
         return ({
             "severity": "high", "category": "supply_chain",
             "rule_id": "repo-guard/iac/docker-curl-pipe-sh", "cwe": "CWE-829",
@@ -345,7 +374,7 @@ def _check_docker_instruction(
             "file": rel, "line": line_no, "confidence": 0.94,
             "remediation": "Download artifacts explicitly, verify their SHA-256 checksum, then execute.",
         }, False)
-    elif _DOCKER_SECRET_ENV_RE.match(stripped):
+    if _DOCKER_SECRET_ENV_RE.match(stripped):
         return ({
             "severity": "high", "category": "security",
             "rule_id": "repo-guard/iac/docker-hardcoded-secret", "cwe": "CWE-798",
@@ -388,6 +417,49 @@ def _scan_dockerfile(df: Path, root: Path) -> list[dict[str, Any]]:
     return findings
 
 
+def _scan_repo_unicode(root_path: Path, rule_resolved: set[Path]) -> tuple[list[dict[str, Any]], int]:
+    """Scan repository source and config files for Trojan Source and invisible Unicode smuggling."""
+    findings: list[dict[str, Any]] = []
+    scanned = 0
+    for filepath in gitignore_filter.walk_files(
+        root_path, extensions=_CODE_AND_DOC_EXTS, exclude_dirs=_EXCLUDE_DIRS, respect_gitignore=True,
+    ):
+        if filepath.resolve() in rule_resolved:
+            continue
+        scanned += 1
+        try:
+            text = filepath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rel = filepath.relative_to(root_path).as_posix()
+        findings.extend(scan_unicode_threats(text, rel, is_ai_rule=filepath.name in _AI_RULE_NAMES))
+    return findings, scanned
+
+
+def _scan_repo_workflows(root_path: Path) -> tuple[list[dict[str, Any]], int]:
+    """Scan GitHub Actions workflows under `.github/workflows`."""
+    wf_dir = root_path / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        return [], 0
+    wf_files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
+    findings: list[dict[str, Any]] = []
+    for wf in wf_files:
+        findings.extend(_scan_workflow_file(wf, root_path))
+    return findings, len(wf_files)
+
+
+def _scan_repo_dockerfiles(root_path: Path) -> tuple[list[dict[str, Any]], int]:
+    """Scan Dockerfiles at repo root or immediate subdirectories."""
+    dockerfiles = sorted({
+        p for pat in ("Dockerfile", "Dockerfile.*", "*.Dockerfile", "*/Dockerfile")
+        for p in root_path.glob(pat) if p.is_file()
+    })
+    findings: list[dict[str, Any]] = []
+    for df in dockerfiles:
+        findings.extend(_scan_dockerfile(df, root_path))
+    return findings, len(dockerfiles)
+
+
 def analyze_ai_guard(root: Path | str, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run all SOTA AI-Guarding, Trojan Source, CI/CD, and Dockerfile checks."""
     _ = cfg
@@ -399,36 +471,14 @@ def analyze_ai_guard(root: Path | str, cfg: dict[str, Any] | None = None) -> dic
     for rule_file in ai_rule_files:
         findings.extend(scan_ai_rules_file(rule_file, root_path))
 
-    # Scan repository source/config files for Trojan Source / invisible Unicode smuggling.
-    scanned_unicode = 0
-    for filepath in gitignore_filter.walk_files(
-        root_path, extensions=_CODE_AND_DOC_EXTS, exclude_dirs=_EXCLUDE_DIRS, respect_gitignore=True,
-    ):
-        if filepath.resolve() in rule_resolved:
-            continue
-        scanned_unicode += 1
-        try:
-            text = filepath.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        rel = filepath.relative_to(root_path).as_posix()
-        findings.extend(scan_unicode_threats(text, rel, is_ai_rule=filepath.name in _AI_RULE_NAMES))
+    uni_findings, scanned_unicode = _scan_repo_unicode(root_path, rule_resolved)
+    findings.extend(uni_findings)
 
-    # Scan GitHub Actions workflows.
-    wf_files: list[Path] = []
-    wf_dir = root_path / ".github" / "workflows"
-    if wf_dir.is_dir():
-        wf_files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
-        for wf in wf_files:
-            findings.extend(_scan_workflow_file(wf, root_path))
+    wf_findings, wf_count = _scan_repo_workflows(root_path)
+    findings.extend(wf_findings)
 
-    # Scan Dockerfiles at root or immediate subdirectories.
-    dockerfiles = sorted({
-        p for pat in ("Dockerfile", "Dockerfile.*", "*.Dockerfile", "*/Dockerfile")
-        for p in root_path.glob(pat) if p.is_file()
-    })
-    for df in dockerfiles:
-        findings.extend(_scan_dockerfile(df, root_path))
+    df_findings, df_count = _scan_repo_dockerfiles(root_path)
+    findings.extend(df_findings)
 
     # Scan MCP configs, repo-embedded hooks, and offline supply-chain malware/confusion signals.
     import mcp_guard as _mcp_guard
@@ -442,8 +492,8 @@ def analyze_ai_guard(root: Path | str, cfg: dict[str, Any] | None = None) -> dic
         "metadata": {
             "ai_rule_files_checked": len(ai_rule_files),
             "unicode_files_checked": scanned_unicode + len(ai_rule_files),
-            "workflows_checked": len(wf_files),
-            "dockerfiles_checked": len(dockerfiles),
+            "workflows_checked": wf_count,
+            "dockerfiles_checked": df_count,
             "mcp_servers_checked": mcp_meta.get("mcp_servers_checked", 0),
             "agent_hooks_checked": mcp_meta.get("agent_hooks_checked", 0),
             "mcp_lock_present": bool(mcp_meta.get("mcp_lock_present")),

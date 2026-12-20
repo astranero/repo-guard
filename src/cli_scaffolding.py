@@ -69,16 +69,21 @@ _GITIGNORE_TEMPLATE = (
 )
 
 
-def _parse_args(
+def parse_args(
     parser: argparse.ArgumentParser,
     args: Sequence[str],
 ) -> tuple[argparse.Namespace | None, int | None]:
     """Parse CLI args returning `(namespace, None)` or `(None, exit_code)`."""
+    parsed: argparse.Namespace | None = None
+    exit_code: int | None = None
     try:
-        return parser.parse_args(list(args)), None
+        parsed = parser.parse_args(list(args))
     except SystemExit as exc:
-        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
-        return None, code
+        exit_code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
+    return parsed, exit_code
+
+
+_parse_args = parse_args
 
 
 def _validate_dir(raw_path: str) -> Path | None:

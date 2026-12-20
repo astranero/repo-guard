@@ -4,10 +4,13 @@ taste_python — LibCST-based Python convention extractor and AST visitor.
 """
 from __future__ import annotations
 
+import logging
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
+
+_LOGGER = logging.getLogger(__name__)
 
 try:
     import libcst as cst
@@ -77,8 +80,8 @@ class PythonConventionExtractor:
         for filepath in self.py_files:
             try:
                 self._analyze_file(filepath)
-            except Exception:
-                pass
+            except (OSError, UnicodeDecodeError, cst.ParserSyntaxError, ValueError) as exc:
+                _LOGGER.debug("Skipping %s during convention extraction: %s", filepath, exc)
 
         self._compute_conventions()
         return TasteProfile(
@@ -100,7 +103,8 @@ class PythonConventionExtractor:
         try:
             source = filepath.read_text()
             tree = cst.parse_module(source)
-        except Exception:
+        except (OSError, UnicodeDecodeError, cst.ParserSyntaxError, ValueError) as exc:
+            _LOGGER.debug("Failed to parse %s with libcst: %s", filepath, exc)
             return
 
         rel_path = filepath.relative_to(self.root)

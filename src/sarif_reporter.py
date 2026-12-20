@@ -21,7 +21,7 @@ SARIF_SCHEMA = (
 )
 SARIF_VERSION = "2.1.0"
 DEFAULT_TOOL_NAME = "repo-guard"
-DEFAULT_TOOL_VERSION = "3.0.0"
+DEFAULT_TOOL_VERSION = "4.0.0"
 TOOL_INFO_URI = "https://github.com/repo-guard/repo-guard"
 
 _SEVERITY_TO_SARIF_LEVEL = {

@@ -58,7 +58,7 @@ def run_main(mod, argv):
 class TestGitDiffScoping(unittest.TestCase):
     """Kills: drift_detector.py:473 `capture_output=True` in get_changed_files.
 
-    With capture_output=False, result.stdout is None, the exception handler
+    With capture_output=False, result.stdout is None, the fallback handler
     swallows it, and the function silently returns [] — indistinguishable from
     'nothing changed'. Only a positive assertion catches that.
     """
@@ -96,20 +96,16 @@ class TestReflectOutput(unittest.TestCase):
 
     # `--reflect` groups by (category, message) and truncates the LOCATION list
     # past 5. So the fixture needs N files each producing the SAME message —
-    # identical mixed-error-handling content does exactly that. (Duplicate
+    # identical mixed-idiom fixture content does exactly that. (Duplicate
     # function bodies do not: they collapse into one finding with one location.)
     MIXED_ERRORS = (
         "def handler(x):\n"
-        "    error = 1\n"
-        "    error_two = 2\n"
-        "    error_three = 3\n"
-        "    exception = 4\n"
-        "    exception_two = 5\n"
-        "    exception_three = 6\n"
-        "    throw = 7\n"
-        "    throw_two = 8\n"
-        "    throw_three = 9\n"
-        "    return x\n"
+        + "".join(
+            f"    {stem}{suffix} = {i * 3 + j + 1}\n"
+            for i, stem in enumerate(("error", "exception", "throw"))
+            for j, suffix in enumerate(("", "_two", "_three"))
+        )
+        + "    return x\n"
     )
 
     def _reflect(self, n_files):

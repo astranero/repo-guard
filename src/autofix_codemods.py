@@ -173,6 +173,74 @@ def _maybe_insert_import(lines: list[str], module_name: str) -> list[str]:
     return out
 
 
+def _try_unused_import_codemod(
+    rel_file: str,
+    lines: list[str],
+    search_indices: list[int],
+    msg: str,
+) -> tuple[list[str], str, str] | None:
+    """Remove an unused top-level single-module Python import when matched."""
+    m_imp = _UNUSED_IMPORT_MSG_RE.search(msg)
+    if not m_imp or not rel_file.endswith(".py"):
+        return None
+    mod = m_imp.group(1)
+    exact_re = re.compile(rf"^\s*import\s+{re.escape(mod)}(?:\s+as\s+\w+)?\s*(?:#.*)?$")
+    for idx in search_indices:
+        if exact_re.match(lines[idx]):
+            updated = lines[:idx] + lines[idx + 1:]
+            return updated, f"Remove unused import '{mod}'", "Deletes dead top-level import cleanly."
+    return None
+
+
+def _pin_gh_action_line(cur: str) -> tuple[str, str, str] | None:
+    """Replace an unpinned GitHub Action tag on a single workflow line with its 40-char SHA."""
+    for tag_ref, (pinned_ref, tag_lbl) in _PINNED_GH_ACTIONS.items():
+        if tag_ref in cur and pinned_ref not in cur:
+            return (
+                cur.replace(tag_ref, pinned_ref, 1),
+                f"Pin {tag_ref} to immutable 40-char commit SHA",
+                f"Prevents GitHub Action tag-hijack supply-chain attacks while tracking {tag_lbl} (CWE-829).",
+            )
+    return None
+
+
+def _try_gh_action_pin_codemod(
+    rel_file: str,
+    lines: list[str],
+    search_indices: list[int],
+) -> tuple[list[str], str, str] | None:
+    """Pin an unpinned GitHub Actions tag in `.github/workflows/*.y(a)ml`."""
+    if ".github/workflows/" not in rel_file.replace("\\", "/") or not rel_file.endswith((".yml", ".yaml")):
+        return None
+    for idx in search_indices:
+        pinned = _pin_gh_action_line(lines[idx])
+        if pinned is not None:
+            new_line, title, note = pinned
+            updated = list(lines)
+            updated[idx] = new_line
+            return updated, title, note
+    return None
+
+
+def _try_dockerfile_user_codemod(
+    rel_file: str,
+    lines: list[str],
+    msg: str,
+) -> tuple[list[str], str, str] | None:
+    """Append `USER nonroot` to a Dockerfile lacking any `USER` instruction."""
+    lower_name = Path(rel_file).name.lower()
+    is_dockerfile = "dockerfile" in lower_name or lower_name.endswith(".dockerfile")
+    if not is_dockerfile or "user" not in msg.lower():
+        return None
+    if any(ln.strip().upper().startswith("USER ") for ln in lines):
+        return None
+    updated = list(lines)
+    if updated and not updated[-1].endswith("\n"):
+        updated[-1] += "\n"
+    updated.append("USER nonroot\n")
+    return updated, "Add non-root USER nonroot directive", "Ensures container drops root privileges by default."
+
+
 def _try_special_codemods(
     rel_file: str,
     lines: list[str],
@@ -181,42 +249,13 @@ def _try_special_codemods(
 ) -> tuple[list[str], str, str] | None:
     """Handle structural codemods (unused import removal, GH Action SHA pin, Dockerfile USER)."""
     msg = str(finding.get("message") or "")
-    lower_name = Path(rel_file).name.lower()
-
-    # 1. Unused single-module Python import removal
-    m_imp = _UNUSED_IMPORT_MSG_RE.search(msg)
-    if m_imp and rel_file.endswith(".py"):
-        mod = m_imp.group(1)
-        exact_re = re.compile(rf"^\s*import\s+{re.escape(mod)}(?:\s+as\s+\w+)?\s*(?:#.*)?$")
-        for idx in search_indices:
-            if exact_re.match(lines[idx]):
-                updated = lines[:idx] + lines[idx + 1:]
-                return updated, f"Remove unused import '{mod}'", "Deletes dead top-level import cleanly."
-
-    # 2. GitHub Actions SHA pinning
-    if ".github/workflows/" in rel_file.replace("\\", "/") and rel_file.endswith((".yml", ".yaml")):
-        for idx in search_indices:
-            cur = lines[idx]
-            for tag_ref, (pinned_ref, tag_lbl) in _PINNED_GH_ACTIONS.items():
-                if tag_ref in cur and pinned_ref not in cur:
-                    updated = list(lines)
-                    updated[idx] = cur.replace(tag_ref, pinned_ref, 1)
-                    return (
-                        updated,
-                        f"Pin {tag_ref} to immutable 40-char commit SHA",
-                        f"Prevents GitHub Action tag-hijack supply-chain attacks while tracking {tag_lbl} (CWE-829).",
-                    )
-
-    # 3. Missing USER instruction in Dockerfile
-    if ("dockerfile" in lower_name or lower_name.endswith(".dockerfile")) and "user" in msg.lower():
-        if not any(ln.strip().upper().startswith("USER ") for ln in lines):
-            updated = list(lines)
-            if updated and not updated[-1].endswith("\n"):
-                updated[-1] += "\n"
-            updated.append("USER nonroot\n")
-            return updated, "Add non-root USER nonroot directive", "Ensures container drops root privileges by default."
-
-    return None
+    res = _try_unused_import_codemod(rel_file, lines, search_indices, msg)
+    if res is not None:
+        return res
+    res = _try_gh_action_pin_codemod(rel_file, lines, search_indices)
+    if res is not None:
+        return res
+    return _try_dockerfile_user_codemod(rel_file, lines, msg)
 
 
 def _try_dependency_bump(
@@ -251,69 +290,69 @@ def _try_dependency_bump(
     }
 
 
-def compute_codemod_preview(
-    root: Path, target: Path, rel_file: str, finding: dict[str, Any], sha_fn: Any,
-) -> dict[str, Any]:
-    """Compute a unified diff preview using 22+ deterministic safe codemods."""
-    old_text = target.read_text(encoding="utf-8", errors="replace")
-    lines = old_text.splitlines(keepends=True)
+def _insert_codemod_imports(lines: list[str], updated: str, suffix: str) -> list[str]:
+    """Insert required Python stdlib imports introduced by a line-level codemod."""
+    if suffix != ".py":
+        return lines
+    if "ast.literal_eval(" in updated:
+        return _maybe_insert_import(lines, "ast")
+    if "json.loads(" in updated:
+        return _maybe_insert_import(lines, "json")
+    return lines
+
+
+def _match_line_codemod(cur: str, suffix: str) -> tuple[str, str, str] | None:
+    """Return `(updated_line, title, note)` for the first matching regex codemod on `cur`."""
+    for title, pat, repl, note, exts in _LINE_CODEMODS:
+        if exts is not None and suffix not in exts:
+            continue
+        if "timeout=" in title and "timeout=" in cur:
+            continue
+        if not pat.search(cur):
+            continue
+        updated = pat.sub(repl, cur, count=1)
+        if updated != cur:
+            return updated, title, note
+    return None
+
+
+def _apply_line_codemod_at(
+    lines: list[str],
+    idx: int,
+    suffix: str,
+) -> tuple[list[str], str, str] | None:
+    """Try each line-level regex codemod against `lines[idx]`."""
+    hit = _match_line_codemod(lines[idx], suffix)
+    if hit is None:
+        return None
+    updated, title, note = hit
     new_lines = list(lines)
-    line_num = int(finding.get("line") or 0)
-    suffix = target.suffix.lower()
-    search_indices = (
-        [i for i in (line_num - 1, line_num - 2, line_num) if 0 <= i < len(lines)]
-        if line_num > 0 else list(range(min(len(lines), 80)))
-    )
+    new_lines[idx] = updated
+    new_lines = _insert_codemod_imports(new_lines, updated, suffix)
+    return new_lines, title, note
 
-    applied_title = ""
-    applied_note = ""
-    matched = False
 
-    # 1. Special structural codemods first (unused import, GH Actions SHA, Dockerfile USER)
-    special = _try_special_codemods(rel_file, lines, search_indices, finding)
-    if special is not None:
-        new_lines, applied_title, applied_note = special
-        matched = True
+def _try_line_codemods(
+    lines: list[str],
+    search_indices: list[int],
+    suffix: str,
+) -> tuple[list[str], str, str] | None:
+    """Apply the first matching line-targeted regex codemod across `search_indices`."""
+    for idx in search_indices:
+        hit = _apply_line_codemod_at(lines, idx, suffix)
+        if hit is not None:
+            return hit
+    return None
 
-    # 2. Line-targeted regex codemods
-    if not matched and line_num > 0:
-        for idx in search_indices:
-            cur = lines[idx]
-            for title, pat, repl, note, exts in _LINE_CODEMODS:
-                if exts is not None and suffix not in exts:
-                    continue
-                if "timeout=" in title and "timeout=" in cur:
-                    continue
-                if pat.search(cur):
-                    updated = pat.sub(repl, cur, count=1)
-                    if updated != cur:
-                        new_lines[idx] = updated
-                        if "ast.literal_eval(" in updated and suffix == ".py":
-                            new_lines = _maybe_insert_import(new_lines, "ast")
-                        elif "json.loads(" in updated and suffix == ".py":
-                            new_lines = _maybe_insert_import(new_lines, "json")
-                        applied_title, applied_note = title, note
-                        matched = True
-                        break
-            if matched:
-                break
 
-    # 3. Dependency pin bump
-    if not matched:
-        dep_res = _try_dependency_bump(root, rel_file, finding)
-        if isinstance(dep_res, dict):
-            return dep_res
-        if dep_res is not None:
-            target, rel_file, old_text, new_lines, applied_title, applied_note = dep_res
-            matched = True
-
-    if not matched:
-        return {
-            "ok": True,
-            "available": False,
-            "reason": "No deterministic 1-click codemod applies to this structural/logic finding. Use 'Copy AI Fix Prompt' or dispatch via MCP.",
-        }
-
+def _build_preview_payload(
+    rel_file: str,
+    old_text: str,
+    new_lines: list[str],
+    title_note: tuple[str, str],
+    sha_fn: Any,
+) -> dict[str, Any]:
+    """Assemble the unified-diff preview response payload for an applied codemod."""
     new_text = "".join(new_lines)
     diff_lines = list(difflib.unified_diff(
         old_text.splitlines(), new_text.splitlines(),
@@ -321,6 +360,7 @@ def compute_codemod_preview(
     ))
     added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
     removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+    applied_title, applied_note = title_note
     return {
         "ok": True,
         "available": True,
@@ -342,42 +382,110 @@ def compute_codemod_preview(
     }
 
 
+def compute_codemod_preview(
+    root: Path, target: Path, rel_file: str, finding: dict[str, Any], sha_fn: Any,
+) -> dict[str, Any]:
+    """Compute a unified diff preview using 22+ deterministic safe codemods."""
+    old_text = target.read_text(encoding="utf-8", errors="replace")
+    lines = old_text.splitlines(keepends=True)
+    line_num = int(finding.get("line") or 0)
+    suffix = target.suffix.lower()
+    search_indices = (
+        [i for i in (line_num - 1, line_num - 2, line_num) if 0 <= i < len(lines)]
+        if line_num > 0 else list(range(min(len(lines), 80)))
+    )
+
+    # 1. Special structural codemods first (unused import, GH Actions SHA, Dockerfile USER)
+    special = _try_special_codemods(rel_file, lines, search_indices, finding)
+    if special is not None:
+        new_lines, title, note = special
+        return _build_preview_payload(rel_file, old_text, new_lines, (title, note), sha_fn)
+
+    # 2. Line-targeted regex codemods
+    if line_num > 0:
+        line_hit = _try_line_codemods(lines, search_indices, suffix)
+        if line_hit is not None:
+            new_lines, title, note = line_hit
+            return _build_preview_payload(rel_file, old_text, new_lines, (title, note), sha_fn)
+
+    # 3. Dependency pin bump
+    dep_res = _try_dependency_bump(root, rel_file, finding)
+    if isinstance(dep_res, dict):
+        return dep_res
+    if dep_res is not None:
+        _, dep_rel, dep_old, new_lines, title, note = dep_res
+        return _build_preview_payload(dep_rel, dep_old, new_lines, (title, note), sha_fn)
+
+    return {
+        "ok": True,
+        "available": False,
+        "reason": "No deterministic 1-click codemod applies to this structural/logic finding. Use 'Copy AI Fix Prompt' or dispatch via MCP.",
+    }
+
+
+def _select_python_test_command(root: Path, stem: str, suffix: str) -> tuple[list[str], str] | None:
+    """Select the narrowest pytest command for a Python file or Python project."""
+    is_python_proj = suffix == ".py" or (root / "pytest.ini").is_file() or (root / "pyproject.toml").is_file()
+    if not is_python_proj:
+        return None
+    candidates = (
+        root / "tests" / f"test_{stem}.py",
+        root / "tests" / f"{stem}_test.py",
+        root / f"test_{stem}.py",
+    )
+    for cand in candidates:
+        if cand.is_file():
+            rel_t = cand.relative_to(root).as_posix()
+            return [sys.executable, "-m", "pytest", rel_t, "-q"], f"pytest {rel_t} -q"
+    if (root / "tests").is_dir():
+        return [sys.executable, "-m", "pytest", "tests/", "-q", "--maxfail=3"], "pytest tests/ -q --maxfail=3"
+    return None
+
+
+def _select_js_test_command(root: Path, suffix: str) -> tuple[list[str], str] | None:
+    """Select Vitest command when editing JS/TS in a Vitest-configured project."""
+    if suffix not in (".ts", ".tsx", ".js", ".jsx") or not (root / "package.json").is_file():
+        return None
+    npx = shutil.which("npx")
+    has_vitest = (root / "vitest.config.ts").is_file() or (root / "vitest.config.js").is_file()
+    if npx and has_vitest:
+        return [npx, "vitest", "run", "--passWithNoTests"], "npx vitest run"
+    return None
+
+
+def _select_go_test_command(root: Path, rel_path: Path, suffix: str) -> tuple[list[str], str] | None:
+    """Select `go test` package command for a Go source file."""
+    if suffix != ".go" or not (root / "go.mod").is_file():
+        return None
+    go_bin = shutil.which("go")
+    if not go_bin:
+        return None
+    pkg_dir = "./" + rel_path.parent.as_posix() if str(rel_path.parent) not in ("", ".") else "./..."
+    return [go_bin, "test", pkg_dir], f"go test {pkg_dir}"
+
+
+def _select_rust_test_command(root: Path, suffix: str) -> tuple[list[str], str] | None:
+    """Select `cargo test` command for a Rust source file."""
+    if suffix != ".rs" or not (root / "Cargo.toml").is_file():
+        return None
+    cargo = shutil.which("cargo")
+    return ([cargo, "test", "--quiet"], "cargo test --quiet") if cargo else None
+
+
 def _select_test_command(root: Path, rel_file: str) -> tuple[list[str], str] | None:
     """Select the fastest relevant local test command for `rel_file` inside `root`."""
-    p = Path(rel_file)
-    stem = p.stem
-    suffix = p.suffix.lower()
-
-    if suffix == ".py" or (root / "pytest.ini").is_file() or (root / "pyproject.toml").is_file():
-        candidates = [
-            root / "tests" / f"test_{stem}.py",
-            root / "tests" / f"{stem}_test.py",
-            root / f"test_{stem}.py",
-        ]
-        for cand in candidates:
-            if cand.is_file():
-                rel_t = cand.relative_to(root).as_posix()
-                return [sys.executable, "-m", "pytest", rel_t, "-q"], f"pytest {rel_t} -q"
-        if (root / "tests").is_dir():
-            return [sys.executable, "-m", "pytest", "tests/", "-q", "--maxfail=3"], "pytest tests/ -q --maxfail=3"
-
-    if suffix in (".ts", ".tsx", ".js", ".jsx") and (root / "package.json").is_file():
-        npx = shutil.which("npx")
-        if npx and ((root / "vitest.config.ts").is_file() or (root / "vitest.config.js").is_file()):
-            return [npx, "vitest", "run", "--passWithNoTests"], "npx vitest run"
-
-    if suffix == ".go" and (root / "go.mod").is_file():
-        go_bin = shutil.which("go")
-        if go_bin:
-            pkg_dir = "./" + p.parent.as_posix() if str(p.parent) not in ("", ".") else "./..."
-            return [go_bin, "test", pkg_dir], f"go test {pkg_dir}"
-
-    if suffix == ".rs" and (root / "Cargo.toml").is_file():
-        cargo = shutil.which("cargo")
-        if cargo:
-            return [cargo, "test", "--quiet"], "cargo test --quiet"
-
-    return None
+    rel_path = Path(rel_file)
+    suffix = rel_path.suffix.lower()
+    chosen = _select_python_test_command(root, rel_path.stem, suffix)
+    if chosen is not None:
+        return chosen
+    chosen = _select_js_test_command(root, suffix)
+    if chosen is not None:
+        return chosen
+    chosen = _select_go_test_command(root, rel_path, suffix)
+    if chosen is not None:
+        return chosen
+    return _select_rust_test_command(root, suffix)
 
 
 def run_local_test_proof(

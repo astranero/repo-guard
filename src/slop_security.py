@@ -6,13 +6,16 @@ from __future__ import annotations
 
 from bisect import bisect_right
 import inspect
+import logging
 import re
 from pathlib import Path
 from typing import Any
 
 import config as _config
 import ts_engine
-from slop_models import SlopFinding, SlopReport, _rescore
+from slop_models import SlopFinding, SlopReport, rescore
+
+_LOGGER = logging.getLogger(__name__)
 
 _TS_CALL_TYPES = frozenset({
     "call_expression", "call", "method_invocation",
@@ -242,7 +245,7 @@ def _ts_dangerous_call_label(
     return None
 
 
-def _scan_ts_dangerous_calls(
+def scan_ts_dangerous_calls(
     source: str,
     lang: str,
     rel_path: str,
@@ -254,7 +257,8 @@ def _scan_ts_dangerous_calls(
     raw = source.encode("utf-8")
     try:
         tree = ts_engine._parser(lang).parse(raw)
-    except Exception:
+    except (KeyError, LookupError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        _LOGGER.debug("Tree-sitter parse skipped for %s: %s", rel_path, exc)
         return False
 
     cp_aliases, cp_direct_sinks = _collect_child_process_bindings(tree.root_node, raw)
@@ -278,14 +282,17 @@ def _scan_ts_dangerous_calls(
     return True
 
 
-def _comment_byte_ranges(source: str, lang: str | None) -> tuple[list[tuple[int, int]], bool]:
+def comment_byte_ranges(source: str, lang: str | None) -> tuple[list[tuple[int, int]], bool]:
     """Return sorted Tree-sitter comment `(start_byte, end_byte)` spans and parse success."""
     if not ts_engine.HAS_TS or not lang:
         return [], False
     raw = source.encode("utf-8")
+    tree = None
     try:
         tree = ts_engine._parser(lang).parse(raw)
-    except Exception:
+    except (KeyError, LookupError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        _LOGGER.debug("Tree-sitter comment scan skipped for %s: %s", lang, exc)
+    if tree is None:
         return [], False
     ranges: list[tuple[int, int]] = []
     stack = [tree.root_node]
@@ -350,7 +357,7 @@ def _fallback_secret_lines(lines: list[str]) -> list[int]:
     return matched
 
 
-def _scan_universal_secrets(
+def scan_universal_secrets(
     source: str,
     lines: list[str],
     lang: str | None,
@@ -358,9 +365,9 @@ def _scan_universal_secrets(
     findings: list[SlopFinding],
 ) -> None:
     """Detect hardcoded non-empty secret assignments while ignoring comments/placeholders."""
-    comment_ranges, parsed_with_ts = _comment_byte_ranges(source, lang)
+    ranges, parsed_with_ts = comment_byte_ranges(source, lang)
     secret_lines = (
-        _ts_secret_lines(source, comment_ranges)
+        _ts_secret_lines(source, ranges)
         if parsed_with_ts
         else _fallback_secret_lines(lines)
     )
@@ -386,7 +393,7 @@ def _skip_fallback_line(stripped: str, in_block: bool) -> tuple[bool, bool]:
     return stripped.startswith(("#", "//", "*")), False
 
 
-def _scan_fallback_dangerous_calls(
+def scan_fallback_dangerous_calls(
     lines: list[str],
     rel_path: str,
     findings: list[SlopFinding],
@@ -485,5 +492,12 @@ def merge_security_findings(
 
     kept = _dedupe_overlapping_builtins(report.findings, semgrep_sites)
     report.findings = _config.filter_disabled(_config.load(root), kept)
-    _rescore(report, root)
+    rescore(report, root)
     return True
+
+
+# Backwards-compatible aliases preserved for external callers and slop_detector facade.
+_comment_byte_ranges = comment_byte_ranges
+_scan_fallback_dangerous_calls = scan_fallback_dangerous_calls
+_scan_ts_dangerous_calls = scan_ts_dangerous_calls
+_scan_universal_secrets = scan_universal_secrets

@@ -17,19 +17,21 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import http.client
 import importlib.metadata
 import json
+import logging
 import os
 import re
 import sqlite3
+import ssl
 import tempfile
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
+_LOG = logging.getLogger(__name__)
 _CACHE_TTL_SECONDS = 86_400
 _DEFAULT_COOLDOWN_DAYS = 30
 _VALID_PKG_RE = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9._/@-]{0,127}$")
@@ -89,22 +91,102 @@ def _parse_iso_days_ago(raw: str | None) -> int | None:
             dt = dt.replace(tzinfo=datetime.timezone.utc)
         delta = datetime.datetime.now(datetime.timezone.utc) - dt
         return max(0, int(delta.total_seconds() // 86_400))
-    except Exception:
+    except (ValueError, TypeError, OverflowError) as exc:
+        _LOG.debug("Failed to parse ISO timestamp %r: %s", raw, exc)
         return None
 
 
 def _http_get_json(url: str, timeout: float = 4.0) -> tuple[int, dict[str, Any] | None]:
-    """Fetch JSON strictly over HTTPS; returns `(status_code, data_or_None)`."""
-    if not url.startswith("https://"):
+    """Fetch JSON strictly over HTTPS (blocks file:// and custom schemes); returns `(status, data)`."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
         return 0, None
-    req = urllib.request.Request(url, headers={"User-Agent": "repo-guard-slopsquat/3.0", "Accept": "application/json"})
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    conn = http.client.HTTPSConnection(  # nosemgrep: python.lang.security.audit.httpsconnection-detected.httpsconnection-detected
+        parsed.hostname, parsed.port or 443, timeout=timeout, context=ssl.create_default_context()
+    )
+    status: int = 0
+    payload: dict[str, Any] | None = None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
-            return int(resp.status), json.loads(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
-        return int(exc.code), None
-    except Exception:
-        return 0, None
+        conn.request("GET", target, headers={"User-Agent": "repo-guard-slopsquat/3.0", "Accept": "application/json"})
+        resp = conn.getresponse()
+        status = int(resp.status)
+        body = resp.read().decode("utf-8", errors="replace")
+        if status == 200:
+            payload = json.loads(body)
+    except (http.client.HTTPException, OSError, ValueError) as exc:
+        _LOG.debug("Registry HTTPS request to %s failed: %s", url, exc)
+        status, payload = 0, None
+    finally:
+        conn.close()
+    return status, payload
+
+
+def _extract_pypi_earliest_upload(releases: dict[str, Any]) -> str | None:
+    """Return the earliest ISO upload timestamp across PyPI release artifacts."""
+    upload_dates: list[str] = []
+    for files in releases.values():
+        if not isinstance(files, list):
+            continue
+        for item in files:
+            ts = item.get("upload_time_iso_8601") or item.get("upload_time")
+            if ts:
+                upload_dates.append(str(ts))
+    return min(upload_dates) if upload_dates else None
+
+
+def _parse_pypi_response(payload: dict[str, Any]) -> dict[str, Any]:
+    """Parse PyPI JSON API metadata into a normalized package reputation record."""
+    info = payload.get("info") or {}
+    releases = payload.get("releases") or {}
+    earliest = _extract_pypi_earliest_upload(releases)
+    urls = info.get("project_urls") or {}
+    has_repo = bool(info.get("home_page") or any(urls.values()))
+    return {
+        "checked": True,
+        "exists": True,
+        "age_days": _parse_iso_days_ago(earliest),
+        "version_count": len(releases),
+        "has_repo_url": has_repo,
+    }
+
+
+def _parse_npm_response(payload: dict[str, Any]) -> dict[str, Any]:
+    """Parse npm registry metadata into a normalized package reputation record."""
+    times = payload.get("time") or {}
+    created = times.get("created")
+    has_repo = bool(payload.get("repository") or payload.get("homepage"))
+    return {
+        "checked": True,
+        "exists": True,
+        "age_days": _parse_iso_days_ago(str(created) if created else None),
+        "version_count": len(payload.get("versions") or {}),
+        "has_repo_url": has_repo,
+    }
+
+
+def _parse_crates_response(payload: dict[str, Any]) -> dict[str, Any]:
+    """Parse crates.io API metadata into a normalized package reputation record."""
+    crate = payload.get("crate") or {}
+    return {
+        "checked": True,
+        "exists": True,
+        "age_days": _parse_iso_days_ago(crate.get("created_at")),
+        "version_count": len(payload.get("versions") or []),
+        "has_repo_url": bool(crate.get("repository") or crate.get("homepage")),
+    }
+
+
+def _fetch_registry_info(url: str, parser: Any, timeout: float) -> dict[str, Any]:
+    """Fetch HTTPS registry JSON and normalize HTTP 404 / 200 / error states."""
+    status, payload = _http_get_json(url, timeout=timeout)
+    if status == 404:
+        return {"checked": True, "exists": False}
+    if status != 200 or not isinstance(payload, dict):
+        return {"checked": False, "exists": None}
+    return parser(payload)
 
 
 def _query_registry(ecosystem: str, name: str, timeout: float = 4.0) -> dict[str, Any]:
@@ -112,64 +194,108 @@ def _query_registry(ecosystem: str, name: str, timeout: float = 4.0) -> dict[str
     eco = ecosystem.lower()
     quoted = urllib.parse.quote(name, safe="@/")
     if eco == "pypi":
-        status, data = _http_get_json(f"https://pypi.org/pypi/{quoted}/json", timeout=timeout)
-        if status == 404:
-            return {"checked": True, "exists": False}
-        if status != 200 or not isinstance(data, dict):
-            return {"checked": False, "exists": None}
-        info = data.get("info") or {}
-        releases = data.get("releases") or {}
-        upload_dates: list[str] = []
-        for files in releases.values():
-            if isinstance(files, list):
-                for item in files:
-                    ts = item.get("upload_time_iso_8601") or item.get("upload_time")
-                    if ts:
-                        upload_dates.append(str(ts))
-        earliest = min(upload_dates) if upload_dates else None
-        urls = info.get("project_urls") or {}
-        has_repo = bool(info.get("home_page") or any(urls.values()))
-        return {
-            "checked": True,
-            "exists": True,
-            "age_days": _parse_iso_days_ago(earliest),
-            "version_count": len(releases),
-            "has_repo_url": has_repo,
-        }
-
+        return _fetch_registry_info(f"https://pypi.org/pypi/{quoted}/json", _parse_pypi_response, timeout)
     if eco == "npm":
-        status, data = _http_get_json(f"https://registry.npmjs.org/{quoted}", timeout=timeout)
-        if status == 404:
-            return {"checked": True, "exists": False}
-        if status != 200 or not isinstance(data, dict):
-            return {"checked": False, "exists": None}
-        times = data.get("time") or {}
-        created = times.get("created")
-        has_repo = bool(data.get("repository") or data.get("homepage"))
-        return {
-            "checked": True,
-            "exists": True,
-            "age_days": _parse_iso_days_ago(str(created) if created else None),
-            "version_count": len(data.get("versions") or {}),
-            "has_repo_url": has_repo,
-        }
-
+        return _fetch_registry_info(f"https://registry.npmjs.org/{quoted}", _parse_npm_response, timeout)
     if eco in ("cargo", "crates", "crates.io", "rust"):
-        status, data = _http_get_json(f"https://crates.io/api/v1/crates/{quoted}", timeout=timeout)
-        if status == 404:
-            return {"checked": True, "exists": False}
-        if status != 200 or not isinstance(data, dict):
-            return {"checked": False, "exists": None}
-        crate = data.get("crate") or {}
-        return {
-            "checked": True,
-            "exists": True,
-            "age_days": _parse_iso_days_ago(crate.get("created_at")),
-            "version_count": len(data.get("versions") or []),
-            "has_repo_url": bool(crate.get("repository") or crate.get("homepage")),
-        }
-
+        return _fetch_registry_info(f"https://crates.io/api/v1/crates/{quoted}", _parse_crates_response, timeout)
     return {"checked": False, "exists": None}
+
+
+def _normalize_ecosystem(ecosystem: str) -> str:
+    """Normalize ecosystem alias strings to canonical display names."""
+    low = ecosystem.lower()
+    if low == "pypi":
+        return "PyPI"
+    if low == "npm":
+        return "npm"
+    if low in ("cargo", "crates", "crates.io", "rust"):
+        return "crates.io"
+    return ecosystem
+
+
+def _check_offline_cross_collision(eco_norm: str, pkg: str) -> str | None:
+    """Return a cross-ecosystem hallucination warning if `pkg` belongs to the adjacent ecosystem."""
+    low = pkg.lower()
+    if eco_norm == "PyPI" and low in _NPM_ONLY_COMMON:
+        return f"'{pkg}' is a popular npm package; verify you intended a PyPI install (cross-ecosystem hallucination risk)."
+    if eco_norm == "npm" and low in _PYPI_ONLY_COMMON:
+        return f"'{pkg}' is a popular PyPI package; verify you intended an npm install (cross-ecosystem hallucination risk)."
+    return None
+
+
+def _lookup_registry_cached(eco_norm: str, pkg: str, timeout: float) -> dict[str, Any]:
+    """Return cached 24h registry reputation info or query live and update cache."""
+    ckey = f"{eco_norm.lower()}:{pkg.lower()}"
+    cache = _load_cache()
+    cached = cache.get(ckey)
+    if isinstance(cached, dict) and (time.time() - float(cached.get("ts") or 0)) < _CACHE_TTL_SECONDS:
+        return dict(cached.get("info") or {})
+    reg_info = _query_registry(eco_norm, pkg, timeout=timeout)
+    if reg_info.get("checked"):
+        cache[ckey] = {"ts": time.time(), "info": reg_info}
+        _save_cache(cache)
+    return reg_info
+
+
+def _evaluate_missing_package(eco_norm: str, pkg: str, timeout: float) -> tuple[list[str], bool]:
+    """Build block reasons and adjacent-ecosystem collision flag for a 404 package."""
+    reasons = [f"Package '{pkg}' does not exist on {eco_norm} (likely LLM hallucination / slopsquat target)."]
+    adj = "npm" if eco_norm == "PyPI" else ("PyPI" if eco_norm == "npm" else "")
+    if not adj:
+        return reasons, False
+    adj_info = _query_registry(adj, pkg, timeout=min(2.5, timeout))
+    if adj_info.get("exists") is True:
+        reasons.append(f"Cross-ecosystem collision: '{pkg}' exists on {adj}, not {eco_norm}.")
+        return reasons, True
+    return reasons, False
+
+
+def _evaluate_existing_package(
+    pkg: str,
+    reg_info: dict[str, Any],
+    cooldown_days: int,
+    current_verdict: str,
+) -> tuple[str, list[str], list[str]]:
+    """Evaluate release-age cooldown and repository hygiene for an existing package."""
+    age = reg_info.get("age_days")
+    has_repo = bool(reg_info.get("has_repo_url"))
+    if age is not None and age < cooldown_days:
+        if age < 7 and not has_repo:
+            return (
+                "block",
+                [f"Package '{pkg}' is only {age}d old with no linked source repository (fails {cooldown_days}d cooldown gate)."],
+                [],
+            )
+        next_verdict = "warn" if current_verdict == "allow" else current_verdict
+        return (
+            next_verdict,
+            [],
+            [f"Package '{pkg}' is {age}d old (< {cooldown_days}d release-age cooldown) — verify maintainer before installing."],
+        )
+    if not has_repo:
+        return current_verdict, [], [f"Package '{pkg}' has no linked homepage or source repository metadata."]
+    return current_verdict, [], []
+
+
+def _evaluate_live_registry(
+    eco_norm: str,
+    pkg: str,
+    cooldown_days: int,
+    timeout: float,
+    verdict: str,
+) -> tuple[dict[str, Any], str, list[str], list[str], bool]:
+    """Run live registry lookup and return `(reg_info, verdict, reasons, warnings, cross_collision)`."""
+    reg_info = _lookup_registry_cached(eco_norm, pkg, timeout)
+    if not reg_info.get("checked"):
+        return reg_info, verdict, [], [], False
+    if reg_info.get("exists") is False:
+        miss_reasons, adj_collision = _evaluate_missing_package(eco_norm, pkg, timeout)
+        return reg_info, "block", miss_reasons, [], adj_collision
+    if reg_info.get("exists") is True:
+        next_verdict, age_reasons, age_warnings = _evaluate_existing_package(pkg, reg_info, cooldown_days, verdict)
+        return reg_info, next_verdict, age_reasons, age_warnings, False
+    return reg_info, verdict, [], [], False
 
 
 def verify_package(
@@ -183,9 +309,7 @@ def verify_package(
     """Verify a package against typosquatting, hallucinations, release-age cooldown & cross-ecosystem risk."""
     import sbom
 
-    eco_norm = "PyPI" if ecosystem.lower() == "pypi" else (
-        "npm" if ecosystem.lower() == "npm" else ("crates.io" if ecosystem.lower() in ("cargo", "crates", "crates.io", "rust") else ecosystem)
-    )
+    eco_norm = _normalize_ecosystem(ecosystem)
     pkg = (name or "").strip()
     if not pkg or not _VALID_PKG_RE.match(pkg):
         return {
@@ -204,57 +328,20 @@ def verify_package(
         reasons.append(f"Potential slopsquatting/typosquatting of popular {eco_norm} package '{suspect}'.")
 
     # 2. Offline cross-ecosystem hallucination check
-    low = pkg.lower()
-    cross_collision = False
-    if eco_norm == "PyPI" and low in _NPM_ONLY_COMMON:
-        cross_collision = True
-        warnings.append(f"'{pkg}' is a popular npm package; verify you intended a PyPI install (cross-ecosystem hallucination risk).")
-    elif eco_norm == "npm" and low in _PYPI_ONLY_COMMON:
-        cross_collision = True
-        warnings.append(f"'{pkg}' is a popular PyPI package; verify you intended an npm install (cross-ecosystem hallucination risk).")
+    offline_warn = _check_offline_cross_collision(eco_norm, pkg)
+    cross_collision = offline_warn is not None
+    if offline_warn:
+        warnings.append(offline_warn)
 
     # 3. Live registry check (cached 24h)
     reg_info: dict[str, Any] = {"checked": False, "exists": None}
     if allow_network and eco_norm in ("PyPI", "npm", "crates.io"):
-        ckey = f"{eco_norm.lower()}:{low}"
-        cache = _load_cache()
-        cached = cache.get(ckey)
-        if isinstance(cached, dict) and (time.time() - float(cached.get("ts") or 0)) < _CACHE_TTL_SECONDS:
-            reg_info = dict(cached.get("info") or {})
-        else:
-            reg_info = _query_registry(eco_norm, pkg, timeout=timeout)
-            if reg_info.get("checked"):
-                cache[ckey] = {"ts": time.time(), "info": reg_info}
-                _save_cache(cache)
-
-        if reg_info.get("checked"):
-            if reg_info.get("exists") is False:
-                verdict = "block"
-                reasons.append(f"Package '{pkg}' does not exist on {eco_norm} (likely LLM hallucination / slopsquat target).")
-                # Check adjacent ecosystem to flag cross-ecosystem hallucination
-                adj = "npm" if eco_norm == "PyPI" else ("PyPI" if eco_norm == "npm" else "")
-                if adj:
-                    adj_info = _query_registry(adj, pkg, timeout=min(2.5, timeout))
-                    if adj_info.get("exists") is True:
-                        cross_collision = True
-                        reasons.append(f"Cross-ecosystem collision: '{pkg}' exists on {adj}, not {eco_norm}.")
-            elif reg_info.get("exists") is True:
-                age = reg_info.get("age_days")
-                has_repo = bool(reg_info.get("has_repo_url"))
-                if age is not None and age < cooldown_days:
-                    if age < 7 and not has_repo:
-                        verdict = "block"
-                        reasons.append(
-                            f"Package '{pkg}' is only {age}d old with no linked source repository (fails {cooldown_days}d cooldown gate)."
-                        )
-                    else:
-                        if verdict == "allow":
-                            verdict = "warn"
-                        warnings.append(
-                            f"Package '{pkg}' is {age}d old (< {cooldown_days}d release-age cooldown) — verify maintainer before installing."
-                        )
-                elif not has_repo:
-                    warnings.append(f"Package '{pkg}' has no linked homepage or source repository metadata.")
+        reg_info, verdict, live_reasons, live_warnings, adj_collision = _evaluate_live_registry(
+            eco_norm, pkg, cooldown_days, timeout, verdict,
+        )
+        reasons.extend(live_reasons)
+        warnings.extend(live_warnings)
+        cross_collision = cross_collision or adj_collision
 
     return {
         "ecosystem": eco_norm,
@@ -272,40 +359,40 @@ def verify_package(
     }
 
 
-def run_doctor(root: Path | str = ".") -> dict[str, Any]:
-    """Run a 7-point operational & security health check of the local repo-guard setup."""
-    import analysis_cache
-    import dashboard_server
-    import mcp_guard
-    import security_bridge
+def _doctor_check_ast_engines() -> dict[str, Any]:
+    """Verify offline Tree-sitter and LibCST AST parsing availability."""
     import slop_python
     import ts_engine
 
-    tpath = Path(root).expanduser().resolve()
-    checks: list[dict[str, Any]] = []
-
-    # 1. Offline AST engines (Tree-sitter + LibCST)
     ts_ver = "unknown"
     try:
         ts_ver = importlib.metadata.version("tree-sitter-language-pack")
-    except Exception:
-        pass
+    except (importlib.metadata.PackageNotFoundError, ValueError) as exc:
+        _LOG.debug("tree-sitter-language-pack version unavailable: %s", exc)
     ts_live = ts_engine.can_parse("python")
-    checks.append({
+    return {
         "name": "Offline AST Engines",
         "status": "ok" if (ts_live and slop_python.HAS_LIBCST) else "fail",
         "detail": f"LibCST={slop_python.HAS_LIBCST} · Tree-sitter={ts_live} (pack {ts_ver})",
-    })
+    }
 
-    # 2. Semgrep SAST Bridge
+
+def _doctor_check_semgrep() -> dict[str, Any]:
+    """Check whether the optional Semgrep SAST bridge is installed."""
+    import security_bridge
+
     sg_ok = security_bridge.available()
-    checks.append({
+    return {
         "name": "Semgrep SAST Bridge",
         "status": "ok" if sg_ok else "warn",
         "detail": "Installed & active for cross-file/deep rules" if sg_ok else "Not installed (optional: `uv tool install semgrep`)",
-    })
+    }
 
-    # 3. SQLite Content-Hash AST Cache
+
+def _doctor_check_sqlite_cache() -> dict[str, Any]:
+    """Check SQLite content-hash AST cache availability and row count."""
+    import analysis_cache
+
     cache_ok = analysis_cache.is_cache_enabled()
     cache_rows = 0
     cache_path = analysis_cache._cache_db_path()
@@ -314,60 +401,89 @@ def run_doctor(root: Path | str = ".") -> dict[str, Any]:
             with sqlite3.connect(str(cache_path), timeout=1.0) as conn:
                 row = conn.execute("SELECT COUNT(*) FROM file_findings").fetchone()
                 cache_rows = int(row[0]) if row else 0
-        except Exception:
-            pass
-    checks.append({
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            _LOG.debug("Could not inspect SQLite AST cache %s: %s", cache_path, exc)
+    return {
         "name": "SQLite AST Cache",
         "status": "ok" if cache_ok else "warn",
         "detail": f"{'Enabled' if cache_ok else 'Disabled'} · {cache_rows} cached file entries ({cache_path.name})",
-    })
+    }
 
-    # 4. React Workbench SPA Bundle
+
+def _doctor_check_spa_bundle() -> dict[str, Any]:
+    """Check whether the compiled React Workbench SPA bundle is present."""
+    import dashboard_server
+
     spa_dir = dashboard_server._resolve_default_spa_dir()
     spa_ok = (spa_dir / "index.html").is_file()
-    checks.append({
+    return {
         "name": "React Workbench SPA",
         "status": "ok" if spa_ok else "warn",
         "detail": f"Ready ({spa_dir})" if spa_ok else "Fallback HTML only (run `npm run build` in frontend/)",
-    })
+    }
 
-    # 5. Agent Lifecycle Hooks
+
+def _doctor_check_agent_hooks(tpath: Path) -> dict[str, Any]:
+    """Check installed agent lifecycle hook files in the target repository."""
     hook_files = [
         p for p in (".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json")
         if (tpath / p).is_file()
     ]
-    checks.append({
+    return {
         "name": "Agent Lifecycle Hooks",
         "status": "ok" if hook_files else "info",
         "detail": f"Configured: {', '.join(hook_files)}" if hook_files else "None in repo (install with `repo-guard install-hooks --target claude|cursor|codex`)",
-    })
+    }
 
-    # 6. MCP Config & Rug-Pull Lock
+
+def _doctor_check_mcp_integrity(tpath: Path) -> dict[str, Any]:
+    """Audit Antigravity MCP registration and MCP rug-pull lock integrity."""
+    import mcp_guard
+
     agy_cfg = Path.home() / ".gemini" / "config" / "mcp_config.json"
     mcp_registered = agy_cfg.is_file() and "repo-guard" in agy_cfg.read_text(encoding="utf-8", errors="replace")
     mcp_findings, _ = mcp_guard.audit_mcp_configs(tpath)
-    lock_findings = [f for f in mcp_findings if "rug-pull" in str(f.get("message") or "").lower() or "lock" in str(f.get("rule_id") or "").lower()]
+    lock_findings = [
+        f for f in mcp_findings
+        if "rug-pull" in str(f.get("message") or "").lower() or "lock" in str(f.get("rule_id") or "").lower()
+    ]
     lock_file = tpath / ".ai" / "mcp-lock.json"
     if lock_findings:
-        mcp_status = "fail"
-        mcp_detail = f"MCP rug-pull drift detected ({len(lock_findings)} mismatch(es))!"
-    elif mcp_registered:
-        mcp_status = "ok"
-        mcp_detail = f"Registered in Antigravity MCP · Lockfile: {'pinned' if lock_file.is_file() else 'not pinned yet (`repo-guard mcp-pin`)'}"
-    else:
-        mcp_status = "info"
-        mcp_detail = "Not registered globally (run `repo-guard install-mcp --target antigravity`)"
-    checks.append({"name": "MCP Server & Lock Integrity", "status": mcp_status, "detail": mcp_detail})
+        return {"name": "MCP Server & Lock Integrity", "status": "fail", "detail": f"MCP rug-pull drift detected ({len(lock_findings)} mismatch(es))!"}
+    if mcp_registered:
+        pin_txt = "pinned" if lock_file.is_file() else "not pinned yet (`repo-guard mcp-pin`)"
+        return {"name": "MCP Server & Lock Integrity", "status": "ok", "detail": f"Registered in Antigravity MCP · Lockfile: {pin_txt}"}
+    return {
+        "name": "MCP Server & Lock Integrity",
+        "status": "info",
+        "detail": "Not registered globally (run `repo-guard install-mcp --target antigravity`)",
+    }
 
-    # 7. Repository AI Context & Git Forensics
+
+def _doctor_check_repo_context(tpath: Path) -> dict[str, Any]:
+    """Check repository git metadata, AI rules files, and `.ai` state directory."""
     has_git = (tpath / ".git").exists()
     has_rules = any((tpath / n).is_file() for n in ("AGENTS.md", "CLAUDE.md", ".cursorrules"))
-    checks.append({
+    has_ai_dir = (tpath / ".ai").is_dir()
+    return {
         "name": "Repo Git & AI Context",
         "status": "ok" if has_git else "info",
-        "detail": f"Git={'yes' if has_git else 'no'} · AI Rules={'present' if has_rules else 'none'} · .ai={'yes' if (tpath / '.ai').is_dir() else 'no'}",
-    })
+        "detail": f"Git={'yes' if has_git else 'no'} · AI Rules={'present' if has_rules else 'none'} · .ai={'yes' if has_ai_dir else 'no'}",
+    }
 
+
+def run_doctor(root: Path | str = ".") -> dict[str, Any]:
+    """Run a 7-point operational & security health check of the local repo-guard setup."""
+    tpath = Path(root).expanduser().resolve()
+    checks = [
+        _doctor_check_ast_engines(),
+        _doctor_check_semgrep(),
+        _doctor_check_sqlite_cache(),
+        _doctor_check_spa_bundle(),
+        _doctor_check_agent_hooks(tpath),
+        _doctor_check_mcp_integrity(tpath),
+        _doctor_check_repo_context(tpath),
+    ]
     failed = [c for c in checks if c["status"] == "fail"]
     return {"ok": len(failed) == 0, "root": str(tpath), "checks": checks}
 

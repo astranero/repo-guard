@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "repo-guard"
-version = "3.0.0"
-description = "Repository Quality & Taste Auditor — syntax, test coverage, slop, drift, conventions"
+version = "4.0.0"
+description = "Local-First AI-Native Code Quality, AppSec, Architecture, Agentic Guard & Supply-Chain Workbench"
 requires-python = ">=3.11"
 dependencies = [
     "libcst>=1.0.0",
@@ -18,6 +18,9 @@ dependencies = [
 [project.optional-dependencies]
 security = ["semgrep>=1.0"]
 dev = ["pytest>=7", "coverage>=7"]
+lsp = ["pygls>=2.0"]
+provenance = ["sigstore>=3.3.0"]
+accel = ["lmdb>=1.4", "griffe>=1.0", "duckdb>=1.0"]
 
 [project.scripts]
 repo-guard = "ai_repo_cli:main"
@@ -31,52 +34,92 @@ packages = ["repo_guard_ui"]
 # `scoring.py` without this line broke `ai-repo drift` with ModuleNotFoundError
 # for anyone who pip-installed it. tests/test_packaging.py enforces the match.
 py-modules = [
+    "agent_mcp_tools",
     "agent_runtime",
+    "ai_appsec",
     "ai_guard",
     "ai_repo_cli",
     "analysis_cache",
+    "arch_health",
     "autofix_codemods",
     "baseline",
+    "check_runner",
+    "ci_gates",
     "cli_scaffolding",
     "cognitive_complexity",
+    "cognitive_rules",
+    "compliance_v4",
     "config",
     "coverage_gate",
     "dashboard_assets",
+    "dashboard_assets_css",
+    "dashboard_assets_js",
+    "dashboard_assets_workbench_js",
     "dashboard_server",
     "dashboard_views",
+    "dashboard_views_common",
+    "dashboard_views_panels",
+    "dashboard_views_sbom",
     "dashboard_visuals",
     "dep_graph",
+    "drift_clones",
     "drift_detector",
+    "fleet_bench",
     "git_forensics",
     "gitignore_filter",
+    "iac_scanner",
+    "lsp_server",
     "mcp_guard",
+    "mcp_trust",
     "metrics",
+    "package_malware",
+    "polyglot_taint",
+    "query_engine",
     "reachability",
     "reporters",
     "sarif_reporter",
     "sbom",
+    "sbom_audit",
+    "sbom_lock_parsers",
     "sbom_parsers",
     "sca",
+    "sca_cache",
     "scoring",
     "secret_engine",
+    "secret_verifier",
     "security_bridge",
+    "security_rule_catalog",
     "security_rules",
     "slop_detector",
     "slop_models",
     "slop_python",
+    "slop_python_checks",
     "slop_security",
     "slop_universal",
     "slopsquat_guard",
+    "structural_autofix",
     "structure_detector",
     "taint_engine",
+    "taint_python",
     "taste_extractor",
     "taste_python",
     "taste_render",
     "taste_universal",
+    "transitive_reachability",
     "ts_engine",
+    "ts_queries",
+    "v4_cli",
+    "v4_pipeline",
     "vendoring",
     "vex",
+    "workbench_analysis",
+    "workbench_git",
+    "workbench_http",
     "workbench_ops",
+    "workbench_routes",
+    "workbench_state",
+    "workbench_vex",
+    "workbench_watch",
 ]
 
 [tool.setuptools.package-data]

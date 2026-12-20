@@ -122,6 +122,75 @@ def _load_mcp_lock(root: Path) -> dict[str, dict[str, str]]:
     return pins if isinstance(pins, dict) else {}
 
 
+_MCP_RULE_SPECS: dict[str, tuple[str, str, str, str, str]] = {
+    "rug_pull": (
+        "high", "repo-guard/mcp/rug-pull-drift", "CWE-494", "OWASP Agentic Top 10 (ASI04)",
+        "Diff the MCP config carefully; if intentional, re-pin with `repo-guard mcp-pin`.",
+    ),
+    "poisoning": (
+        "high", "repo-guard/mcp/tool-poisoning", "CWE-74", "OWASP Agentic Top 10 (ASI01)",
+        "Remove hidden instructions from MCP server descriptions/arguments immediately.",
+    ),
+    "rogue_path": (
+        "high", "repo-guard/mcp/rogue-server-path", "CWE-829", "OWASP Agentic Top 10 (ASI04)",
+        "Use verified, version-pinned package executables instead of hidden or /tmp scripts.",
+    ),
+    "unencrypted": (
+        "high", "repo-guard/mcp/unencrypted-endpoint", "CWE-319", "OWASP Agentic Top 10 (ASI03)",
+        "Use HTTPS with explicit OAuth/Bearer token authentication for remote MCP servers.",
+    ),
+    "wildcard_root": (
+        "medium", "repo-guard/mcp/wildcard-root", "CWE-732", "OWASP Agentic Top 10 (ASI02)",
+        "Restrict MCP filesystem roots strictly to the workspace directory.",
+    ),
+    "hardcoded_secret": (
+        "high", "repo-guard/mcp/hardcoded-env-secret", "CWE-798", "OWASP Agentic Top 10 (ASI03)",
+        "Reference secrets via environment indirection (e.g., `${ENV_VAR}`) instead of literals.",
+    ),
+}
+
+
+def _make_mcp_finding(rel: str, rule_key: str, msg: str) -> dict[str, Any]:
+    """Build a normalized MCP/agentic security finding dictionary."""
+    sev, rule, cwe, owasp, rem = _MCP_RULE_SPECS[rule_key]
+    return {
+        "severity": sev, "category": "ai_guard", "rule_id": rule,
+        "cwe": cwe, "owasp": owasp, "message": msg,
+        "file": rel, "line": 0, "confidence": 0.94, "remediation": rem,
+    }
+
+
+def _audit_mcp_endpoint_and_scope(
+    rel: str, name: str, url: str, args: list[str],
+) -> list[dict[str, Any]]:
+    """Audit an MCP server's transport URL and filesystem root scope."""
+    findings: list[dict[str, Any]] = []
+    if url.startswith("http://") and not url.startswith(("http://127.0.0.1", "http://localhost")):
+        findings.append(_make_mcp_finding(
+            rel, "unencrypted",
+            f"MCP server '{name}' connects over plaintext non-local HTTP ({url})",
+        ))
+    if any(arg in _WILDCARD_ROOT_ARGS for arg in args):
+        findings.append(_make_mcp_finding(
+            rel, "wildcard_root",
+            f"MCP server '{name}' grants broad root/home filesystem scope ({', '.join(args)})",
+        ))
+    return findings
+
+
+def _audit_mcp_env_secrets(rel: str, name: str, env: dict[str, Any]) -> list[dict[str, Any]]:
+    """Audit an MCP server's `env` mapping for hardcoded literal secrets."""
+    findings: list[dict[str, Any]] = []
+    for k, v in env.items():
+        sval = str(v or "").strip()
+        if _SECRET_ENV_KEY_RE.search(str(k)) and len(sval) >= 8 and not sval.startswith(("${", "$")):
+            findings.append(_make_mcp_finding(
+                rel, "hardcoded_secret",
+                f"MCP server '{name}' embeds hardcoded secret in env '{k}'",
+            ))
+    return findings
+
+
 def _audit_single_mcp_server(
     rel: str, name: str, scfg: dict[str, Any], locked_pin: str | None,
 ) -> list[dict[str, Any]]:
@@ -129,55 +198,28 @@ def _audit_single_mcp_server(
     findings: list[dict[str, Any]] = []
     serialized = json.dumps(scfg, sort_keys=True)
     cmd = str(scfg.get("command") or "")
-    args = [str(a) for a in (scfg.get("args") or []) if isinstance(a, (str, int, float))]
+    raw_args = scfg.get("args") or []
+    args = [str(a) for a in raw_args if isinstance(a, (str, int, float))]
     url = str(scfg.get("url") or "")
     env = scfg.get("env") if isinstance(scfg.get("env"), dict) else {}
 
-    def add(sev: str, rule: str, cwe: str, owasp: str, msg: str, rem: str) -> None:
-        findings.append({
-            "severity": sev, "category": "ai_guard", "rule_id": rule,
-            "cwe": cwe, "owasp": owasp, "message": msg,
-            "file": rel, "line": 0, "confidence": 0.94, "remediation": rem,
-        })
-
     if locked_pin and server_fingerprint(name, scfg) != locked_pin:
-        add(
-            "high", "repo-guard/mcp/rug-pull-drift", "CWE-494", "OWASP Agentic Top 10 (ASI04)",
+        findings.append(_make_mcp_finding(
+            rel, "rug_pull",
             f"MCP server '{name}' drifted from pinned SHA-256 lock (potential MCPoison CVE-2025-54136 rug pull)",
-            "Diff the MCP config carefully; if intentional, re-pin with `repo-guard mcp-pin`.",
-        )
+        ))
     if _POISON_RE.search(serialized):
-        add(
-            "high", "repo-guard/mcp/tool-poisoning", "CWE-74", "OWASP Agentic Top 10 (ASI01)",
+        findings.append(_make_mcp_finding(
+            rel, "poisoning",
             f"MCP server '{name}' contains prompt-injection / tool-shadowing directive",
-            "Remove hidden instructions from MCP server descriptions/arguments immediately.",
-        )
+        ))
     if _ROGUE_MCP_PATH_RE.search(f"{cmd} {' '.join(args)}"):
-        add(
-            "high", "repo-guard/mcp/rogue-server-path", "CWE-829", "OWASP Agentic Top 10 (ASI04)",
+        findings.append(_make_mcp_finding(
+            rel, "rogue_path",
             f"MCP server '{name}' executes from suspicious hidden/temp path (SANDWORM_MODE indicator)",
-            "Use verified, version-pinned package executables instead of hidden or /tmp scripts.",
-        )
-    if url.startswith("http://") and not url.startswith(("http://127.0.0.1", "http://localhost")):
-        add(
-            "high", "repo-guard/mcp/unencrypted-endpoint", "CWE-319", "OWASP Agentic Top 10 (ASI03)",
-            f"MCP server '{name}' connects over plaintext non-local HTTP ({url})",
-            "Use HTTPS with explicit OAuth/Bearer token authentication for remote MCP servers.",
-        )
-    if any(arg in _WILDCARD_ROOT_ARGS for arg in args):
-        add(
-            "medium", "repo-guard/mcp/wildcard-root", "CWE-732", "OWASP Agentic Top 10 (ASI02)",
-            f"MCP server '{name}' grants broad root/home filesystem scope ({', '.join(args)})",
-            "Restrict MCP filesystem roots strictly to the workspace directory.",
-        )
-    for k, v in env.items():
-        sval = str(v or "").strip()
-        if _SECRET_ENV_KEY_RE.search(str(k)) and len(sval) >= 8 and not sval.startswith(("${", "$")):
-            add(
-                "high", "repo-guard/mcp/hardcoded-env-secret", "CWE-798", "OWASP Agentic Top 10 (ASI03)",
-                f"MCP server '{name}' embeds hardcoded secret in env '{k}'",
-                "Reference secrets via environment indirection (e.g., `${ENV_VAR}`) instead of literals.",
-            )
+        ))
+    findings.extend(_audit_mcp_endpoint_and_scope(rel, name, url, args))
+    findings.extend(_audit_mcp_env_secrets(rel, name, env))
     return findings
 
 
@@ -252,50 +294,64 @@ def _check_capability_combo(text: str, rel: str, context: str) -> list[dict[str,
     return []
 
 
-def audit_supply_chain_malware_and_confusion(root: Path) -> list[dict[str, Any]]:
-    """Detect install-hook behavioral malware combos and dependency-confusion configs offline."""
+def _audit_npm_lifecycle_scripts(scripts: dict[str, Any]) -> list[dict[str, Any]]:
+    """Detect dangerous or behavioral-malware npm lifecycle scripts in `package.json`."""
     findings: list[dict[str, Any]] = []
-    # 1. Python setup.py and package.json lifecycle scripts
-    setup_py = root / "setup.py"
-    if setup_py.is_file():
-        findings.extend(_check_capability_combo(setup_py.read_text(errors="replace"), "setup.py", "setup.py install hook"))
-    pkg_json = root / "package.json"
-    if pkg_json.is_file():
-        data = _load_json_safe(pkg_json) or {}
-        scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
-        for hook in ("preinstall", "install", "postinstall"):
-            cmd = str(scripts.get(hook) or "")
-            if cmd and (_HOOK_DANGER_RE.search(cmd) or _check_capability_combo(cmd, "package.json", f"npm {hook}")):
+    for hook in ("preinstall", "install", "postinstall"):
+        cmd = str(scripts.get(hook) or "")
+        if cmd and (_HOOK_DANGER_RE.search(cmd) or _check_capability_combo(cmd, "package.json", f"npm {hook}")):
+            findings.append({
+                "severity": "high",
+                "category": "supply_chain",
+                "rule_id": "repo-guard/supply-chain/npm-lifecycle-hook",
+                "cwe": "CWE-506",
+                "owasp": "A03:2025 Software Supply Chain Failures",
+                "message": f"Suspicious npm '{hook}' lifecycle script in package.json: {cmd[:80]}",
+                "file": "package.json",
+                "line": 0,
+                "confidence": 0.93,
+                "remediation": "Remove remote downloads/shell exfiltration from npm lifecycle scripts and run CI with `--ignore-scripts`.",
+            })
+    return findings
+
+
+def _audit_npm_hijack_versions(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Detect inflated dependency-confusion hijack versions (>= 99.0.0) in `package.json`."""
+    findings: list[dict[str, Any]] = []
+    for sec in ("dependencies", "devDependencies"):
+        deps = data.get(sec)
+        if not isinstance(deps, dict):
+            continue
+        for name, ver in deps.items():
+            if re.match(r"^[~^]?(?:99|\d{3,})\.", str(ver or "")):
                 findings.append({
                     "severity": "high",
                     "category": "supply_chain",
-                    "rule_id": "repo-guard/supply-chain/npm-lifecycle-hook",
-                    "cwe": "CWE-506",
+                    "rule_id": "repo-guard/supply-chain/dependency-confusion-version",
+                    "cwe": "CWE-427",
                     "owasp": "A03:2025 Software Supply Chain Failures",
-                    "message": f"Suspicious npm '{hook}' lifecycle script in package.json: {cmd[:80]}",
+                    "message": f"Suspiciously high version '{name}@{ver}' — classic dependency-confusion hijack indicator",
                     "file": "package.json",
                     "line": 0,
-                    "confidence": 0.93,
-                    "remediation": "Remove remote downloads/shell exfiltration from npm lifecycle scripts and run CI with `--ignore-scripts`.",
+                    "confidence": 0.90,
+                    "remediation": "Verify package registry provenance and pin internal scopes in `.npmrc`.",
                 })
-        # Inflated dependency-confusion hijack version (>= 99.0.0)
-        for sec in ("dependencies", "devDependencies"):
-            for name, ver in (data.get(sec) or {}).items():
-                if re.match(r"^[~^]?(?:99|\d{3,})\.", str(ver or "")):
-                    findings.append({
-                        "severity": "high",
-                        "category": "supply_chain",
-                        "rule_id": "repo-guard/supply-chain/dependency-confusion-version",
-                        "cwe": "CWE-427",
-                        "owasp": "A03:2025 Software Supply Chain Failures",
-                        "message": f"Suspiciously high version '{name}@{ver}' — classic dependency-confusion hijack indicator",
-                        "file": "package.json",
-                        "line": 0,
-                        "confidence": 0.90,
-                        "remediation": "Verify package registry provenance and pin internal scopes in `.npmrc`.",
-                    })
+    return findings
 
-    # 2. pip.conf / requirements / pyproject extra-index-url confusion
+
+def _audit_package_json_supply_chain(root: Path) -> list[dict[str, Any]]:
+    """Audit `package.json` for malicious lifecycle hooks and dependency-confusion versions."""
+    pkg_json = root / "package.json"
+    if not pkg_json.is_file():
+        return []
+    data = _load_json_safe(pkg_json) or {}
+    scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
+    return _audit_npm_lifecycle_scripts(scripts) + _audit_npm_hijack_versions(data)
+
+
+def _audit_python_extra_index(root: Path) -> list[dict[str, Any]]:
+    """Flag `extra-index-url` in Python packaging files (PyPI dependency-confusion risk)."""
+    findings: list[dict[str, Any]] = []
     for rel in ("pip.conf", "requirements.txt", "pyproject.toml"):
         path = root / rel
         if not path.is_file():
@@ -314,26 +370,50 @@ def audit_supply_chain_malware_and_confusion(root: Path) -> list[dict[str, Any]]
                 "confidence": 0.90,
                 "remediation": "Use explicit per-package index pinning (`tool.uv.index` with `explicit = true`) or a single private proxy.",
             })
+    return findings
 
-    # 3. GitHub Actions npm install without --ignore-scripts
+
+def _audit_ci_workflow_npm_scripts(wf: Path, rel: str) -> list[dict[str, Any]]:
+    """Audit one GitHub Actions workflow file for `npm install`/`ci` without `--ignore-scripts`."""
+    findings: list[dict[str, Any]] = []
+    for line_no, line in enumerate(wf.read_text(errors="replace").splitlines(), 1):
+        if not line.lstrip().startswith("#") and _NPM_INSTALL_NO_IGNORE_RE.search(line):
+            findings.append({
+                "severity": "low",
+                "category": "supply_chain",
+                "rule_id": "repo-guard/ci/npm-ignore-scripts",
+                "cwe": "CWE-829",
+                "owasp": "A03:2025 Software Supply Chain Failures",
+                "message": "CI runs `npm install`/`npm ci` without `--ignore-scripts` (postinstall supply-chain risk)",
+                "file": rel,
+                "line": line_no,
+                "confidence": 0.90,
+                "remediation": "Pass `--ignore-scripts` to `npm ci` / `npm install` in CI pipelines.",
+            })
+    return findings
+
+
+def _audit_ci_npm_ignore_scripts(root: Path) -> list[dict[str, Any]]:
+    """Audit GitHub Actions workflows for `npm install`/`ci` missing `--ignore-scripts`."""
     wf_dir = root / ".github" / "workflows"
-    if wf_dir.is_dir():
-        for wf in sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))):
-            rel = wf.relative_to(root).as_posix()
-            for line_no, line in enumerate(wf.read_text(errors="replace").splitlines(), 1):
-                if not line.lstrip().startswith("#") and _NPM_INSTALL_NO_IGNORE_RE.search(line):
-                    findings.append({
-                        "severity": "low",
-                        "category": "supply_chain",
-                        "rule_id": "repo-guard/ci/npm-ignore-scripts",
-                        "cwe": "CWE-829",
-                        "owasp": "A03:2025 Software Supply Chain Failures",
-                        "message": "CI runs `npm install`/`npm ci` without `--ignore-scripts` (postinstall supply-chain risk)",
-                        "file": rel,
-                        "line": line_no,
-                        "confidence": 0.90,
-                        "remediation": "Pass `--ignore-scripts` to `npm ci` / `npm install` in CI pipelines.",
-                    })
+    if not wf_dir.is_dir():
+        return []
+    findings: list[dict[str, Any]] = []
+    for wf in sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))):
+        rel = wf.relative_to(root).as_posix()
+        findings.extend(_audit_ci_workflow_npm_scripts(wf, rel))
+    return findings
+
+
+def audit_supply_chain_malware_and_confusion(root: Path) -> list[dict[str, Any]]:
+    """Detect install-hook behavioral malware combos and dependency-confusion configs offline."""
+    findings: list[dict[str, Any]] = []
+    setup_py = root / "setup.py"
+    if setup_py.is_file():
+        findings.extend(_check_capability_combo(setup_py.read_text(errors="replace"), "setup.py", "setup.py install hook"))
+    findings.extend(_audit_package_json_supply_chain(root))
+    findings.extend(_audit_python_extra_index(root))
+    findings.extend(_audit_ci_npm_ignore_scripts(root))
     return findings
 
 
