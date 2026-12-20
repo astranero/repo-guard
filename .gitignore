@@ -36,3 +36,6 @@ htmlcov/
 *.pem
 *.crx
 *.key
+
+# generated UI dist bundle (built in CI/packaging)
+src/repo_guard_ui/dist/

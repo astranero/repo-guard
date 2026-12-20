@@ -2,14 +2,17 @@
 """Unit & integration tests for the expanded MCP server, install-mcp, and Live Workbench server."""
 from __future__ import annotations
 
+import gzip
 import json
 import pathlib
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 SRC = pathlib.Path(__file__).resolve().parent.parent / "src"
 sys.path.insert(0, str(SRC))
@@ -17,6 +20,7 @@ sys.path.insert(0, str(SRC))
 import agent_runtime  # noqa: E402
 import dashboard_server  # noqa: E402
 import reporters  # noqa: E402
+import sca  # noqa: E402
 
 
 def _make_workspace() -> pathlib.Path:
@@ -177,10 +181,10 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
                 opener.open(f"{base}/api/file?file=../../etc/passwd&line=1", timeout=5)
             self.assertEqual(trav.exception.code, 403)
 
-            # GET /api/mcp-info lists all 8 MCP tools
+            # GET /api/mcp-info lists all 12 MCP tools
             with opener.open(f"{base}/api/mcp-info", timeout=10) as resp:
                 minfo = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(len(minfo["tools"]), 8)
+                self.assertEqual(len(minfo["tools"]), 12)
 
             # POST /api/analyze switches live to beta-vuln and embeds full SPA report
             req = urllib.request.Request(
@@ -334,6 +338,281 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+
+class TestWorkbenchPerfAndReliability(unittest.TestCase):
+    """Regressions for triage release-gate refresh, gzip/caching, watch loop, portfolio cache, and SCA."""
+
+    def test_baseline_only_high_blocker_flips_release_gate_to_passed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            proj = ws / "gate-demo"
+            (proj / "src").mkdir(parents=True)
+            (proj / "tests").mkdir()
+            (proj / "README.md").write_text("# Gate Demo\n", encoding="utf-8")
+            (proj / "pyproject.toml").write_text('[project]\nname = "gate-demo"\nversion = "0.1.0"\n', encoding="utf-8")
+            (proj / "src" / "calc.py").write_text(
+                '"""Calculator module."""\n\n\n'
+                'def parse_expr(raw: str) -> object:\n'
+                '    """Parse a raw expression."""\n'
+                '    return eval(raw)\n',
+                encoding="utf-8",
+            )
+            (proj / "tests" / "test_calc.py").write_text("def test_ok() -> None:\n    assert 1 == 1\n", encoding="utf-8")
+
+            server, state = dashboard_server.create_workbench_server(
+                ws, initial_project=proj, host="127.0.0.1", port=0,
+                include_sca=False, watch_enabled=False,
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                auth_headers = {"Content-Type": "application/json", "X-RG-Token": state.auth_token}
+
+                res = state.analyze(proj, include_sca=False)
+                self.assertFalse(res["passed"])
+                self.assertFalse(res["gate"]["passed"])
+                highs = [f for f in res["findings"] if f.get("severity") == "high" and f.get("category") != "structure"]
+                self.assertEqual(len(highs), 1)
+
+                tr_req = urllib.request.Request(
+                    f"{base}/api/triage/action",
+                    data=json.dumps({
+                        "project": str(proj),
+                        "action": "baseline",
+                        "findings": highs,
+                        "reason": "Accepted legacy eval",
+                    }).encode("utf-8"),
+                    headers=auth_headers,
+                    method="POST",
+                )
+                with opener.open(tr_req, timeout=10) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(payload["ok"])
+                updated = payload["report"]
+                self.assertTrue(updated["passed"])
+                self.assertTrue(updated["gate"]["passed"])
+                self.assertEqual(updated["gate"]["reasons"], [])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+    def test_gzip_compression_and_cache_control_headers(self):
+        ws = _make_workspace()
+        server, state = dashboard_server.create_workbench_server(
+            ws, initial_project=ws / "alpha-py", host="127.0.0.1", port=0,
+            include_sca=False, watch_enabled=False,
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+            # Large JSON report with Accept-Encoding: gzip must return gzip-compressed payload
+            gz_req = urllib.request.Request(f"{base}/api/report", headers={"Accept-Encoding": "gzip, deflate"})
+            with opener.open(gz_req, timeout=20) as resp:
+                self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
+                self.assertEqual(resp.headers.get("Vary"), "Accept-Encoding")
+                self.assertIn("no-cache", resp.headers.get("Cache-Control", ""))
+                rep_gz = json.loads(gzip.decompress(resp.read()).decode("utf-8"))
+                self.assertTrue(rep_gz["ok"])
+
+            # Without Accept-Encoding: gzip, response stays uncompressed
+            plain_req = urllib.request.Request(f"{base}/api/report", headers={"Accept-Encoding": "identity"})
+            with opener.open(plain_req, timeout=20) as resp:
+                self.assertIsNone(resp.headers.get("Content-Encoding"))
+                rep_plain = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(rep_gz["project_name"], rep_plain["project_name"])
+
+            # Index HTML keeps no-cache; hashed /assets/* gets immutable 1-year caching
+            with opener.open(f"{base}/", timeout=10) as resp:
+                self.assertIn("no-cache", resp.headers.get("Cache-Control", ""))
+            assets_dir = state.spa_dir / "assets"
+            if assets_dir.is_dir():
+                asset_files = [p for p in assets_dir.iterdir() if p.is_file() and p.suffix in (".js", ".css")]
+                if asset_files:
+                    asset_req = urllib.request.Request(
+                        f"{base}/assets/{asset_files[0].name}",
+                        headers={"Accept-Encoding": "gzip"},
+                    )
+                    with opener.open(asset_req, timeout=10) as resp:
+                        self.assertEqual(
+                            resp.headers.get("Cache-Control"),
+                            "public, max-age=31536000, immutable",
+                        )
+                        if asset_files[0].stat().st_size >= 1024:
+                            self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_watch_loop_does_not_swallow_edit_within_cooldown_after_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            proj = ws / "fast-edit"
+            proj.mkdir()
+            app_py = proj / "app.py"
+            app_py.write_text('"""Demo."""\n\n\ndef ok(x: int) -> int:\n    """Ok."""\n    return x + 1\n', encoding="utf-8")
+
+            state = dashboard_server.WorkbenchState(
+                ws, initial_project=proj, default_include_sca=False,
+                watch_enabled=True, watch_interval=0.15,
+            )
+            state.start_watcher()
+            _, q = state.subscribe_live()
+            try:
+                # Finish a scan and immediately write an edit (0.05s later — well under old 0.8s swallow window!)
+                state.analyze(proj, include_sca=False)
+                time.sleep(0.05)
+                app_py.write_text('def bad(x):\n    return eval(x)\n', encoding="utf-8")
+
+                ev_name, payload = q.get(timeout=8.0)
+                self.assertEqual(ev_name, "live_update")
+                self.assertIn("app.py", payload["changed_files"])
+                self.assertTrue(
+                    any("eval" in f["message"].lower() for f in payload["report"]["findings"])
+                )
+            finally:
+                state.unsubscribe_live(q)
+                state.stop_watcher()
+
+    def test_portfolio_snapshot_caches_and_invalidates_on_analyze(self):
+        ws = _make_workspace()
+        state = dashboard_server.WorkbenchState(
+            ws, initial_project=ws / "alpha-py", default_include_sca=False, watch_enabled=False,
+        )
+        with mock.patch.object(dashboard_server, "_probe_portfolio_repo", wraps=dashboard_server._probe_portfolio_repo) as spy:
+            p1 = state.portfolio_snapshot()
+            self.assertEqual(spy.call_count, 2)
+            p2 = state.portfolio_snapshot()
+            self.assertEqual(spy.call_count, 2)
+            self.assertEqual(p1, p2)
+
+            # Analyzing a project invalidates the 5s portfolio cache immediately
+            state.analyze(ws / "alpha-py", include_sca=False)
+            p3 = state.portfolio_snapshot()
+            self.assertEqual(spy.call_count, 4)
+            self.assertEqual(p3["summary"]["unscanned_or_stale"], 1)
+
+    def test_sca_parallel_details_preserve_order_and_bypass_cache_when_patched(self):
+        deps = [("PyPI", "pkg-a", "1.0.0"), ("PyPI", "pkg-b", "2.0.0"), ("PyPI", "pkg-c", "3.0.0")]
+        results = [
+            {"vulns": [{"id": "GHSA-0001"}]},
+            {"vulns": [{"id": "GHSA-0002"}]},
+            {"vulns": [{"id": "GHSA-0003"}]},
+        ]
+        parsed = {"files": ["requirements.txt"], "manifest_by_dep": {}, "purl_by_dep": {}}
+
+        def fake_detail(vid: str, pkg: str = "") -> dict:
+            if vid == "GHSA-0001":
+                time.sleep(0.05)
+            return {
+                "severity": "high", "cvss_score": 8.0, "aliases": [], "symbols": [],
+                "summary": f"{vid}:{pkg}", "fixed_version": "9.9.9", "url": f"https://osv.dev/vulnerability/{vid}",
+            }
+
+        with mock.patch.object(sca, "_fetch_vuln_detail", side_effect=fake_detail):
+            entries = sca._collect_vulnerable_entries(deps, results, parsed, detail_budget=3)
+        self.assertEqual([e["name"] for e in entries], ["pkg-a", "pkg-b", "pkg-c"])
+        self.assertEqual([e["summary"] for e in entries], ["GHSA-0001:pkg-a", "GHSA-0002:pkg-b", "GHSA-0003:pkg-c"])
+
+        # Cache must be bypassed automatically when urlopen is patched
+        with mock.patch.object(sca.urllib.request, "urlopen") as fake_open:
+            self.assertFalse(sca._can_use_cache())
+            self.assertEqual(fake_open.call_count, 0)
+
+
+class TestSecurityAndDoraRegressions(unittest.TestCase):
+    """Phase 0 & Phase 2.1 regressions: MCP CWE-22 traversal, arch_health findings, unified security cats, DORA git proxies."""
+
+    def test_mcp_apply_and_verify_blocks_path_traversal(self):
+        ws = _make_workspace()
+        proj = ws / "alpha-py"
+        secret_file = ws / "outside_secret.txt"
+        secret_file.write_text("TOP_SECRET_VALUE=12345\n", encoding="utf-8")
+
+        for bad_file in ("../outside_secret.txt", "../../etc/passwd", str(secret_file), "/etc/passwd"):
+            resp = agent_runtime.handle_mcp_request({
+                "jsonrpc": "2.0", "id": 91, "method": "tools/call",
+                "params": {
+                    "name": "repo_guard_apply_and_verify",
+                    "arguments": {"path": str(proj), "file": bad_file, "new_text": "x = 1\n"},
+                },
+            }, proj)
+            payload = json.loads(resp["result"]["content"][0]["text"])
+            self.assertFalse(payload["ok"], f"Expected rejection for {bad_file}")
+            self.assertFalse(payload["passed"])
+            self.assertIn("traversal", payload.get("error", "").lower())
+            self.assertNotIn("TOP_SECRET_VALUE", json.dumps(payload))
+
+    def test_mcp_arch_health_passes_findings_into_forensics(self):
+        import subprocess
+        ws = _make_workspace()
+        proj = ws / "beta-vuln"
+        subprocess.run(["git", "-C", str(proj), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(proj), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(proj), "config", "user.name", "Tester"], check=True)
+        subprocess.run(["git", "-C", str(proj), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", "feat: initial"], check=True)
+
+        resp = agent_runtime.handle_mcp_request({
+            "jsonrpc": "2.0", "id": 92, "method": "tools/call",
+            "params": {"name": "rg_arch_health", "arguments": {"path": str(proj)}},
+        }, proj)
+        data = json.loads(resp["result"]["content"][0]["text"])
+        hotspots = data.get("clean_code_depth", {}).get("churn_weighted_hotspots", [])
+        self.assertTrue(any(h["file"] == "vuln.py" and h["base_risk"] > 0 for h in hotspots), hotspots)
+
+    def test_git_forensics_unified_security_categories_and_dora_proxies(self):
+        import subprocess
+        import check_runner
+        import git_forensics
+
+        self.assertEqual(git_forensics._SECURITY_CATEGORIES, check_runner.SECURITY_CATEGORIES)
+        self.assertIn("ai_appsec", git_forensics._SECURITY_CATEGORIES)
+        self.assertIn("iac", git_forensics._SECURITY_CATEGORIES)
+
+        # Verify SPEC §2.3 explicit layer violation blocks while v4 arch_health heuristic stays advisory.
+        self.assertTrue(check_runner.has_blocking_high([
+            {"severity": "high", "category": "architecture_violation", "rule_id": "layer-boundary"},
+        ]))
+        self.assertFalse(check_runner.has_blocking_high([
+            {"severity": "high", "category": "architecture_violation", "rule_id": "repo-guard/arch/god-class"},
+        ]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            (repo / "sub").mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
+            (repo / "sub" / "mod.py").write_text("\n".join(f"x_{i} = {i}" for i in range(420)) + "\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "feat: big initial batch"], check=True)
+            (repo / "sub" / "mod.py").write_text("x_0 = 99\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "fix: immediate rework"], check=True)
+            (repo / "untracked.py").write_text("y = 1\n", encoding="utf-8")
+
+            # Analyzing from a subdirectory still resolves git root and computes DORA proxies.
+            rep = git_forensics.analyze_git_forensics(
+                repo / "sub",
+                [{"file": "mod.py", "severity": "high", "category": "ai_appsec"}],
+            )
+            self.assertTrue(rep["available"])
+            dora = rep["dora"]
+            self.assertEqual(dora["dirty_files"], 1)
+            self.assertGreaterEqual(dora["oversized_commits_gt400"], 1)
+            self.assertEqual(dora["rework_commits"], 1)
+            self.assertGreater(dora["rework_rate_pct"], 0.0)
+            self.assertTrue(any(h["file"] == "mod.py" and h["sec_points"] == 10 for h in rep["hotspots"]))
 
 
 if __name__ == "__main__":
