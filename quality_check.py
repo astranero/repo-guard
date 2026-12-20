@@ -6,12 +6,11 @@ import subprocess, sys, json, os
 # Change to script's directory
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
-# Change to script's directory
-os.chdir(os.path.dirname(os.path.abspath(__file__)))
-
 errors = 0
 
+
 def check(name, func):
+    """Run a single named verification check and record any failure."""
     global errors
     try:
         func()
@@ -20,18 +19,28 @@ def check(name, func):
         print(f"  ❌ {name}: {e}")
         errors += 1
 
+
+def _run_json_detector(script: str, extra_args: list[str] | None = None) -> dict:
+    """Execute a CLI detector script in JSON mode and parse stdout."""
+    cmd = [sys.executable, script, ".", "--json", *(extra_args or ())]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        raise Exception(r.stderr)
+    return json.loads(r.stdout)
+
+
 # 1. Syntax check
 def test_syntax():
+    """Verify core detector modules parse cleanly."""
+    import ast
     for f in ["src/taste_extractor.py", "src/slop_detector.py", "src/drift_detector.py"]:
-        import ast
         with open(f) as fh:
             ast.parse(fh.read())
 
+
 # 2. Unit tests
 def test_unit():
-    # 600s, not 30s: with semgrep installed the integration tests really shell
-    # out to it, and the suite grew from 7 tests to several hundred. A timeout
-    # was being reported as a test FAILURE, which is a lie about what happened.
+    """Run the full unittest discovery suite."""
     r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
                        capture_output=True, text=True, timeout=600)
     if r.returncode != 0:
@@ -41,8 +50,10 @@ def test_unit():
     m = re.search(r"^Ran (\d+) tests", r.stderr or r.stdout, re.MULTILINE)
     test_unit.count = int(m.group(1)) if m else 0
 
+
 # 3. Self-test: taste
 def test_taste():
+    """Confirm taste extractor finds repository conventions."""
     r = subprocess.run([sys.executable, "src/taste_extractor.py", ".", "--format", "json"],
                        capture_output=True, text=True, timeout=30)
     if r.returncode != 0:
@@ -50,52 +61,56 @@ def test_taste():
     data = json.loads(r.stdout)
     assert len(data["conventions"]) >= 5, f"Expected >=5 conventions, got {len(data['conventions'])}"
 
+
 # 4. Self-test: drift
 def test_drift():
-    r = subprocess.run([sys.executable, "src/drift_detector.py", ".", "--json"],
-                       capture_output=True, text=True, timeout=30)
-    if r.returncode != 0:
-        raise Exception(r.stderr)
-    data = json.loads(r.stdout)
+    """Confirm drift detector returns a valid score payload."""
+    data = _run_json_detector("src/drift_detector.py")
     assert "score" in data
+
 
 # 5. Self-test: slop
 def test_slop():
-    r = subprocess.run([sys.executable, "src/slop_detector.py", ".", "--json", "--threshold", "0"],
-                       capture_output=True, text=True, timeout=30)
-    if r.returncode != 0:
-        raise Exception(r.stderr)
-    data = json.loads(r.stdout)
+    """Confirm slop detector returns a valid score payload."""
+    data = _run_json_detector("src/slop_detector.py", ["--threshold", "0"])
     assert "score" in data
+
 
 # 6. Self-test: AGENTS.md exists
 def test_agents():
+    """Confirm generated agent instruction files exist."""
     assert os.path.exists("AGENTS.md"), "AGENTS.md missing"
     assert os.path.islink("CLAUDE.md"), "CLAUDE.md not a symlink"
     assert os.path.exists(".cursorrules"), ".cursorrules missing"
 
+
 # 7. Feedback loop
 def test_feedback():
+    """Confirm taste feedback recording works."""
     r = subprocess.run([sys.executable, "src/taste_extractor.py", ".", "--feedback", "accept naming:test"],
                        capture_output=True, text=True, timeout=30)
     assert "Feedback recorded" in r.stderr
 
+
 # 8. All output formats
 def test_formats():
+    """Confirm all taste output formats render without error."""
     for fmt in ["taste", "claude", "cursor", "agents", "skills", "conventions", "json"]:
         r = subprocess.run([sys.executable, "src/taste_extractor.py", ".", "--format", fmt],
                            capture_output=True, text=True, timeout=30)
         assert r.returncode == 0, f"Format {fmt} failed: {r.stderr}"
 
+
 # 9. Drift detector on self
 def test_drift_self():
-    r = subprocess.run([sys.executable, "src/drift_detector.py", ".", "--json"],
-                       capture_output=True, text=True, timeout=30)
-    data = json.loads(r.stdout)
+    """Confirm self drift score meets minimum threshold."""
+    data = _run_json_detector("src/drift_detector.py")
     assert data["score"] >= 70, f"Drift score {data['score']} < 70"
+
 
 # 10. File presence
 def test_files():
+    """Confirm required repository files are present."""
     required = ["README.md", "pyproject.toml", "requirements.txt", "ai-repo.sh",
                 "src/taste_extractor.py", "src/slop_detector.py", "src/drift_detector.py",
                 "tests/test_detector.py", "tests/test_edge_cases.py"]

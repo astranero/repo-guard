@@ -36,6 +36,7 @@ export interface Scores {
   drift?: number | null
   structure?: number | null
   sbom?: number | null
+  architecture?: number | null
 }
 
 export interface GateInfo {
@@ -99,6 +100,56 @@ export interface SbomVuln {
   kev?: boolean
   reachability?: string
   ssvc?: SsvcInfo
+  transitive_tier?: string
+  transitive_reachable?: boolean
+  hop_chains?: string[]
+  dynamic_blocker_count?: number
+  auto_vex_not_affected?: boolean
+  native_hits?: Array<Record<string, unknown>>
+}
+
+export interface TransitiveSummary {
+  total_vulns?: number
+  reachable_vulns?: number
+  auto_vex_eligible?: number
+  dag_package_count?: number
+  test_files_excluded?: number
+  native_binaries_scanned?: number
+  native_hits_count?: number
+}
+
+export interface MalwareSummary {
+  packages_scanned?: number
+  scanned_roots_count?: number
+  findings_count?: number
+  max_score?: number
+}
+
+export interface ComplianceFrameworkVerdict {
+  passed?: boolean
+  framework?: string
+  failed_checks?: string[]
+  gaps?: string[]
+  missing?: string[]
+  warnings?: string[]
+  checks?: Record<string, boolean>
+}
+
+export interface LicensePolicySummary {
+  passed?: boolean
+  project_license?: string | null
+  denied_count?: number
+  review_count?: number
+  copyleft_conflict_count?: number
+  denied?: Array<Record<string, unknown>>
+  copyleft_conflicts?: Array<Record<string, unknown>>
+}
+
+export interface ComplianceV4Summary {
+  eu_cra_floor?: ComplianceFrameworkVerdict
+  bsi_tr_03183_2_v21?: ComplianceFrameworkVerdict
+  cisa_2026_minimum_elements?: ComplianceFrameworkVerdict
+  license_policy?: LicensePolicySummary
 }
 
 export interface SbomQuality {
@@ -118,6 +169,9 @@ export interface SbomSummary {
   vulnerabilities?: SbomVuln[]
   phantom_imports?: string[]
   quality?: SbomQuality
+  transitive_summary?: TransitiveSummary
+  malware?: MalwareSummary
+  compliance_v4?: ComplianceV4Summary
 }
 
 export interface BoundaryWarning {
@@ -129,16 +183,32 @@ export interface BoundaryWarning {
 }
 
 export interface TaintSummaryMeta {
+  engine?: string
   files_scanned: number
   functions_summarized: number
   cross_file_count: number
+  languages?: string[]
   boundary_honesty: {
     static_coverage_pct: number
-    files_with_boundaries: number
+    call_resolution_pct?: number
+    resolved_calls_count?: number
+    unresolved_calls_count?: number
+    total_calls_count?: number
+    files_with_boundaries?: number
     total_warnings: number
     by_kind: Record<string, number>
     warnings: BoundaryWarning[]
   }
+}
+
+export interface V4EngineMeta {
+  iac_findings?: number
+  ai_appsec_findings?: number
+  binary_planting_findings?: number
+  polyglot_taint_findings?: number
+  malware_findings?: number
+  arch_findings?: number
+  arch_score?: number
 }
 
 export interface AiGuardMeta {
@@ -148,6 +218,67 @@ export interface AiGuardMeta {
   agent_hooks_checked?: number
   unicode_files_checked?: number
   taint?: TaintSummaryMeta
+  v4?: V4EngineMeta
+}
+
+export interface ArchClassMetric {
+  file: string
+  class: string
+  line: number
+  lines: number
+  methods: number
+  lcom4: number
+  is_god_class: boolean
+}
+
+export interface ArchModuleMetric {
+  file: string
+  ca: number
+  ce: number
+  instability: number
+  abstractness: number
+  distance: number
+  zone: string
+}
+
+export interface ArchHiddenCoupling {
+  file_a: string
+  file_b: string
+  shared_commits: number
+  coupling_pct: number
+  different_directories: boolean
+}
+
+export interface ArchShallowModule {
+  file: string
+  shallow_wrappers: number
+  total_functions: number
+  ratio: number
+}
+
+export interface ArchHealthReport {
+  score?: number
+  modularity_q?: number
+  boundary_leakage_ratio?: number
+  communities_count?: number
+  summary?: {
+    architecture_health_score?: number
+    total_findings?: number
+    high_findings?: number
+    medium_findings?: number
+    low_findings?: number
+    modules_analyzed?: number
+    classes_analyzed?: number
+    communities_detected?: number
+    modularity_q?: number
+    boundary_leakage_ratio?: number
+    hidden_coupling_pairs?: number
+    shallow_modules?: number
+  }
+  top_classes?: ArchClassMetric[]
+  top_modules?: ArchModuleMetric[]
+  hidden_coupling?: ArchHiddenCoupling[]
+  shallow_modules?: ArchShallowModule[]
 }
 
 export interface TestProofResult {
@@ -246,6 +377,7 @@ export interface SpaReport {
   sbom: SbomSummary
   ai_guard: AiGuardMeta
   forensics: Forensics
+  arch_health?: ArchHealthReport
   history: Array<Record<string, number | string>>
   baselined: number
   findings: Finding[]

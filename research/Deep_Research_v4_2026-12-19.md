@@ -1,0 +1,22 @@
+# Evolving `repo-guard` from v3.0 to v4.0: A 2026–2027 Local-First AI-Native AppSec and Supply-Chain Engineering Blueprint
+
+*(Saved from user-provided Deep Research blueprint on 2026-12-19 — implemented across `repo-guard` v4.0 alongside Architecture Quality upgrades.)*
+
+## Implemented Module Architecture Map
+- **Phase 1 — Incremental Core, LSP, PR-Delta, MCP Trust & Zizmor-Grade CI/IaC**:
+  - `src/query_engine.py`: Salsa-inspired monotonic-revision / durability-tier incremental query engine, SQLite WAL + optional LMDB blob tier, resident Unix-socket & HTTP hook daemon (`repo-guard daemon`).
+  - `src/lsp_server.py`: Unified stdio LSP 3.17 server (`repo-guard lsp`) with strict buffer ownership, UTF-16/UTF-8 position negotiation, pull + push diagnostics, hover rationales, and structural QuickFix `WorkspaceEdit`s.
+  - `src/ci_gates.py`: SARIF 2.1.0 AST-anchored `partialFingerprints`, `codeFlows`, native `--baseline` diff (`baselineState`), `.repo-guard/policy.toml` debt ratchets, GitHub PR batched suggestion reviews, `reviewdog` rdformat, and GitLab SAST/Code Quality emitters.
+  - `src/iac_scanner.py`: Zizmor-grade GitHub Actions workflow AST security, dual-mode Terraform/OpenTofu HCL + plan JSON scanner, K8s YAML + Helm Go-template scanner, and daemonless OCI `.tar` layer secret & dpkg/apk inspector.
+  - `src/mcp_trust.py`: Canonical full-schema+annotations cryptographic MCP pinning (`.repo-guard/mcp-lock.json`), offline tool-poisoning & cross-server shadowing audit, local stdio provenance proxy (`repo-guard mcp-proxy`), immutable control-plane PreToolUse exit-2 guard, workspace binary-planting detection, and `audit-agent-env`.
+  - `src/arch_health.py`: LCOM4 cohesion & God-class checks, Robert Martin fan-in/fan-out/instability/abstractness/SDP violations, unsupervised boundary clustering + private-facade checks, cross-referenced hidden temporal-vs-static coupling, anti-lasagna shallow-wrapper detection, AST error-handling consistency, and churn-weighted hotspot scoring.
+- **Phase 2 — Semantic Engines, Supply-Chain Truth & Bounded Self-Healing**:
+  - `src/polyglot_taint.py`: File-incremental Tree-sitter stack-graph & CFG `FunctionTaintSummary` cross-file taint across Python (FastAPI/Django/SQLAlchemy), TypeScript/JS (Next.js `"use server"`/`"use client"` + `tsconfig.json` paths/barrels), Go (`go.mod`), and Rust (`Cargo.toml`).
+  - `src/transitive_reachability.py`: 3-tier hybrid transitive call-graph reachability (lazy local `PkgCallSummary` stitching + backward BFS, PyXSieve-inspired pure-Python ELF `.libs/*.so` native-binary wheel auditor, and optional `govulncheck`/`cargo-audit`/`osv-scanner` bridges).
+  - `src/ai_appsec.py`: Deterministic OWASP LLM Top 10 (`LLM01–LLM10`) & Agentic Top 10 (`ASI01–ASI10`) dataflow rules (Indirect Prompt Injection, TaintP2X Improper Output Handling, Memory/RAG poisoning, Excessive Agency/HITL, Unbounded Consumption/Loops).
+  - `src/secret_verifier.py`: Immutable redacting `SecretBuffer`, opt-in rate-limited read-only verifiers for AWS/GitHub/GCP/Stripe/OpenAI/Anthropic/Slack/npm, 100% offline PyPI Macaroon decoder, custom declarative verifiers, and optional `kingfisher-secret-scanner` bridge.
+  - `src/package_malware.py`: Hardened pure-Python archive sandbox (anti-zip-slip/zip-bomb) + GuardDog/Socket-style 3-signal correlated AST attack-chain malware engine + OSV `MAL-*` correlation.
+  - `src/structural_autofix.py`: LibCST Python structural codemods + transactional Tree-sitter byte-span patcher (SAFE vs UNSAFE), SLICEPATCH/CodeReduce minimal AST context slicer, and 4-gate deterministic shadow verification oracle (`max_attempts = 3` CRC recovery routing).
+- **Phase 3 — EU CRA Compliance, Provenance, License Policy, Upgrade Blast Radius, Fleet & De-Leaked Bench**:
+  - `src/compliance_v4.py`: Pure-Python SPDX 3.0.1 JSON-LD (`security_` prefixed Security Profile), OASIS CSAF 2.0 VEX, BSI TR-03183-2 v2.1.0 SHA-512 validator with separate unblended EU CRA / BSI / CISA 2026 verdicts, offline `.sigstore` / in-toto / SLSA v1.0 provenance policy verifier, deterministic SPDX license-expression AST evaluator + transitive copyleft witness paths, and `griffe`/`.d.ts`/`cargo-semver-checks` upgrade blast-radius estimation.
+  - `src/fleet_bench.py`: Zero-SaaS multi-repo governance store (`repo-guard fleet`, SQLite + optional DuckDB) and 5-tier de-leaked calibration harness (`repo-guard bench`, including semantic mutation invariance and temporal holdout enforcement).
