@@ -42,20 +42,22 @@ Analysis, Architecture & Compliance:
                                       [--html FILE] [--sbom FILE] [--sbom-format cyclonedx|spdx|spdx3]
                                       [--sbom-profile standard|eu-cra] [--vex FILE] [--csaf-vex FILE]
                                       [--exposure internet_facing|internal|library|isolated]
-  repo-guard quality|drift|arch|iac|ai-appsec|polyglot-taint|malware|value-stream [path] [--json]
-  repo-guard sbom|spdx3|vex|csaf-vex|verify-provenance|verify-secrets [path] [flags]
-  repo-guard ai-guard|audit-agent-env|taste|reflect|baseline [path]
+  repo-guard quality|drift|arch|iac|ai-appsec|polyglot-taint|datalog|malware|value-stream [path] [--json]
+  repo-guard sbom|spdx3|vex|csaf-vex|runtime-trace|verify-provenance|verify-secrets [path] [flags]
+  repo-guard symbols|jit-context|contracts|ai-guard|audit-agent-env|taste|reflect|baseline [path]
   repo-guard rule              add|list|remove      Manage promotable project-local custom rules
 
 Incremental Daemon, IDE LSP, Fleet, Bench & MCP:
   repo-guard serve             [workspace] [--project PATH] [--port 18766]  Live Workbench UI + HTTP MCP
-  repo-guard daemon            start|status|stop   Warm Salsa incremental query daemon (HTTP/UDS hooks)
-  repo-guard lsp               [--workspace PATH]  Unified stdio LSP 3.17 server (VS Code/Cursor/Zed/Neovim)
-  repo-guard mcp-serve         [workspace]         Native MCP JSON-RPC 2.0 stdio server (12 tools)
+  repo-guard daemon            [PATH]               Warm Salsa incremental query daemon (HTTP/UDS hooks)
+  repo-guard lsp               [PATH]               Unified stdio LSP 3.17 server (VS Code/Cursor/Zed/Neovim)
+  repo-guard mcp-serve         [workspace]          Native MCP JSON-RPC 2.0 stdio server (15 tools)
+  repo-guard mcp-proxy         --server-id ID -- CMD  Inline stdio MCP rug-pull & taint security proxy
   repo-guard install-mcp|install-hooks|install-plugin|mcp-pin|hook|doctor
   repo-guard update            [--feeds-only|--tools|--all] [--check-only] [--force] [--schedule daily|weekly] [--json]
   repo-guard fleet             ingest|query-pkg|summary|failing-gates|cra-readiness
   repo-guard bench             [--suite synthetic|cve-pairs|mutations|secrets|latency|all]
+  repo-guard --version                              Print installed repo-guard version
 
 Scaffolding & Readiness (pure Python, cross-platform):
   repo-guard new <name> [--lang py|ts|rs|go] | init | ci | sync | health | migrate
@@ -484,10 +486,25 @@ def _cmd_reflect(args: Sequence[str]) -> int:
 
 def _cmd_mcp_pin(rest: list[str]) -> int:
     """Pin MCP configs into `.repo-guard/mcp-lock.json` and report pinned server count."""
+    p = argparse.ArgumentParser(prog="repo-guard mcp-pin", description="Pin MCP configs into .repo-guard/mcp-lock.json.")
+    p.add_argument("path", nargs="?", default=".", help="Project root directory (default: .)")
+    parsed, rc = cli_scaffolding.parse_args(p, rest)
+    if rc is not None or parsed is None:
+        return int(rc or 0)
     import mcp_guard as _mg
-    out, count = _mg.write_mcp_lock(rest[0] if rest else ".")
+    out, count = _mg.write_mcp_lock(parsed.path)
     print(f"MCP lock written: {out} ({count} server(s) pinned)")
     return 0
+
+
+def _cmd_mcp_serve(rest: list[str]) -> int:
+    """Launch native MCP JSON-RPC 2.0 stdio server."""
+    p = argparse.ArgumentParser(prog="repo-guard mcp-serve", description="Start the native 15-tool MCP JSON-RPC 2.0 stdio server.")
+    p.add_argument("workspace", nargs="?", default=".", help="Workspace root directory (default: .)")
+    parsed, rc = cli_scaffolding.parse_args(p, rest)
+    if rc is not None or parsed is None:
+        return int(rc or 0)
+    return __import__("agent_runtime").run_mcp_stdio(parsed.workspace)
 
 
 def _dispatch_extended(cmd: str, rest: list[str]) -> int | None:
@@ -500,7 +517,7 @@ def _dispatch_extended(cmd: str, rest: list[str]) -> int | None:
         "hook": lambda a: __import__("agent_runtime").cmd_hook(a),
         "install-hooks": lambda a: __import__("agent_runtime").cmd_install_hooks(a),
         "install-mcp": lambda a: __import__("agent_runtime").cmd_install_mcp(a),
-        "mcp-serve": lambda a: __import__("agent_runtime").run_mcp_stdio(a[0] if a else "."),
+        "mcp-serve": _cmd_mcp_serve,
         "mcp-pin": _cmd_mcp_pin,
         "serve": lambda a: __import__("dashboard_server").cmd_serve(a),
         "workbench": lambda a: __import__("dashboard_server").cmd_serve(a),
@@ -519,6 +536,10 @@ def main() -> int:
     argv = sys.argv[1:]
     if not argv or argv[0] in ("-h", "--help", "help"):
         sys.stdout.write(USAGE)
+        return 0
+    if argv[0] in ("-V", "--version", "version"):
+        import sarif_reporter
+        print(f"repo-guard {sarif_reporter.get_tool_version()}")
         return 0
 
     cmd, rest = argv[0], argv[1:]

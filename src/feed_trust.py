@@ -3,18 +3,20 @@
 
 Protects `repo-guard update` against mirror compromise, downgrade/rollback attacks,
 freeze attacks, and tampered custom rule packs:
-  - Monotonic `version` watermarks persisted in `<cache_root>/feed-trust-state.json`.
-  - Anti-freeze `expires_at` UTC expiration validation.
-  - Canonical SHA-256 payload digest verification.
-  - Fail-closed Sigstore/DSSE cryptographic signature verification via `compliance_v4`
-    for third-party rule packs, with explicit `allow_unsigned=True` (`--allow-unsigned`)
-    opt-in for local development.
+  - Monotonic `version` watermarks persisted in `<cache_root>/feed-trust-state.json`
+    (failing closed on truncated/corrupt trust state rather than resetting to 0).
+  - Mandatory anti-freeze `expires_at` UTC expiration validation.
+  - Canonical SHA-256 envelope digest binding `schema_version`, `version`, `issued_at`,
+    `expires_at`, `provider_secrets`, and `universal_patterns`.
+  - Fail-closed Sigstore/DSSE cryptographic verification pinned to explicit signer
+    `cert_identity` and `cert_oidc_issuer`, with `--allow-unsigned` opt-in for local dev.
 """
 from __future__ import annotations
 
 import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -29,12 +31,22 @@ def trust_state_path() -> Path:
     return security_feeds.cache_root() / TRUST_STATE_FILENAME
 
 
+def _load_trust_state_strict() -> dict[str, Any]:
+    path = trust_state_path()
+    if not path.exists():
+        return {"state": {"schema_version": 1, "feeds": {}}, "error": ""}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        return {"state": {"schema_version": 1, "feeds": {}}, "error": f"Corrupt feed trust state ({path.name}): {exc}"}
+    if not isinstance(raw, dict) or not isinstance(raw.get("feeds"), dict):
+        return {"state": {"schema_version": 1, "feeds": {}}, "error": f"Invalid feed trust state schema in {path.name}"}
+    return {"state": {"schema_version": 1, "feeds": dict(raw["feeds"])}, "error": ""}
+
+
 def load_trust_state() -> dict[str, Any]:
     """Load persisted feed trust watermarks, returning an empty schema if absent."""
-    raw = security_feeds.read_json_file(trust_state_path())
-    if not isinstance(raw, dict) or not isinstance(raw.get("feeds"), dict):
-        return {"schema_version": 1, "feeds": {}}
-    return {"schema_version": 1, "feeds": dict(raw["feeds"])}
+    return dict(_load_trust_state_strict()["state"])
 
 
 def save_trust_state(state: dict[str, Any]) -> None:
@@ -48,8 +60,12 @@ def save_trust_state(state: dict[str, Any]) -> None:
 
 
 def canonical_rules_digest(pack: dict[str, Any]) -> str:
-    """Compute canonical SHA-256 hex digest over rule-pack pattern arrays."""
+    """Compute canonical SHA-256 digest binding TUF metadata + rule-pack pattern arrays."""
     body = {
+        "schema_version": pack.get("schema_version", 1),
+        "version": pack.get("version"),
+        "issued_at": pack.get("issued_at", ""),
+        "expires_at": pack.get("expires_at", ""),
         "provider_secrets": pack.get("provider_secrets") or [],
         "universal_patterns": pack.get("universal_patterns") or [],
     }
@@ -75,18 +91,17 @@ def _check_version_and_expiry(
 ) -> tuple[int, list[str]]:
     errors: list[str] = []
     raw_ver = pack.get("version")
-    version = 1 if raw_ver is None else (int(raw_ver) if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else -1)
+    version = int(raw_ver) if (isinstance(raw_ver, int) and not isinstance(raw_ver, bool)) else -1
     if version < 1:
-        errors.append("Invalid rule pack version: must be a positive integer")
+        errors.append("Invalid rule pack version: must be an explicit positive integer")
     elif version < pinned_version:
         errors.append(f"Rollback detected: rule pack version {version} < pinned version {pinned_version}")
 
-    if "expires_at" in pack:
-        exp_dt = _parse_utc(pack.get("expires_at"))
-        if exp_dt is None:
-            errors.append("Invalid expires_at timestamp in rule pack")
-        elif exp_dt < now_dt:
-            errors.append(f"Expired (freeze) rule pack: expires_at {pack.get('expires_at')} is in the past")
+    exp_dt = _parse_utc(pack.get("expires_at"))
+    if exp_dt is None:
+        errors.append("Missing or invalid expires_at timestamp in rule pack")
+    elif exp_dt < now_dt:
+        errors.append(f"Expired (freeze) rule pack: expires_at {pack.get('expires_at')} is in the past")
     return version, errors
 
 
@@ -105,6 +120,9 @@ def _check_digest_and_signature(
 
     bundle = pack.get("sigstore_bundle")
     if isinstance(bundle, dict):
+        if not (cert_identity and cert_oidc_issuer):
+            errors.append("Missing pinned cert_identity/cert_oidc_issuer for Sigstore verification")
+            return computed, False, errors
         res = compliance_v4.verify_provenance_dict(
             bundle,
             artifact_sha256=computed,
@@ -137,12 +155,15 @@ def verify_rule_pack_envelope(
     if not isinstance(pack, dict):
         return {"ok": False, "signed": False, "version": 0, "sha256": "", "errors": ["Rule pack payload must be a JSON object"]}
 
-    state = load_trust_state()
+    loaded = _load_trust_state_strict()
+    if loaded["error"]:
+        return {"ok": False, "signed": False, "version": 0, "sha256": "", "errors": [loaded["error"]]}
+    state = loaded["state"]
     prev = state["feeds"].get(feed_key) if isinstance(state["feeds"].get(feed_key), dict) else {}
     pinned_version = int(prev.get("version") or 0)
     now_dt = options.get("now") or datetime.datetime.now(datetime.timezone.utc)
-    cert_identity = str(options.get("cert_identity") or "")
-    cert_oidc_issuer = str(options.get("cert_oidc_issuer") or "")
+    cert_identity = str(options.get("cert_identity") or os.environ.get("REPO_GUARD_RULE_PACK_IDENTITY", "")).strip()
+    cert_oidc_issuer = str(options.get("cert_oidc_issuer") or os.environ.get("REPO_GUARD_RULE_PACK_ISSUER", "")).strip()
 
     version, ver_errors = _check_version_and_expiry(pack, pinned_version, now_dt)
     digest, signed, sig_errors = _check_digest_and_signature(

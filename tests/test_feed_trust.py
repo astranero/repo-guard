@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import datetime
-import hashlib
 import json
 import os
 import pathlib
@@ -22,6 +21,8 @@ import security_updater  # noqa: E402
 
 
 def _make_pack(version: int, expires_days: int = 30, *, signed: bool = False, tamper_digest: bool = False) -> dict:
+    import feed_trust
+
     now = datetime.datetime.now(datetime.timezone.utc)
     expires = (now + datetime.timedelta(days=expires_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     rules_payload = {
@@ -30,16 +31,15 @@ def _make_pack(version: int, expires_days: int = 30, *, signed: bool = False, ta
         ],
         "universal_patterns": [],
     }
-    canon = json.dumps(rules_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    digest = ("0" * 64) if tamper_digest else hashlib.sha256(canon).hexdigest()
     pack = {
         "schema_version": 1,
         "version": version,
         "issued_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "expires_at": expires,
-        "payload_sha256": digest,
         **rules_payload,
     }
+    digest = ("0" * 64) if tamper_digest else feed_trust.canonical_rules_digest(pack)
+    pack["payload_sha256"] = digest
     if signed:
         stmt = {
             "_type": "https://in-toto.io/Statement/v1",
@@ -109,10 +109,21 @@ class TestFeedTrustAndSignedRulePacks(unittest.TestCase):
                 pack = _make_pack(version=3, signed=True)
                 fake_ok = {"verified": True, "passed": True, "crypto_verified": True, "failures": []}
                 with mock.patch.object(compliance_v4, "verify_provenance_dict", return_value=fake_ok) as ver_mock:
-                    res = feed_trust.verify_rule_pack_envelope(pack, allow_unsigned=False, commit_watermark=True)
+                    res = feed_trust.verify_rule_pack_envelope(
+                        pack,
+                        allow_unsigned=False,
+                        commit_watermark=True,
+                        cert_identity="https://github.com/astranero/repo-guard/.github/workflows/release.yml@refs/heads/main",
+                        cert_oidc_issuer="https://token.actions.githubusercontent.com",
+                    )
                 self.assertTrue(res["ok"])
                 self.assertTrue(res["signed"])
                 self.assertTrue(ver_mock.call_args[1]["require_crypto"])
+
+                # Missing pinned identity/issuer MUST fail closed even with sigstore_bundle present!
+                no_pin = feed_trust.verify_rule_pack_envelope(pack, allow_unsigned=False)
+                self.assertFalse(no_pin["ok"])
+                self.assertTrue(any("cert_identity" in e for e in no_pin["errors"]))
 
     def test_refresh_rule_pack_and_updater_cli_wire_allow_unsigned_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

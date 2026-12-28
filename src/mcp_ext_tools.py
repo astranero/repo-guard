@@ -34,6 +34,14 @@ def _mcp_jit_context(args: dict[str, Any], default_root: Path) -> dict[str, Any]
     return {"slice": sl, "repomem": mem}
 
 
+def _safe_contract_file(root: Path, raw_path: Any) -> Path:
+    cand = Path(str(raw_path)).expanduser()
+    resolved = cand.resolve() if cand.is_absolute() else (root / cand).resolve()
+    if not resolved.is_relative_to(root):
+        raise PermissionError(f"Contract path outside workspace root is forbidden: {raw_path}")
+    return resolved
+
+
 def _mcp_contract_impact(args: dict[str, Any], default_root: Path) -> dict[str, Any]:
     """Run cross-repo contract & IfThisThenThat tandem-edit impact check for `rg_contract_impact`."""
     import json
@@ -43,18 +51,18 @@ def _mcp_contract_impact(args: dict[str, Any], default_root: Path) -> dict[str, 
     changed = [str(f) for f in (args.get("changed_files") or [])]
     out: dict[str, Any] = {"if_this_then_that": cg.check_if_this_then_that(root, changed)}
     if args.get("old_openapi") and args.get("new_openapi"):
-        old_s = json.loads(Path(str(args["old_openapi"])).read_text(encoding="utf-8"))
-        new_s = json.loads(Path(str(args["new_openapi"])).read_text(encoding="utf-8"))
+        old_s = cg.load_openapi_spec(_safe_contract_file(root, args["old_openapi"]))
+        new_s = cg.load_openapi_spec(_safe_contract_file(root, args["new_openapi"]))
         out["openapi"] = cg.diff_openapi_specs(old_s, new_s)
     if args.get("old_proto") and args.get("new_proto"):
         out["proto"] = cg.diff_proto_schemas(
-            Path(str(args["old_proto"])).read_text(encoding="utf-8"),
-            Path(str(args["new_proto"])).read_text(encoding="utf-8"),
+            _safe_contract_file(root, args["old_proto"]).read_text(encoding="utf-8"),
+            _safe_contract_file(root, args["new_proto"]).read_text(encoding="utf-8"),
         )
     if args.get("old_scip") and args.get("new_scip"):
         out["scip"] = cg.diff_scip_snapshots(
-            json.loads(Path(str(args["old_scip"])).read_text(encoding="utf-8")),
-            json.loads(Path(str(args["new_scip"])).read_text(encoding="utf-8")),
+            json.loads(_safe_contract_file(root, args["old_scip"]).read_text(encoding="utf-8")),
+            json.loads(_safe_contract_file(root, args["new_scip"]).read_text(encoding="utf-8")),
         )
     out["passed"] = all(bool(v.get("passed", True)) for v in out.values() if isinstance(v, dict))
     return out

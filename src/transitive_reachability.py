@@ -464,7 +464,7 @@ def _evaluate_vuln_target(vuln: dict[str, Any], ctx: dict[str, Any]) -> dict[str
     tier, reachable = _classify_vuln_tier(paths, dyn, nhits, target_pkg in prod_imports, bool(vuln_syms))
     import reachability_verdicts
 
-    entry = {"package": raw_name or target_pkg, "purl": str(vuln.get("purl", ctx["meta"].get(target_pkg, {}).get("purl", f"pkg:pypi/{target_pkg}"))), "id": str(vuln.get("id", "")), "tier": tier, "reachable": reachable, "has_symbols": bool(vuln_syms), "paths": paths[:10], "hop_chains": [" -> ".join(p) for p in paths[:10]], "candidate_packages": sorted(candidates), "dynamic_blockers": dyn[:10], "dynamic_blocker_count": len(dyn), "native_hits": nhits[:10], "uninspected_packages": uninsp, "test_roots_excluded": True}
+    entry = {"package": raw_name or target_pkg, "purl": str(vuln.get("purl", ctx["meta"].get(target_pkg, {}).get("purl", f"pkg:pypi/{target_pkg}"))), "id": str(vuln.get("id", "")), "tier": tier, "reachable": reachable, "has_symbols": bool(vuln_syms), "source_files_seen": int(ctx["first_party"].get("source_files_seen", 0)), "paths": paths[:10], "hop_chains": [" -> ".join(p) for p in paths[:10]], "candidate_packages": sorted(candidates), "dynamic_blockers": dyn[:10], "dynamic_blocker_count": len(dyn), "native_hits": nhits[:10], "uninspected_packages": uninsp, "test_roots_excluded": True}
     verdict_info = reachability_verdicts.classify_verdict(entry)
     entry["verdict"] = verdict_info["verdict"]
     entry["verdict_reason"] = verdict_info["reason"]

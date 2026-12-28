@@ -25,7 +25,7 @@ _EXCLUDE_DIRS = frozenset({".git", "__pycache__", ".venv", "venv", "env", "node_
 _SCAN_EXTS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs"})
 _ALL_KINDS = ("sqli", "cmdi", "xss", "ssrf", "path", "eval", "deser", "xxe")
 _SINK_META: dict[str, tuple[str, str, str]] = {
-    "sqli": ("CWE-89", "SQL injection via aliased/inter-procedural taint", "Use parameterized queries or bound parameters."),
+    "sqli": ("CWE-89", "SQL injection via aliased/inter-procedural taint", "Use parameterized queries."),
     "cmdi": ("CWE-78", "OS command injection via tainted dataflow", "Use argv list with shell=False or shlex.quote()."),
     "xss": ("CWE-79", "Cross-site scripting via untrusted template/HTML sink", "Escape output with html.escape() or DOMPurify."),
     "ssrf": ("CWE-918", "Server-Side Request Forgery via tainted URL", "Allowlist outbound hosts and schemes."),
@@ -57,6 +57,7 @@ SOUFFLE_RULES_DL = """// repo-guard Neuro-Symbolic Souffle Datalog IR (30 Horn-c
 .decl return_var(fn:symbol, var:symbol, line:number)
 .decl sink_call(fn:symbol, var:symbol, kind:symbol, cwe:symbol, line:number)
 .decl dead_guard(fn:symbol, line:number)
+.decl short_name(short:symbol, fn:symbol)
 
 .input func_def
 .input param_var
@@ -72,6 +73,7 @@ SOUFFLE_RULES_DL = """// repo-guard Neuro-Symbolic Souffle Datalog IR (30 Horn-c
 .input return_var
 .input sink_call
 .input dead_guard
+.input short_name
 
 .decl may_alias(fn:symbol, a:symbol, b:symbol)
 .decl sanitized(fn:symbol, var:symbol, kind:symbol)
@@ -81,12 +83,10 @@ SOUFFLE_RULES_DL = """// repo-guard Neuro-Symbolic Souffle Datalog IR (30 Horn-c
 .decl vuln_taint(fn:symbol, var:symbol, kind:symbol, cwe:symbol, line:number)
 .decl route_missing_auth(fn:symbol, target:symbol, line:number)
 
-// Rules 1-6: Alias closure & structural copy/field propagation
+// Rules 1-6: Alias closure & directional copy/field propagation
 may_alias(f, a, b) :- alias_edge(f, a, b, _).
 may_alias(f, b, a) :- may_alias(f, a, b).
 may_alias(f, a, c) :- may_alias(f, a, b), may_alias(f, b, c).
-may_alias(f, dst, src) :- assign_flow(f, dst, src, _).
-may_alias(f, dst, base) :- field_flow(f, dst, base, _).
 sanitized(f, dst, k) :- sanitizer_call(f, dst, k, _).
 
 // Rules 7-12: Sanitizer propagation across clean copies & type casts
@@ -102,28 +102,32 @@ taint_flow(f, v, k) :- taint_source(f, v, k, _), !sanitized(f, v, k).
 taint_flow(f, dst, k) :- assign_flow(f, dst, src, _), taint_flow(f, src, k), !sanitized(f, dst, k).
 taint_flow(f, a, k) :- may_alias(f, a, b), taint_flow(f, b, k), !sanitized(f, a, k).
 taint_flow(f, dst, k) :- field_flow(f, dst, base, _), taint_flow(f, base, k), !sanitized(f, dst, k).
-taint_flow(callee, pvar, k) :- call_edge(caller, callee, idx, avar, _), taint_flow(caller, avar, k), param_var(callee, idx, pvar), !sanitized(callee, pvar, k).
+taint_flow(callee, pvar, k) :- call_edge(caller, cname, idx, avar, _), short_name(cname, callee), taint_flow(caller, avar, k), param_var(callee, idx, pvar), !sanitized(callee, pvar, k).
 fn_returns_taint(f, k) :- return_var(f, v, _), taint_flow(f, v, k).
-taint_flow(caller, dst, k) :- call_result(caller, callee, dst, _), fn_returns_taint(callee, k), !sanitized(caller, dst, k).
-taint_flow(caller, dst, k) :- call_result(caller, callee, dst, _), call_edge(caller, callee, idx, avar, _), taint_flow(caller, avar, k), param_var(callee, idx, pvar), return_var(callee, pvar, _), !sanitized(caller, dst, k).
+taint_flow(caller, dst, k) :- call_result(caller, cname, dst, _), short_name(cname, callee), fn_returns_taint(callee, k), !sanitized(caller, dst, k).
+taint_flow(caller, dst, k) :- call_result(caller, cname, dst, _), short_name(cname, callee), call_edge(caller, cname, idx, avar, _), taint_flow(caller, avar, k), param_var(callee, idx, pvar), return_var(callee, pvar, _), !sanitized(caller, dst, k).
 
-// Rules 21-25: Authorization dominance & transitive auth helpers
-fn_has_auth(f) :- auth_check(f, _, _).
-fn_has_auth(caller) :- call_edge(caller, callee, _, _, _), fn_has_auth(callee).
-fn_has_auth(caller) :- call_result(caller, callee, _, _), fn_has_auth(callee).
+// Rules 21-25: Authorization dominance (excluding dead-code guards) & transitive auth helpers
+fn_has_auth(f) :- auth_check(f, _, line), !dead_guard(f, line).
+fn_has_auth(caller) :- call_edge(caller, cname, _, _, line), !dead_guard(caller, line), short_name(cname, callee), fn_has_auth(callee).
+fn_has_auth(caller) :- call_result(caller, cname, _, line), !dead_guard(caller, line), short_name(cname, callee), fn_has_auth(callee).
 route_missing_auth(f, target, line) :- func_def(f, _, _, _, 1), state_mutation(f, target, line), !fn_has_auth(f), !dead_guard(f, line).
 vuln_taint(f, v, k, cwe, line) :- sink_call(f, v, k, cwe, line), taint_flow(f, v, k), !sanitized(f, v, k), !dead_guard(f, line).
 
-// Rules 26-30: High-precision kind-specific vulnerability projections
+// Rules 24-30: High-precision kind-specific vulnerability projections
 .decl vuln_sqli(fn:symbol, var:symbol, line:number)
 .decl vuln_cmdi(fn:symbol, var:symbol, line:number)
+.decl vuln_xss(fn:symbol, var:symbol, line:number)
 .decl vuln_ssrf(fn:symbol, var:symbol, line:number)
 .decl vuln_path(fn:symbol, var:symbol, line:number)
+.decl vuln_eval(fn:symbol, var:symbol, line:number)
 .decl vuln_deser(fn:symbol, var:symbol, line:number)
 vuln_sqli(f, v, l) :- vuln_taint(f, v, "sqli", _, l).
 vuln_cmdi(f, v, l) :- vuln_taint(f, v, "cmdi", _, l).
+vuln_xss(f, v, l) :- vuln_taint(f, v, "xss", _, l).
 vuln_ssrf(f, v, l) :- vuln_taint(f, v, "ssrf", _, l).
 vuln_path(f, v, l) :- vuln_taint(f, v, "path", _, l).
+vuln_eval(f, v, l) :- vuln_taint(f, v, "eval", _, l).
 vuln_deser(f, v, l) :- vuln_taint(f, v, "deser", _, l).
 
 .output vuln_taint
@@ -194,46 +198,50 @@ def _record_py_call(fn_id: str, call: ast.Call, facts: DatalogFactBase, dst_var:
 
 
 def _has_shell_true_kw(call: ast.Call) -> bool:
-    return any(
-        kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
-        for kw in call.keywords
-    )
+    return any(kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in call.keywords)
 
+def _unwrap_await(node: ast.AST) -> ast.AST:
+    return node.value if isinstance(node, ast.Await) else node
+
+def _sink_arg_exprs(call: ast.Call) -> list[ast.AST]:
+    return [*call.args[:1], *(kw.value for kw in call.keywords if kw.arg in ("args", "cmd", "command", "sql", "query", "url", "file", "path"))]
 
 def _add_sink_vars(facts: DatalogFactBase, fn_id: str, arg: ast.AST, kind: str, line: int) -> None:
     cwe = _SINK_META[kind][0]
-    for var in _expr_names(arg):
-        facts.sink_call.append((fn_id, var, kind, cwe, line))
+    if _expr_is_py_source(arg):
+        syn = f"__inline_src_{line}"
+        facts.taint_source.append((fn_id, syn, kind, line))
+        facts.sink_call.append((fn_id, syn, kind, cwe, line))
+    facts.sink_call.extend((fn_id, var, kind, cwe, line) for var in _expr_names(arg))
 
-
-def _record_py_sink(
-    fn_id: str, call: ast.Call, dotted: str, leaf: str, line: int, facts: DatalogFactBase,
-) -> None:
-    if not call.args:
+def _record_py_sink(fn_id: str, call: ast.Call, dotted: str, leaf: str, line: int, facts: DatalogFactBase) -> None:
+    exprs = _sink_arg_exprs(call)
+    if not exprs:
         return
     if dotted in _PY_SINKS:
-        if dotted.startswith("subprocess.") and not _has_shell_true_kw(call):
-            return
-        _add_sink_vars(facts, fn_id, call.args[0], _PY_SINKS[dotted], line)
-    elif leaf in _PY_SQL_METHODS and _is_dynamic_sql(call.args[0]):
-        _add_sink_vars(facts, fn_id, call.args[0], "sqli", line)
+        if not (dotted.startswith("subprocess.") and not _has_shell_true_kw(call)):
+            for ex in exprs:
+                _add_sink_vars(facts, fn_id, ex, _PY_SINKS[dotted], line)
+    elif leaf in _PY_SQL_METHODS and _is_dynamic_sql(exprs[0]):
+        _add_sink_vars(facts, fn_id, exprs[0], "sqli", line)
     elif leaf in _PY_XSS_METHODS:
-        _add_sink_vars(facts, fn_id, call.args[0], "xss", line)
+        _add_sink_vars(facts, fn_id, exprs[0], "xss", line)
 
 
 def _record_py_assign_rhs(fn_id: str, dst: str, value: ast.AST, line: int, facts: DatalogFactBase) -> None:
-    if isinstance(value, ast.Name):
-        facts.assign_flow.append((fn_id, dst, value.id, line))
-        facts.alias_edge.append((fn_id, dst, value.id, line))
+    val = _unwrap_await(value)
+    if isinstance(val, ast.Name):
+        facts.assign_flow.append((fn_id, dst, val.id, line))
+        facts.alias_edge.append((fn_id, dst, val.id, line))
         return
-    if isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name):
-        facts.field_flow.append((fn_id, dst, value.value.id, line))
+    if isinstance(val, ast.Attribute) and isinstance(val.value, ast.Name):
+        facts.field_flow.append((fn_id, dst, val.value.id, line))
         return
     skip_root = ""
-    if isinstance(value, ast.Call):
-        _record_py_call(fn_id, value, facts, dst_var=dst)
-        skip_root = _dotted(value.func).split(".", 1)[0]
-    for var in _expr_names(value):
+    if isinstance(val, ast.Call):
+        _record_py_call(fn_id, val, facts, dst_var=dst)
+        skip_root = _dotted(val.func).split(".", 1)[0]
+    for var in _expr_names(val):
         if var != skip_root:
             facts.assign_flow.append((fn_id, dst, var, line))
 
@@ -241,25 +249,27 @@ def _record_py_assign_rhs(fn_id: str, dst: str, value: ast.AST, line: int, facts
 def _record_py_assign(fn_id: str, target: ast.AST, value: ast.AST, line: int, facts: DatalogFactBase) -> None:
     if not isinstance(target, ast.Name):
         return
-    dst = target.id
-    san_kinds = _py_sanitizer_kinds(value)
+    dst, val = target.id, _unwrap_await(value)
+    san_kinds = _py_sanitizer_kinds(val)
     if san_kinds:
         facts.sanitizer_call.extend((fn_id, dst, kind, line) for kind in san_kinds)
-        return
-    if _expr_is_py_source(value):
+        if set(san_kinds) >= set(_ALL_KINDS):
+            return
+    if _expr_is_py_source(val):
         facts.taint_source.extend((fn_id, dst, kind, line) for kind in _ALL_KINDS)
         return
-    _record_py_assign_rhs(fn_id, dst, value, line, facts)
+    _record_py_assign_rhs(fn_id, dst, val, line, facts)
 
+
+def _is_const_false_test(test: ast.AST) -> bool:
+    return (isinstance(test, ast.Constant) and test.value in (False, 0, None, "")) or (
+        isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, ast.Constant) and test.operand.value is True
+    )
 
 def _record_dead_guards(fn_id: str, fn_node: ast.AST, facts: DatalogFactBase) -> None:
     for node in ast.walk(fn_node):
-        if isinstance(node, ast.If) and isinstance(node.test, ast.Constant) and node.test.value is False:
-            for sub in ast.walk(node):
-                ln = getattr(sub, "lineno", 0)
-                if ln:
-                    facts.dead_guard.append((fn_id, int(ln)))
-
+        if isinstance(node, ast.If) and _is_const_false_test(node.test):
+            facts.dead_guard.extend((fn_id, int(ln)) for stmt in node.body for sub in ast.walk(stmt) if (ln := getattr(sub, "lineno", 0)))
 
 def _extract_python_facts(rel: str, source: str, facts: DatalogFactBase) -> None:
     try:
@@ -270,32 +280,26 @@ def _extract_python_facts(rel: str, source: str, facts: DatalogFactBase) -> None
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         fn_id = f"{rel}::{node.name}"
-        is_route = 1 if _is_route_fn(node) else 0
-        facts.func_def.append((fn_id, rel, int(node.lineno), "python", is_route))
+        facts.func_def.append((fn_id, rel, int(node.lineno), "python", int(_is_route_fn(node))))
         facts.func_meta[fn_id] = (rel, int(node.lineno), "python")
         facts.short_name_map.setdefault(node.name, []).append(fn_id)
-        for idx, arg in enumerate(node.args.args):
-            facts.param_var.append((fn_id, idx, arg.arg))
+        facts.param_var.extend((fn_id, idx, arg.arg) for idx, arg in enumerate(node.args.args))
         _record_dead_guards(fn_id, node, facts)
-        _walk_py_fn_body(fn_id, node, facts)
-
+        for stmt in ast.walk(node):
+            _visit_py_stmt(fn_id, stmt, facts)
 
 def _visit_py_stmt(fn_id: str, stmt: ast.AST, facts: DatalogFactBase) -> None:
     if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
         _record_py_assign(fn_id, stmt.targets[0], stmt.value, int(stmt.lineno), facts)
-    elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+    elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)) and stmt.value is not None:
         _record_py_assign(fn_id, stmt.target, stmt.value, int(stmt.lineno), facts)
     elif isinstance(stmt, ast.Return) and stmt.value is not None:
-        facts.return_var.extend((fn_id, v, int(stmt.lineno)) for v in _expr_names(stmt.value))
-        if isinstance(stmt.value, ast.Call):
-            _record_py_call(fn_id, stmt.value, facts)
-    elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-        _record_py_call(fn_id, stmt.value, facts)
-
-
-def _walk_py_fn_body(fn_id: str, fn_node: ast.AST, facts: DatalogFactBase) -> None:
-    for stmt in ast.walk(fn_node):
-        _visit_py_stmt(fn_id, stmt, facts)
+        val = _unwrap_await(stmt.value)
+        facts.return_var.extend((fn_id, v, int(stmt.lineno)) for v in _expr_names(val))
+        if isinstance(val, ast.Call):
+            _record_py_call(fn_id, val, facts)
+    elif isinstance(stmt, ast.Expr) and isinstance(val := _unwrap_await(stmt.value), ast.Call):
+        _record_py_call(fn_id, val, facts)
 
 
 _TS_ASSIGN_RE = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(.+?);?$")
@@ -407,50 +411,46 @@ def export_souffle_program(facts: DatalogFactBase, out_dir: Path | str) -> dict[
         rows = getattr(facts, name)
         _write_tsv(dest / f"{name}.facts", rows)
         counts[name] = len(rows)
+    sname_rows = [(short, fn_id) for short, fns in facts.short_name_map.items() for fn_id in fns]
+    _write_tsv(dest / "short_name.facts", sname_rows)
+    counts["short_name"] = len(sname_rows)
     return {"program_path": str(prog), "facts_dir": str(dest), "fact_counts": counts, "rule_count": RULE_COUNT}
 
 
 def _resolve_callees(name: str, facts: DatalogFactBase) -> list[str]:
-    if name in facts.func_meta:
-        return [name]
-    return facts.short_name_map.get(name, [])
-
+    return [name] if name in facts.func_meta else facts.short_name_map.get(name, [])
 
 def _build_alias_pairs(facts: DatalogFactBase) -> set[tuple[str, str, str]]:
-    aliases: set[tuple[str, str, str]] = set()
+    aliases = {(f, d, s) for f, d, s, _ in facts.assign_flow} | {(f, d, b) for f, d, b, _ in facts.field_flow}
     for f, a, b, _ in facts.alias_edge:
         aliases.update(((f, a, b), (f, b, a)))
-    aliases.update((f, d, s) for f, d, s, _ in facts.assign_flow)
-    aliases.update((f, d, b) for f, d, b, _ in facts.field_flow)
     return aliases
 
-
 def _step_sanitized(facts: DatalogFactBase, sanitized: set[tuple[str, str, str]]) -> set[tuple[str, str, str]]:
-    return {
-        (f, d, k) for f, d, s, _ in facts.assign_flow for k in _ALL_KINDS
-        if (f, s, k) in sanitized and (f, d, k) not in sanitized
-    }
+    return {(f, d, k) for f, d, s, _ in facts.assign_flow for k in _ALL_KINDS if (f, s, k) in sanitized and (f, d, k) not in sanitized}
 
-
-def _step_auth(facts: DatalogFactBase, has_auth: set[str]) -> set[str]:
+def _step_auth(facts: DatalogFactBase, has_auth: set[str], dead: set[tuple[str, int]]) -> set[str]:
     return {
-        caller for caller, callee, _, _, _ in facts.call_edge
-        if any(cid in has_auth for cid in _resolve_callees(callee, facts))
+        caller for caller, callee, _, _, ln in facts.call_edge
+        if (caller, ln) not in dead and any(cid in has_auth for cid in _resolve_callees(callee, facts))
     } - has_auth
 
+def _init_fixpoint(facts: DatalogFactBase, dead: set[tuple[str, int]]) -> tuple[set[tuple[str, str, str]], set[tuple[str, str, str]], set[str]]:
+    sanitized = {(f, v, k) for f, v, k, ln in facts.sanitizer_call if (f, ln) not in dead}
+    taint = {(f, v, k) for f, v, k, ln in facts.taint_source if (f, ln) not in dead and (f, v, k) not in sanitized}
+    has_auth = {f for f, _, ln in facts.auth_check if (f, ln) not in dead}
+    return taint, sanitized, has_auth
 
 def _propagate_fixpoint(facts: DatalogFactBase) -> tuple[set[tuple[str, str, str]], set[tuple[str, str, str]], set[str]]:
-    sanitized = {(f, v, k) for f, v, k, _ in facts.sanitizer_call}
-    taint = {(f, v, k) for f, v, k, _ in facts.taint_source if (f, v, k) not in sanitized}
-    aliases = _build_alias_pairs(facts)
-    param_map = {(f, idx): v for f, idx, v in facts.param_var}
-    has_auth = {f for f, _, _ in facts.auth_check}
+    dead = set(facts.dead_guard)
+    taint, sanitized, has_auth = _init_fixpoint(facts, dead)
+    aliases, param_map = _build_alias_pairs(facts), {(f, idx): v for f, idx, v in facts.param_var}
     for _ in range(10):
         new_san = _step_sanitized(facts, sanitized)
         sanitized |= new_san
         new_taint = _step_taint_relations(facts, taint, sanitized, aliases, param_map) - taint
         taint |= new_taint
-        new_auth = _step_auth(facts, has_auth)
+        new_auth = _step_auth(facts, has_auth, dead)
         has_auth |= new_auth
         if not (new_san or new_taint or new_auth):
             break

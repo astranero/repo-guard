@@ -9,6 +9,7 @@ commits (preventing sparse-history localization regression).
 from __future__ import annotations
 
 import ast
+import contextlib
 import math
 import re
 import sqlite3
@@ -83,13 +84,56 @@ def _import_lines_for_vars(tree: ast.Module, needed_vars: set[str]) -> set[int]:
     return out
 
 
+_COMPOUND_STMTS = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)
+
+
+def _header_defs_uses(stmt: ast.AST) -> tuple[set[str], set[str]]:
+    defs, uses = set(), set()
+    for field in ("test", "iter", "target", "items"):
+        sub = getattr(stmt, field, None)
+        if isinstance(sub, ast.AST):
+            d, u = _stmt_defs_uses(sub)
+            defs |= d
+            uses |= u
+        elif isinstance(sub, list):
+            for item in sub:
+                if isinstance(item, ast.AST):
+                    d, u = _stmt_defs_uses(item)
+                    defs |= d
+                    uses |= u
+    return defs, uses
+
+
+def _flatten_compound(stmt: ast.stmt, lo: int) -> list[tuple[int, int, set[str], set[str]]]:
+    hd, hu = _header_defs_uses(stmt)
+    out: list[tuple[int, int, set[str], set[str]]] = [(lo, lo, hd, hu)]
+    for attr in ("body", "orelse", "finalbody"):
+        if sub_body := getattr(stmt, attr, None):
+            out.extend(_flatten_stmts(sub_body))
+    for handler in getattr(stmt, "handlers", ()) or ():
+        hlo = int(getattr(handler, "lineno", lo))
+        hdefs = {handler.name} if getattr(handler, "name", None) else set()
+        out.append((hlo, hlo, hdefs, set()))
+        out.extend(_flatten_stmts(handler.body))
+    return out
+
+
+def _flatten_stmts(body: list[ast.stmt]) -> list[tuple[int, int, set[str], set[str]]]:
+    out: list[tuple[int, int, set[str], set[str]]] = []
+    for s in body:
+        lo = int(getattr(s, "lineno", 0))
+        hi = int(getattr(s, "end_lineno", lo))
+        if isinstance(s, _COMPOUND_STMTS):
+            out.extend(_flatten_compound(s, lo))
+        else:
+            out.append((lo, hi, *_stmt_defs_uses(s)))
+    return out
+
+
 def _collect_py_slice_lines(
     tree: ast.Module, fn: ast.FunctionDef | ast.AsyncFunctionDef, target_line: int, target_var: str,
 ) -> set[int]:
-    stmt_info = [
-        (int(getattr(s, "lineno", 0)), int(getattr(s, "end_lineno", getattr(s, "lineno", 0))), *_stmt_defs_uses(s))
-        for s in fn.body
-    ]
+    stmt_info = _flatten_stmts(fn.body)
     target_idx, kept_lines, needed_vars = _find_target_stmt_idx(stmt_info, target_line)
     kept_lines.add(int(fn.lineno))
     if target_var:
@@ -219,7 +263,7 @@ def _parse_git_episodes(root: Path, max_commits: int = 300) -> list[tuple[str, s
 def _ensure_repomem_db(root: Path, head_sha: str, max_commits: int = 300) -> Path:
     db_path = root / ".repo-guard" / "repomem.sqlite"
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(str(db_path)) as conn:
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
         conn.execute("CREATE TABLE IF NOT EXISTS episodes (sha TEXT, msg TEXT, file TEXT)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_ep_file ON episodes(file)")
@@ -266,7 +310,7 @@ def query_repomem(
     q_tokens = _tokenize_query(query)
     scores: Counter[str] = Counter()
     recent_msgs: dict[str, list[str]] = {}
-    with sqlite3.connect(str(db_path)) as conn:
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
         for msg, fpath in conn.execute("SELECT msg, file FROM episodes"):
             tokens = _tokenize_query(f"{msg} {fpath}")
             overlap = len(q_tokens & tokens)

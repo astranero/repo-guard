@@ -73,8 +73,6 @@ def _index_finding_cwes(findings: list[dict[str, Any]]) -> dict[str, set[str]]:
                     cwes.add(norm)
         elif norm := _norm_cwe(raw_cwe):
             cwes.add(norm)
-        else:
-            cwes.add("ANY")
     return by_test
 
 
@@ -93,7 +91,7 @@ def score_owasp_findings(
 
     for case in cases:
         hit_cwes = by_test.get(case["test_name"], set())
-        matched = (case["cwe"] in hit_cwes) or ("ANY" in hit_cwes)
+        matched = bool(case["cwe"]) and (case["cwe"] in hit_cwes)
         bucket = by_cwe.setdefault(case["cwe"], {"tp": 0, "fp": 0, "fn": 0, "tn": 0})
         if case["is_vuln"]:
             if matched:
@@ -141,10 +139,40 @@ def ensure_owasp_corpus(corpus_dir: Path) -> Path:
     return corpus_dir
 
 
+def _scan_owasp_file(fpath: Path, corpus_dir: Path) -> list[dict[str, Any]]:
+    """Run repo-guard's offline Java security scanners on one OWASP Benchmark test file."""
+    import security_rules
+    import slop_security
+    import ts_engine
+
+    source = fpath.read_text(encoding="utf-8", errors="replace")
+    rel = str(fpath.relative_to(corpus_dir))
+    lang = ts_engine.language_for_ext(fpath.suffix)
+    ranges_list, parsed_ts = slop_security.comment_byte_ranges(source, lang)
+    ranges = ranges_list if parsed_ts else None
+
+    raw_hits: list[Any] = []
+    if lang:
+        slop_security.scan_ts_dangerous_calls(source, lang, rel, raw_hits)
+    raw_hits.extend(security_rules.scan_universal_security_patterns(source, rel, comment_ranges=ranges))
+
+    out: list[dict[str, Any]] = []
+    for item in raw_hits:
+        d = item.to_dict() if hasattr(item, "to_dict") else dict(item)
+        enriched = security_rules.enrich_finding(d)
+        if enriched.get("cwe"):
+            out.append({
+                "file": str(fpath),
+                "cwe": enriched["cwe"],
+                "category": enriched.get("category", "security"),
+                "severity": enriched.get("severity", "medium"),
+            })
+    return out
+
+
 def run_benchmark(corpus_dir: Path, *, limit: int = 0, include_sast: bool = False) -> dict[str, Any]:
     """Execute repo-guard static analysis over OWASP Benchmark v1.2 and return scorecard."""
     import security_bridge
-    import slop_detector
 
     csv_path = corpus_dir / "expectedresults-1.2.csv"
     cases = load_expected_results(csv_path, limit=limit)
@@ -154,13 +182,7 @@ def run_benchmark(corpus_dir: Path, *, limit: int = 0, include_sast: bool = Fals
     t0 = time.perf_counter()
     findings: list[dict[str, Any]] = []
     for fpath in target_files:
-        for item in slop_detector.analyze_file(fpath, corpus_dir).findings:
-            findings.append({
-                "file": str(fpath),
-                "cwe": getattr(item, "cwe", ""),
-                "category": getattr(item, "category", ""),
-                "severity": getattr(item, "severity", ""),
-            })
+        findings.extend(_scan_owasp_file(fpath, corpus_dir))
     if include_sast and security_bridge.available() and target_files:
         for hit in security_bridge.run_sast_engine([str(p) for p in target_files], root=corpus_dir, timeout=180):
             findings.append(hit.to_dict())

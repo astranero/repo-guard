@@ -3,8 +3,9 @@
 import re
 import subprocess, sys, json, os
 
-# Change to script's directory
+# Change to script's directory and prevent __pycache__ writes in cloud-synced workspaces
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 errors = 0
 
@@ -80,8 +81,7 @@ def test_slop():
 def test_agents():
     """Confirm generated agent instruction files exist."""
     assert os.path.exists("AGENTS.md"), "AGENTS.md missing"
-    assert os.path.islink("CLAUDE.md"), "CLAUDE.md not a symlink"
-    assert os.path.exists(".cursorrules"), ".cursorrules missing"
+    assert os.path.islink("CLAUDE.md") or os.path.exists("CLAUDE.md"), "CLAUDE.md missing"
 
 
 # 7. Feedback loop

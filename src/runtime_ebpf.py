@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Any
 
 _SITE_PKG_RE = re.compile(r"(?:site-packages|dist-packages)/([A-Za-z0-9_.-]+)")
-_NODE_MOD_RE = re.compile(r"node_modules/(?:(@[^/]+/[^/]+)|([^/]+))")
+_DIST_VER_RE = re.compile(r"-\d+(?:\.[A-Za-z0-9_.+-]*)?$")
+_NODE_MOD_RE = re.compile(r"(?:^|/)node_modules/(?!\.pnpm/)(?:(@[^/]+/[^/]+)|([^/.][^/]*))")
 _SO_LIB_RE = re.compile(r"/lib([A-Za-z0-9_+-]+)\.so(?:\.\d+)*$")
 
 
@@ -60,19 +61,44 @@ def _falco_and_generic_paths(event: dict[str, Any]) -> list[str]:
     return paths
 
 
+def _container_paths(container: Any) -> list[str]:
+    if not isinstance(container, dict):
+        return []
+    return [
+        str(entry["path"])
+        for section in ("opens", "execs")
+        for entry in (container.get(section) or ())
+        if isinstance(entry, dict) and entry.get("path")
+    ]
+
+
+def _kubescape_paths(event: dict[str, Any]) -> list[str]:
+    spec = event.get("spec")
+    if not isinstance(spec, dict):
+        return []
+    return [p for c in (spec.get("containers") or ()) for p in _container_paths(c)]
+
+
 def _extract_paths_from_event(event: Any) -> list[str]:
     if not isinstance(event, dict):
         return []
-    return _tetragon_paths(event) + _falco_and_generic_paths(event)
+    return _tetragon_paths(event) + _falco_and_generic_paths(event) + _kubescape_paths(event)
 
 
 def _extract_packages_from_path(raw_path: str) -> set[str]:
     found: set[str] = set()
     if sm := _SITE_PKG_RE.search(raw_path):
-        pkg = sm.group(1).split(".dist-info")[0].split(".egg-info")[0]
-        found.add(_norm_pkg(pkg))
-    if nm := _NODE_MOD_RE.search(raw_path):
-        found.add(_norm_pkg(nm.group(1) or nm.group(2)))
+        raw_seg = sm.group(1)
+        if raw_seg.endswith((".dist-info", ".egg-info")):
+            raw_seg = _DIST_VER_RE.sub("", raw_seg.rsplit(".", 1)[0])
+        elif raw_seg.endswith(".py"):
+            raw_seg = raw_seg[:-3]
+        if raw_seg:
+            found.add(_norm_pkg(raw_seg))
+    node_matches = list(_NODE_MOD_RE.finditer(raw_path))
+    if node_matches:
+        last_nm = node_matches[-1]
+        found.add(_norm_pkg(last_nm.group(1) or last_nm.group(2)))
     if lm := _SO_LIB_RE.search(raw_path):
         found.add(_norm_pkg(lm.group(1)))
     return found
@@ -84,12 +110,15 @@ def _sbom_component_names(sbom_doc: dict[str, Any]) -> list[str]:
 
 
 def _load_json_events(raw: str) -> list[Any]:
-    if raw.startswith("["):
+    if raw.startswith("[") or raw.startswith("{"):
         try:
             loaded = json.loads(raw)
-            return loaded if isinstance(loaded, list) else []
+            if isinstance(loaded, list):
+                return loaded
+            if isinstance(loaded, dict):
+                return [loaded]
         except ValueError:
-            return []
+            pass
     events: list[Any] = []
     for ln in raw.splitlines():
         stripped = ln.strip()

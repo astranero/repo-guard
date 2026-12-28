@@ -25,7 +25,7 @@ except ImportError:
     _NATIVE = None
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{16,}")
-_BIDI_RANGE = set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A)) | {0x200E, 0x200F}
+_BIDI_RANGE = set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A)) | {0x061C, 0x200E, 0x200F}
 _ZERO_WIDTH = {0x200B, 0x200C, 0x200D, 0xFEFF}
 
 
@@ -42,7 +42,7 @@ def backend_info() -> dict[str, Any]:
 def _classify_cp(cp: int) -> str | None:
     if cp in _BIDI_RANGE:
         return "trojan_bidi"
-    if 0xE0000 <= cp <= 0xE007F:
+    if (0xE0000 <= cp <= 0xE007F) or (0xE0100 <= cp <= 0xE01EF):
         return "invisible_tag"
     if cp in _ZERO_WIDTH:
         return "zero_width"
@@ -58,7 +58,7 @@ def scan_unicode_hazards(text: str) -> list[dict[str, Any]]:
     for line_no, line in enumerate(text.splitlines(), start=1):
         for ch in line:
             cp = ord(ch)
-            if cp < 0x200B:
+            if cp < 0x061C:
                 continue
             kind = _classify_cp(cp)
             if kind is not None:
@@ -102,8 +102,11 @@ def batch_content_hashes(paths: list[str | Path]) -> dict[str, str]:
     out: dict[str, str] = {}
     for sp in str_paths:
         p = Path(sp)
-        if p.is_file():
-            out[sp] = hashlib.sha256(p.read_bytes()).hexdigest()
+        try:
+            if p.is_file():
+                out[sp] = hashlib.sha256(p.read_bytes()).hexdigest()
+        except OSError:
+            continue
     return out
 
 
@@ -111,18 +114,18 @@ _SPECIAL_COMMENT_RE = re.compile(r"#.*\b(?:TODO|FIXME|HACK|XXX|noqa|type:\s*igno
 
 
 def python_structural_fingerprint(source: str) -> str | None:
-    """Return a fast AST + Unicode + directive-comment fingerprint for LSP early-cutoff."""
+    """Return a fast line-preserving AST + Unicode + directive-comment fingerprint for LSP early-cutoff."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return None
     h = hashlib.sha256()
-    h.update(ast.dump(tree, include_attributes=False).encode("utf-8"))
+    h.update(ast.dump(tree, include_attributes=True).encode("utf-8"))
     for haz in scan_unicode_hazards(source):
         h.update(f"|{haz['line']}:{haz['codepoint']}".encode("ascii"))
-    for ln in source.splitlines():
+    for idx, ln in enumerate(source.splitlines(), start=1):
         if "#" in ln and _SPECIAL_COMMENT_RE.search(ln):
-            h.update(b"\n" + ln.strip().encode("utf-8", errors="replace"))
+            h.update(f"\n{idx}:{ln.strip()}".encode("utf-8", errors="replace"))
     return h.hexdigest()
 
 

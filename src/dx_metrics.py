@@ -21,7 +21,7 @@ def _pair(name: str, speed: dict[str, Any], counterweight: dict[str, Any], balan
 
 
 def _count_blocking_security(findings: list[dict[str, Any]]) -> int:
-    sec_cats = {"security", "ai_guard", "ai_appsec", "iac", "malware", "supply_chain"}
+    sec_cats = {"security", "ai_guard", "ai_appsec", "iac", "malware", "supply_chain", "dependency"}
     return sum(
         1 for f in findings
         if str(f.get("severity", "")).lower() in ("critical", "high")
@@ -35,6 +35,8 @@ def _extract_metrics(
 ) -> dict[str, Any]:
     commits = int(dora.get("commits_analyzed", 0))
     oversized = int(dora.get("oversized_commits_gt400", 0))
+    ai_block = dora.get("ai_vs_human") if isinstance(dora.get("ai_vs_human"), dict) else {}
+    raw_ai_share = ai_block.get("ai_share_pct", dora.get("ai_commit_share_pct", 0.0))
     return {
         "commits": commits,
         "rework": float(dora.get("rework_rate_pct", 0.0)),
@@ -42,13 +44,21 @@ def _extract_metrics(
         "med_loc": float(dora.get("median_batch_loc", 0.0)),
         "p90_loc": float(dora.get("p90_batch_loc", 0.0)),
         "oversized_pct": round((oversized / max(1, commits)) * 100.0, 1) if commits else 0.0,
-        "ai_share": float(dora.get("ai_commit_share_pct", 0.0)),
+        "ai_share": float(raw_ai_share or 0.0),
         "test_score": float(test_integrity.get("score", 100.0)),
         "sec_blockers": _count_blocking_security(findings),
         "cap_score": float(capabilities.get("score", 100.0)),
         "fric_level": str(friction.get("level", "low")),
         "noisy_rules": int(friction.get("noisy_rule_count", 0)),
     }
+
+
+def _is_goodhart_trap(m: dict[str, Any], flags: dict[str, bool], alerts: list[str]) -> bool:
+    if not alerts:
+        return False
+    velocity_imbalanced = not (flags["speed"] and flags["quality"] and flags["batch"])
+    high_ai_friction = m["commits"] >= 10 and m["ai_share"] >= 30.0 and not flags["devex"]
+    return velocity_imbalanced or high_ai_friction
 
 
 def _build_pairs_and_alerts(m: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str], bool]:
@@ -71,8 +81,7 @@ def _build_pairs_and_alerts(m: dict[str, Any]) -> tuple[list[dict[str, Any]], li
         (not flags["devex"], f"Guardrail friction elevated ({m['fric_level']}; {m['noisy_rules']} noisy rule(s); capabilities {m['cap_score']:.0f}%)."),
     )
     alerts = [msg for cond, msg in alert_specs if cond]
-    goodhart = bool(alerts) and (m["ai_share"] >= 30.0 or m["commits"] >= 10 or not (flags["speed"] and flags["quality"]))
-    return pairs, alerts, goodhart
+    return pairs, alerts, _is_goodhart_trap(m, flags, alerts)
 
 
 def evaluate_oppositional_dx(

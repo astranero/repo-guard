@@ -86,7 +86,7 @@ def default_sast_config(config: str | None = None) -> str:
     if env_cfg:
         return env_cfg
     local_dir = security_feeds.cache_root() / "feeds" / "sast-rules"
-    if local_dir.is_dir() and any(local_dir.glob("*.y*ml")):
+    if local_dir.is_dir() and any(local_dir.rglob("*.y*ml")):
         return str(local_dir)
     return config or "auto"
 
@@ -327,7 +327,7 @@ def run_sast_engine(
     cfg = default_sast_config(config)
     use_intra = _should_use_intrafile(engine)
     stdout, rc = _exec_sast_json(_build_sast_cmd(engine, exe, cfg, target_paths, intrafile=use_intra), engine, timeout)
-    if use_intra and rc not in (0, 1) and not stdout.strip():
+    if use_intra and rc not in (-1, 0, 1) and not stdout.strip():
         stdout, _ = _exec_sast_json(_build_sast_cmd(engine, exe, cfg, target_paths, intrafile=False), engine, timeout)
     return _parse_sast_stdout(stdout, engine)
 

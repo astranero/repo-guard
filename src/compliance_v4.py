@@ -47,18 +47,30 @@ def _verified_not_affected(vuln: dict[str, Any]) -> bool:
         return False
     proof, reach = str(vuln.get("reachability_proof", "")).lower(), str(vuln.get("reachability", "")).lower()
     return bool(vuln.get("explicit_attestation") or vuln.get("attested") or ((vuln.get("reachability_tier") == 3 or proof.startswith("tier3")) and vuln.get("reachability_verified", True) is True and ("unreachable" in reach or "unreachable" in proof)))
+def _explicit_not_affected_ok(vuln: dict[str, Any]) -> bool:
+    return (
+        bool(vuln.get("explicit_attestation") or vuln.get("attested"))
+        and not vuln.get("kev")
+        and not vuln.get("native_hits")
+        and not int(vuln.get("dynamic_blocker_count") or 0)
+    )
+def _not_affected_tuple(vuln: dict[str, Any], name: str, ver: str) -> tuple[str, str, str, str]:
+    import reachability_verdicts
+    if not (_explicit_not_affected_ok(vuln) or (_verified_not_affected(vuln) and reachability_verdicts.allows_auto_vex_not_affected(vuln))):
+        return "under_investigation", "", "", ""
+    raw_j = str(vuln.get("justification", "")).strip()
+    just = raw_j if raw_j in CISA_TO_SPDX3_JUSTIFICATION else SPDX3_TO_CISA_JUSTIFICATION.get(raw_j, "vulnerable_code_not_in_execute_path")
+    return "not_affected", just, _first(vuln, ("impact_statement",), f"Verified non-exploitable in {name}@{ver} ({just})."), ""
 def _vex_disposition(vuln: dict[str, Any]) -> tuple[str, str, str, str]:
-    status, reach = str(vuln.get("status", "")).lower().strip(), str(vuln.get("reachability", "")).lower()
+    import reachability_verdicts
+    status = str(vuln.get("status", "")).lower().strip()
+    verdict = reachability_verdicts.verdict_from_vuln(vuln)
     name, ver = _first(vuln, ("name",), "component"), _first(vuln, ("version",), "0")
     if status == "fixed":
         return "fixed", "", "", ""
-    if status in ("not_affected", "known_not_affected") or "unreachable" in reach:
-        if not _verified_not_affected(vuln):
-            return "under_investigation", "", "", ""
-        raw_j = str(vuln.get("justification", "")).strip()
-        just = raw_j if raw_j in CISA_TO_SPDX3_JUSTIFICATION else SPDX3_TO_CISA_JUSTIFICATION.get(raw_j, "vulnerable_code_not_in_execute_path")
-        return "not_affected", just, _first(vuln, ("impact_statement",), f"Verified non-exploitable in {name}@{ver} ({just})."), ""
-    if status in ("affected", "known_affected") or "reachable" in reach:
+    if status in ("not_affected", "known_not_affected") or verdict == reachability_verdicts.VERDICT_UNREACHABLE:
+        return _not_affected_tuple(vuln, name, ver)
+    if status in ("affected", "known_affected") or verdict == reachability_verdicts.VERDICT_REACHABLE:
         fix = str(vuln.get("fixed_version", ""))
         return "affected", "", "", _first(vuln, ("action_statement",), f"Upgrade {name} to {fix} or later." if fix else f"Mitigate vulnerability in {name}@{ver}.")
     return "under_investigation", "", "", ""
@@ -273,12 +285,15 @@ def _norm_repo(url: str) -> str:
 class _SigstoreCheck:
     ok: bool
     note: str
-def _try_sigstore(bundle_dict: dict[str, Any], identity: str, issuer: str) -> _SigstoreCheck:
+def _try_sigstore(bundle_dict: dict[str, Any], identity: str, issuer: str, *, require_crypto: bool = True) -> _SigstoreCheck:
+    if not require_crypto:
+        return _SigstoreCheck(False, "offline_policy_only: skipped live Sigstore network check.")
+    if not (identity and issuer):
+        return _SigstoreCheck(False, "missing_sigstore_identity_or_issuer_policy: cert_identity and cert_oidc_issuer are required when require_crypto=True.")
     try:
         from sigstore.models import Bundle  # type: ignore[import-not-found]
         from sigstore.verify import Verifier, policy  # type: ignore[import-not-found]
-        pol = policy.Identity(identity=identity, issuer=issuer) if (identity and issuer) else policy.UnsafeNoOp()
-        Verifier.production().verify_dsse(Bundle.from_json(json.dumps(bundle_dict)), pol)
+        Verifier.production().verify_dsse(Bundle.from_json(json.dumps(bundle_dict)), policy.Identity(identity=identity, issuer=issuer))
         return _SigstoreCheck(True, "Cryptographic ECDSA/Fulcio/Rekor verification succeeded via sigstore.")
     except ImportError:
         return _SigstoreCheck(False, f"sigstore not installed{' (cosign binary present)' if shutil.which('cosign') else ''}; ran offline SLSA/in-toto policy verification only.")
@@ -317,8 +332,8 @@ def verify_provenance_dict(doc: dict[str, Any], **options: Any) -> dict[str, Any
     stmt, has_ts, failures = _parse_bundle_envelope(doc)
     subjects, (repos, commits), (ident, issuer) = list(stmt.get("subject") or ()), _slsa_coords(stmt.get("predicate") or {}), _cert_claims(doc.get("verificationMaterial") or {})
     failures.extend(_check_policy_claims(subjects, repos, commits, (ident, issuer), exp))
-    sig_res = _try_sigstore(doc, exp["ident"], exp["issuer"])
-    if not sig_res.ok and (require_crypto or "not installed" not in sig_res.note):
+    sig_res = _try_sigstore(doc, exp["ident"], exp["issuer"], require_crypto=require_crypto)
+    if require_crypto and not sig_res.ok:
         failures.append(sig_res.note)
     ok = not failures
     return {"verified": ok, "passed": ok, "policy_passed": ok, "crypto_verified": sig_res.ok, "verification_mode": "cryptographic" if sig_res.ok else "offline_policy_only", "predicate_type": str(stmt.get("predicateType", "")), "subjects": subjects, "source_repos": repos, "commits": commits, "cert_identity": ident, "cert_oidc_issuer": issuer, "has_rekor_or_timestamp": has_ts, "failures": failures, "notes": [sig_res.note]}

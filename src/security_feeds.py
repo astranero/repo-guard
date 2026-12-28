@@ -79,13 +79,16 @@ def feeds_dir() -> Path:
 
 
 def atomic_write_json(path: Path, payload: Any) -> str:
-    """Atomically write JSON to `path` (`0o600`) via temp file + `os.replace`, returning SHA-256."""
+    """Atomically write JSON to `path` (`0o600`) via unpredictable mkstemp + `os.replace`."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.is_symlink():
+        raise OSError(f"Refusing to overwrite symlinked feed target: {path}")
     raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
     digest = hashlib.sha256(raw).hexdigest()
-    tmp_path = path.parent / f".tmp-{os.getpid()}-{threading.get_ident()}-{path.name}"
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-rg-", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
     try:
+        os.chmod(tmp_path, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(raw)
             handle.flush()
@@ -415,7 +418,7 @@ def refresh_rule_pack(*, url: str = "", allow_unsigned: bool = False) -> dict[st
     builtin_count = len(security_rule_catalog.PROVIDER_SECRET_PATTERNS) + len(security_rule_catalog.UNIVERSAL_SECURITY_PATTERNS)
     raw = https_get_json(target_url) if target_url else read_json_file(pack_path)
     if target_url:
-        trust = feed_trust.verify_rule_pack_envelope(raw, allow_unsigned=allow_unsigned, commit_watermark=True)
+        trust = feed_trust.verify_rule_pack_envelope(raw, allow_unsigned=allow_unsigned, commit_watermark=False)
         if not trust["ok"]:
             return {"status": "error", "error": "; ".join(trust["errors"])}
     validated = validate_rule_pack(raw) if raw is not None else {"valid": not target_url, "provider_secrets": [], "universal_patterns": [], "rejected": []}
@@ -429,6 +432,8 @@ def refresh_rule_pack(*, url: str = "", allow_unsigned: bool = False) -> dict[st
         "universal_patterns": validated["universal_patterns"],
     }
     digest = atomic_write_json(pack_path, doc)
+    if target_url:
+        feed_trust.verify_rule_pack_envelope(raw, allow_unsigned=allow_unsigned, commit_watermark=True)
     extra = len(doc["provider_secrets"]) + len(doc["universal_patterns"])
     return {"status": "ok", "rules": builtin_count + extra, "extra_rules": extra, "rejected": len(validated.get("rejected") or ()), "sha256": digest, "updated_at": now_iso}
 

@@ -4,8 +4,10 @@ v4_cli — CLI command adapters for repo-guard v4.0 engines.
 
 Keeps `ai_repo_cli.py` concise while exposing every v4.0 subsystem (`daemon`,
 `lsp`, `fleet`, `bench`, `iac`, `arch`, `ai-appsec`, `polyglot-taint`,
+`datalog`, `symbols`, `jit-context`, `contracts`, `runtime-trace`,
 `audit-agent-env`, `verify-provenance`, `spdx3`, `csaf-vex`, `malware`,
-`verify-secrets`) with consistent `--json` and exit-code semantics.
+`verify-secrets`, `value-stream`, `mcp-proxy`, `update`, `install-plugin`)
+with consistent `--json` and exit-code semantics.
 """
 from __future__ import annotations
 
@@ -246,7 +248,8 @@ def _cmd_verify_secrets(argv: list[str]) -> int:
     import os
     raw = os.environ.get(args.token_env, "")
     buf = secret_verifier.SecretBuffer(raw)
-    res = secret_verifier.verify_secret(args.provider, buf, allow_network=args.verify)
+    verifier = secret_verifier.SecretVerifier(allow_network=args.verify)
+    res = verifier.verify(args.provider, buf)
     _emit_json_or_summary(res, args.as_json, f"Secret verification ({args.provider}): {res.get('status')}")
     return 1 if res.get("status") == "verified_active" else 0
 
@@ -370,12 +373,17 @@ def _cmd_runtime_trace(argv: list[str]) -> int:
 
     p = argparse.ArgumentParser(prog="repo-guard runtime-trace")
     p.add_argument("--sbom", required=True, help="Path to CycloneDX/SPDX SBOM JSON")
-    p.add_argument("--trace", action="append", required=True, help="Path to Tetragon/Falco/Kubescape JSONL trace")
+    p.add_argument("--trace", action="append", required=True, help="Path to Tetragon/Falco/Kubescape JSON/JSONL trace")
+    p.add_argument("--vulns", default=None, help="Optional JSON file of vulnerabilities (list or {vulnerabilities: [...]})")
     p.add_argument("--vex-output", default=None, help="Optional path to write separate OpenVEX enrichment")
     p.add_argument("--json", dest="as_json", action="store_true")
     args = p.parse_args(argv)
     sbom_doc = json.loads(Path(args.sbom).read_text(encoding="utf-8"))
-    rep = runtime_ebpf.ingest_runtime_traces(sbom_doc, [Path(t) for t in args.trace])
+    vulns: list[dict[str, Any]] = []
+    if args.vulns:
+        raw_v = json.loads(Path(args.vulns).read_text(encoding="utf-8"))
+        vulns = raw_v if isinstance(raw_v, list) else list(raw_v.get("vulnerabilities") or [])
+    rep = runtime_ebpf.ingest_runtime_traces(sbom_doc, [Path(t) for t in args.trace], vulnerabilities=vulns)
     if args.vex_output:
         vdoc = runtime_ebpf.build_runtime_vex_enrichment(Path(args.sbom).stem, rep["enriched_vulnerabilities"])
         reporters.write_report_file(args.vex_output, json.dumps(vdoc, indent=2) + "\n")

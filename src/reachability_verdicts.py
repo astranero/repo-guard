@@ -43,7 +43,7 @@ _BLOCKED_TIERS = frozenset({
 _AFFECTED_REACH_LABELS = frozenset({
     "Reachable Function", "Reachable Dependency", "Reachable by Inclusion",
 })
-_UNREACHABLE_REACH_LABELS = frozenset({"Unreachable Dependency", "Test/Dev-Only"})
+_UNREACHABLE_REACH_LABELS = frozenset({"Unreachable Dependency", "Unreachable Function", "Test/Dev-Only"})
 _CONDITIONAL_REACH_LABELS = frozenset({"Potentially Reachable"})
 
 
@@ -58,17 +58,15 @@ def _verdict_result(verdict: str, reason: str) -> dict[str, Any]:
 def _unknown_blocker_reason(entry: dict[str, Any]) -> str | None:
     """Return an `unknown` blocker reason if static reachability is undecidable, else None."""
     tier = str(entry.get("tier") or "")
-    if entry.get("dynamic_blockers") or int(entry.get("dynamic_blocker_count") or 0) > 0:
-        return "dynamic_dispatch_blocker"
-    if tier in _DYNAMIC_TIERS or entry.get("uninspected_packages"):
-        return "dynamic_or_uninspected_package"
-    if entry.get("has_symbols") is False and (entry.get("candidate_packages") or ()):
-        return "missing_vulnerable_symbols_in_prod_subgraph"
-    if tier in _BLOCKED_TIERS:
-        return f"blocked_tier_{tier.lower()}"
-    if not entry.get("test_roots_excluded", False):
-        return "test_roots_not_excluded"
-    return None
+    checks = (
+        (entry.get("source_files_seen") == 0, "no_supported_source_files_scanned"),
+        (bool(entry.get("dynamic_blockers")) or int(entry.get("dynamic_blocker_count") or 0) > 0, "dynamic_dispatch_blocker"),
+        (tier in _DYNAMIC_TIERS or bool(entry.get("uninspected_packages")), "dynamic_or_uninspected_package"),
+        (entry.get("has_symbols") is False and bool(entry.get("candidate_packages")), "missing_vulnerable_symbols_in_prod_subgraph"),
+        (tier in _BLOCKED_TIERS, f"blocked_tier_{tier.lower()}"),
+        (not entry.get("test_roots_excluded", False), "test_roots_not_excluded"),
+    )
+    return next((reason for cond, reason in checks if cond), None)
 
 
 def classify_verdict(entry: dict[str, Any]) -> dict[str, Any]:

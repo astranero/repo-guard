@@ -27,15 +27,22 @@ FP_CEILING = 0.10
 PROBATION_CYCLES_TO_DEMOTE = 2
 
 PROTECTED_CATEGORIES = frozenset({
-    "security", "ai_guard", "ai_appsec", "malware", "supply_chain", "secret",
+    "security", "ai_guard", "ai_appsec", "iac", "malware", "supply_chain", "secret",
 })
 PROTECTED_RULE_PREFIXES: tuple[str, ...] = (
+    "repo-guard/security/",
     "repo-guard/secret/",
     "repo-guard/malware/",
     "repo-guard/taint/",
+    "repo-guard/datalog/",
     "repo-guard/mcp/",
     "repo-guard/agent-env/",
     "repo-guard/ai-appsec/",
+    "repo-guard/ai-guard/",
+    "repo-guard/iac/",
+    "repo-guard/supply-chain/",
+    "semgrep/",
+    "opengrep/",
     "never-grantable/",
 )
 
@@ -217,7 +224,8 @@ def record_audit_cycle(
     return stats
 
 
-def _has_governance_artifacts(root: Path) -> bool:
+def has_governance_artifacts(root: Path) -> bool:
+    """Return True when `root` has any Tricorder governance or triage feedback files."""
     return any(
         state_paths.resolve_read_path(root, name).is_file()
         for name in (GOVERNANCE_FILENAME, "rule-feedback.jsonl", "triage-state.json")
@@ -229,7 +237,7 @@ def apply_governance(
     findings: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Apply active Workbench triage suppressions and Tricorder auto-demotions to `findings`."""
-    if not findings or not _has_governance_artifacts(root):
+    if not findings or not has_governance_artifacts(root):
         return list(findings), {"suppressed_count": 0, "demoted_count": 0, "demoted_rules": []}
 
     import workbench_ops
@@ -269,6 +277,7 @@ __all__ = [
     "PROBATION_CYCLES_TO_DEMOTE",
     "apply_governance",
     "evaluate_rule_stats",
+    "has_governance_artifacts",
     "is_protected_rule",
     "load_governance",
     "record_audit_cycle",

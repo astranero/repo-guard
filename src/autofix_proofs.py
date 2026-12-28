@@ -3,12 +3,12 @@
 autofix_proofs — Proof-Carrying Autofix Engine (Fail-Before/Pass-After, Purity Gate & Property Fuzzing).
 
 Enforces three empirical proof disciplines for automated code fixes:
-  1. Strict Purity Gate: classifies Python functions for I/O and global-state side effects
-     so symbolic execution (optional Z3) only runs on verified side-effect-free predicates.
+  1. Strict Purity Gate: blocks I/O, dynamic imports (`__import__`/`importlib`), reflection
+     (`getattr`/`setattr`/`delattr`/`globals`/`locals`/`vars`), FFI (`ctypes`), local imports,
+     and attribute/subscript state mutations so symbolic execution runs ONLY on pure predicates.
   2. Fail-Before / Pass-After Reproducer Proof: executes an exploit/regression reproducer in
-     an isolated shadow copy before and after the patch to prove the bug was real and is fixed.
-  3. Directed Property-Based Fuzzing: uses Hypothesis when installed or a deterministic
-     shrinking adversarial corpus fuzzer in pure Python for stateful patches.
+     separate isolated shadow copies before and after the patch.
+  3. Directed Property-Based Fuzzing: deterministic shrinking adversarial corpus fuzzer.
 """
 from __future__ import annotations
 
@@ -24,14 +24,16 @@ from pathlib import Path
 from typing import Any
 
 _IMPURE_CALL_PREFIXES = frozenset({
-    "open", "print", "input", "exec", "eval", "compile",
-    "os", "sys", "subprocess", "shutil", "socket", "urllib",
-    "requests", "httpx", "sqlite3", "tempfile", "pathlib",
+    "open", "print", "input", "exec", "eval", "compile", "__import__",
+    "getattr", "setattr", "delattr", "globals", "locals", "vars", "breakpoint",
+    "os", "sys", "subprocess", "shutil", "socket", "urllib", "ctypes", "importlib",
+    "requests", "httpx", "sqlite3", "tempfile", "pathlib", "Path", "logging",
 })
 _IMPURE_METHODS = frozenset({
-    "write", "write_text", "write_bytes", "unlink", "rmdir", "mkdir",
+    "open", "write", "write_text", "write_bytes", "unlink", "rmdir", "mkdir",
     "remove", "rename", "replace", "execute", "commit", "send", "sendall",
-    "connect", "post", "put", "delete", "patch", "popen", "system",
+    "connect", "post", "put", "delete", "patch", "popen", "system", "run",
+    "touch", "chmod", "chown", "symlink_to", "update", "clear", "pop", "setdefault",
 })
 _SHADOW_IGNORE = shutil.ignore_patterns(
     ".git", ".venv", "venv", "env", "node_modules", "__pycache__", ".pytest_cache", "target", "dist",
@@ -52,16 +54,25 @@ def _find_function_node(tree: ast.AST, func_name: str) -> ast.FunctionDef | ast.
     return None
 
 
+def _target_mutates_external(targets: list[ast.AST]) -> bool:
+    return any(isinstance(t, (ast.Attribute, ast.Subscript)) for t in targets)
+
+
 def _call_side_effect(node: ast.AST) -> str | None:
-    if isinstance(node, (ast.Global, ast.Nonlocal)):
-        return f"scope_mutation:{type(node).__name__.lower()}"
+    if isinstance(node, (ast.Global, ast.Nonlocal, ast.Import, ast.ImportFrom)):
+        return f"scope_or_import:{type(node).__name__.lower()}"
+    if isinstance(node, ast.Assign) and _target_mutates_external(node.targets):
+        return "external_mutation:assign"
+    if isinstance(node, (ast.AugAssign, ast.AnnAssign)) and isinstance(node.target, (ast.Attribute, ast.Subscript)):
+        return "external_mutation:aug_or_ann_assign"
+    if isinstance(node, ast.Delete) and _target_mutates_external(node.targets):
+        return "external_mutation:delete"
     if not isinstance(node, ast.Call):
         return None
     dotted = ast.unparse(node.func)
-    root_sym = dotted.split(".", 1)[0]
-    leaf_sym = dotted.rsplit(".", 1)[-1]
+    root_sym, leaf_sym = dotted.split(".", 1)[0], dotted.rsplit(".", 1)[-1]
     if root_sym in _IMPURE_CALL_PREFIXES or leaf_sym in _IMPURE_METHODS:
-        return f"io_call:{dotted or leaf_sym}"
+        return f"io_or_reflection:{dotted or leaf_sym}"
     return None
 
 
@@ -87,31 +98,40 @@ def classify_function_purity(source: str, func_name: str) -> dict[str, Any]:
 
 
 def _resolve_shadow_file(root: Path, rel_file: str) -> Path | None:
+    if "\x00" in rel_file or not rel_file.strip():
+        return None
     base = root.resolve()
-    cand = (base / rel_file.lstrip("/")).resolve()
-    return cand if cand.is_relative_to(base) else None
+    raw_p = Path(rel_file)
+    if raw_p.is_absolute():
+        return None
+    cand = (base / raw_p).resolve()
+    return cand if cand.is_relative_to(base) and cand != base else None
 
 
-def _run_reproducer_once(shadow_root: Path, reproducer_code: str, timeout: int) -> tuple[bool, str]:
-    script_path = shadow_root / "_rg_reproducer_check.py"
-    script_path.write_text(reproducer_code, encoding="utf-8")
-    env = dict(os.environ)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONPATH"] = str(shadow_root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    try:
-        proc = subprocess.run(
-            [sys.executable, str(script_path)],
-            cwd=str(shadow_root),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=max(3, int(timeout)),
-            errors="replace",
-        )
-        tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-500:]
-        return proc.returncode == 0, tail
-    except subprocess.TimeoutExpired:
-        return False, "Reproducer timed out."
+def _run_reproducer_once(src_root: Path, rel_file: str, file_text: str, reproducer_code: str, timeout: int) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix="rg-repro-") as tmp:
+        shadow = Path(tmp) / "repo"
+        shutil.copytree(src_root, shadow, ignore=_SHADOW_IGNORE, symlinks=True)
+        target = _resolve_shadow_file(shadow, rel_file)
+        if target is None:
+            return {"ok": False, "output": "Path traversal outside shadow root is forbidden"}
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(file_text, encoding="utf-8")
+        script_path = shadow / "_rg_reproducer_check.py"
+        script_path.write_text(reproducer_code, encoding="utf-8")
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONPATH"] = str(shadow) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(script_path)],
+                cwd=str(shadow), env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=max(3, int(timeout)), errors="replace",
+            )
+            tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-500:]
+            return {"ok": proc.returncode == 0, "output": tail}
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "output": "Reproducer timed out."}
 
 
 def verify_reproducer_proof(
@@ -123,51 +143,36 @@ def verify_reproducer_proof(
     *,
     timeout: int = 15,
 ) -> dict[str, Any]:
-    """Prove a patch via isolated fail-before / pass-after execution of `reproducer_code`."""
+    """Prove a patch via isolated fail-before / pass-after execution in fresh shadow copies."""
     src_root = Path(root).expanduser().resolve()
-    with tempfile.TemporaryDirectory(prefix="rg-repro-") as tmp:
-        shadow = Path(tmp) / "repo"
-        shutil.copytree(src_root, shadow, ignore=_SHADOW_IGNORE)
-        target = _resolve_shadow_file(shadow, rel_file)
-        if target is None:
-            return {"gate": "reproducer", "status": "failed", "passed": False, "failed_before": False, "passed_after": False, "before_output": "", "after_output": "", "error": "Path traversal outside shadow root is forbidden"}
-        target.parent.mkdir(parents=True, exist_ok=True)
+    if _resolve_shadow_file(src_root, rel_file) is None:
+        return {"gate": "reproducer", "status": "failed", "passed": False, "failed_before": False, "passed_after": False, "before_output": "", "after_output": "", "error": "Path traversal outside shadow root is forbidden"}
+    before = _run_reproducer_once(src_root, rel_file, old_text, reproducer_code, timeout)
+    after = _run_reproducer_once(src_root, rel_file, new_text, reproducer_code, timeout)
 
-        target.write_text(old_text, encoding="utf-8")
-        before_ok, before_out = _run_reproducer_once(shadow, reproducer_code, timeout)
-
-        target.write_text(new_text, encoding="utf-8")
-        after_ok, after_out = _run_reproducer_once(shadow, reproducer_code, timeout)
-
-    failed_before = not before_ok
-    passed_after = after_ok
+    failed_before, passed_after = not before["ok"], bool(after["ok"])
     passed = failed_before and passed_after
     error = ""
     if not failed_before:
         error = "Reproducer already passed before patch (does not demonstrate the bug)."
     elif not passed_after:
-        error = f"Reproducer still failed after patch: {after_out[:240]}"
+        error = f"Reproducer still failed after patch: {after['output'][:240]}"
     return {
         "gate": "reproducer",
         "status": "passed" if passed else "failed",
         "passed": passed,
         "failed_before": failed_before,
         "passed_after": passed_after,
-        "before_output": before_out,
-        "after_output": after_out,
+        "before_output": before["output"],
+        "after_output": after["output"],
         "error": error,
     }
 
 
 def _mutate_string(seed: str, rng: random.Random) -> str:
     ops = (
-        lambda s: s + "../",
-        lambda s: "../" + s,
-        lambda s: s.replace(".", ".."),
-        lambda s: s + "\x00",
-        lambda s: s * 2,
-        lambda s: "/" + s.lstrip("/"),
-        lambda s: s[::-1],
+        lambda s: s + "../", lambda s: "../" + s, lambda s: s.replace(".", ".."),
+        lambda s: s + "\x00", lambda s: s * 2, lambda s: "/" + s.lstrip("/"), lambda s: s[::-1],
     )
     return rng.choice(ops)(seed)
 
@@ -183,8 +188,7 @@ def _shrink_counterexample(
         for i in range(len(best)):
             cand = best[:i] + best[i + 1:]
             try:
-                out = func(cand)
-                holds = bool(invariant(cand, out))
+                holds = bool(invariant(cand, func(cand)))
             except Exception:
                 holds = False
             if not holds and len(cand) < len(best):
@@ -217,30 +221,11 @@ def run_property_fuzz_proof(
     for inp in corpus[: max(20, int(max_cases))]:
         executed += 1
         try:
-            out = func(inp)
-            ok = bool(invariant(inp, out))
+            ok = bool(invariant(inp, func(inp)))
         except Exception as exc:
             shrunk = _shrink_counterexample(func, invariant, inp)
-            return {
-                "passed": False,
-                "engine": "directed_property_fuzzer",
-                "cases_executed": executed,
-                "counterexample": shrunk,
-                "error": f"Exception on input {shrunk!r}: {exc}",
-            }
+            return {"passed": False, "engine": "directed_property_fuzzer", "cases_executed": executed, "counterexample": shrunk, "error": f"Exception on input {shrunk!r}: {exc}"}
         if not ok:
             shrunk = _shrink_counterexample(func, invariant, inp)
-            return {
-                "passed": False,
-                "engine": "directed_property_fuzzer",
-                "cases_executed": executed,
-                "counterexample": shrunk,
-                "error": f"Invariant violated for input {shrunk!r}",
-            }
-    return {
-        "passed": True,
-        "engine": "directed_property_fuzzer",
-        "cases_executed": executed,
-        "counterexample": None,
-        "error": "",
-    }
+            return {"passed": False, "engine": "directed_property_fuzzer", "cases_executed": executed, "counterexample": shrunk, "error": f"Invariant violated for input {shrunk!r}"}
+    return {"passed": True, "engine": "directed_property_fuzzer", "cases_executed": executed, "counterexample": None, "error": ""}

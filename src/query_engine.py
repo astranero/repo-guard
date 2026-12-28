@@ -265,7 +265,7 @@ class IncrementalEngine:
         self._inputs, self._overlays, self._overlay_cleared_at = {}, {}, {}
         self._memos, self._query_fns = {}, {}
         self._heavy_cache: collections.OrderedDict[tuple[str, str, str], Any] = collections.OrderedDict()
-        self._struct_diag_cache: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        self._struct_diag_cache: collections.OrderedDict[tuple[str, str, str, str], list[dict[str, Any]]] = collections.OrderedDict()
         self.max_heavy_entries, self.store, self._active = max(1, int(max_heavy_entries)), store, threading.local()
         self._hits = self._early_cutoffs = self._recomputes = 0
     def _advance_revision(self, durability: Durability) -> int:
@@ -397,11 +397,17 @@ class IncrementalEngine:
         import fast_core
         sfp = fast_core.python_structural_fingerprint(source)
         skey = (rel_key, sfp, _stable_value_hash(cfg), feed_dig) if sfp else None
-        if skey and skey in self._struct_diag_cache:
-            return list(self._struct_diag_cache[skey])
+        if skey:
+            with self._lock:
+                if skey in self._struct_diag_cache:
+                    self._struct_diag_cache.move_to_end(skey)
+                    return list(self._struct_diag_cache[skey])
         res = _run_python_fast_checks(rel_key, source, cfg, self.get_or_parse_cst(rel_key, "python", source))
         if skey:
-            self._struct_diag_cache[skey] = list(res)
+            with self._lock:
+                self._struct_diag_cache[skey] = list(res)
+                while len(self._struct_diag_cache) > self.max_heavy_entries:
+                    self._struct_diag_cache.popitem(last=False)
         return res
     def analyze_file_fast(self, root: Path, rel_path: str, text: str | None = None) -> list[dict[str, Any]]:
         """Run fast Phase-1 intra-file diagnostics cached via `IncrementalEngine` (<15ms)."""

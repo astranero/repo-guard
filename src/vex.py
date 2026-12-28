@@ -259,11 +259,24 @@ def main(argv: list[str] | None = None) -> int:
     import reachability
     import sbom
     import sca
+    import transitive_reachability
 
     inv = sbom.collect_inventory(target)
     vulns = sca.scan(target).get("vulnerable") or [] if not args.no_sca else []
     summary = inv.to_summary_dict(vulns)
     reachability.enrich_sbom_and_vulns(target, summary, exposure=args.exposure, allow_network=not args.no_sca)
+    if vulns:
+        trans = transitive_reachability.analyze_transitive_reachability(target, vulns)
+        by_pkg = {str(r.get("package", "")).lower(): r for r in trans.get("results", [])}
+        for vuln in summary.get("vulnerabilities") or []:
+            if match := by_pkg.get(str(vuln.get("name", "")).lower()):
+                vuln.update({
+                    "verdict": match.get("verdict"),
+                    "transitive_reachable": bool(match.get("reachable")),
+                    "dynamic_blocker_count": int(match.get("dynamic_blocker_count", 0)),
+                    "auto_vex_not_affected": bool(match.get("auto_vex_not_affected")),
+                    "native_hits": list(match.get("native_hits", []))[:5],
+                })
     digest = lockfile_digest(target, inv.lockfiles)
     doc = build_openvex(inv.project_name, summary.get("vulnerabilities") or [], artifact_digest=digest)
     rendered = json.dumps(doc, indent=2) + "\n"

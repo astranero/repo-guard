@@ -505,6 +505,8 @@ def _finalize_findings(
     import security_rules as _sec_rules
 
     findings, baselined = apply_baseline_and_sort(tpath, [_sec_rules.enrich_finding(f) for f in findings])
+    if not parsed.diff_range and _rgov.has_governance_artifacts(tpath):
+        _rgov.record_audit_cycle(tpath, findings)
     findings, gov_meta = _rgov.apply_governance(tpath, findings)
     if gov_meta["demoted_count"]:
         findings.sort(key=lambda f: (SEVERITY_ORDER.get(f.get("severity"), 9), f.get("category", "")))

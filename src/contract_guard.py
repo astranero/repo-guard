@@ -10,6 +10,7 @@ Detects cross-repo breaking changes locally with zero mandatory SaaS/network dep
 """
 from __future__ import annotations
 
+import json
 import re
 import shutil
 from datetime import datetime, timezone
@@ -19,10 +20,28 @@ from typing import Any
 _HTTP_METHODS = frozenset({"get", "post", "put", "delete", "patch", "head", "options"})
 _PROTO_PKG_RE = re.compile(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", re.M)
 _PROTO_MSG_RE = re.compile(r"\bmessage\s+([A-Za-z_]\w*)\s*\{([^}]*)\}", re.S)
-_PROTO_FIELD_RE = re.compile(r"^(?:repeated\s+|optional\s+)?([A-Za-z0-9_.]+)\s+([A-Za-z_]\w*)\s*=\s*(\d+)$")
+_PROTO_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_PROTO_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
+_PROTO_FIELD_RE = re.compile(
+    r"^(?:repeated\s+|optional\s+|required\s+)?(map\s*<[^>]+>|[A-Za-z0-9_.]+)\s+([A-Za-z_]\w*)\s*=\s*(\d+)(?:\s*\[[^\]]*\])?$"
+)
 _PROTO_RPC_RE = re.compile(r"\brpc\s+([A-Za-z_]\w*)\s*\(\s*(?:stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*returns\s*\(\s*(?:stream\s+)?([A-Za-z0-9_.]+)\s*\)")
 _IF_CHANGE_RE = re.compile(r"LINT\.IfChange(?:\(([^)]*)\))?")
 _THEN_CHANGE_RE = re.compile(r"LINT\.ThenChange\(([^)]+)\)")
+
+
+def load_openapi_spec(path: Path) -> dict[str, Any]:
+    """Load an OpenAPI 3.x specification from JSON or YAML (`.yaml`/`.yml`)."""
+    raw = path.read_text(encoding="utf-8")
+    if path.suffix.lower() in (".yaml", ".yml"):
+        try:
+            import yaml
+            loaded = yaml.safe_load(raw)
+            return loaded if isinstance(loaded, dict) else {}
+        except ImportError as exc:
+            raise ValueError(f"PyYAML is required to parse YAML OpenAPI file: {path.name}") from exc
+    loaded = json.loads(raw)
+    return loaded if isinstance(loaded, dict) else {}
 
 
 def _req_params(op: dict[str, Any]) -> set[tuple[str, str]]:
@@ -111,16 +130,17 @@ def diff_openapi_specs(
 
 
 def _parse_proto(text: str) -> dict[str, Any]:
-    pkg_m = _PROTO_PKG_RE.search(text)
+    cleaned = _PROTO_LINE_COMMENT_RE.sub("", _PROTO_BLOCK_COMMENT_RE.sub("", text))
+    pkg_m = _PROTO_PKG_RE.search(cleaned)
     messages: dict[str, dict[int, tuple[str, str]]] = {}
-    for m in _PROTO_MSG_RE.finditer(text):
+    for m in _PROTO_MSG_RE.finditer(cleaned):
         fields: dict[int, tuple[str, str]] = {}
         for stmt in m.group(2).split(";"):
-            fm = _PROTO_FIELD_RE.match(stmt.strip())
+            fm = _PROTO_FIELD_RE.match(" ".join(stmt.split()))
             if fm:
-                fields[int(fm.group(3))] = (fm.group(1), fm.group(2))
+                fields[int(fm.group(3))] = (re.sub(r"\s+", "", fm.group(1)), fm.group(2))
         messages[m.group(1)] = fields
-    rpcs = {m.group(1): (m.group(2), m.group(3)) for m in _PROTO_RPC_RE.finditer(text)}
+    rpcs = {m.group(1): (m.group(2), m.group(3)) for m in _PROTO_RPC_RE.finditer(cleaned)}
     return {"package": pkg_m.group(1) if pkg_m else "", "messages": messages, "rpcs": rpcs}
 
 

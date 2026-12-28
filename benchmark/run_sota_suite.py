@@ -53,10 +53,59 @@ def bench_jit_context_tokens() -> dict[str, Any]:
 
 
 def bench_lsp_latency() -> dict[str, Any]:
-    """Measure incremental single-file LSP diagnostic p50 / p95 on a 568-line production file."""
+    """Measure both warm structural-cache and cold AST single-file LSP diagnostic p50 / p95."""
     import fast_core
+    import query_engine
 
-    return fast_core.benchmark_lsp_incremental_ms(RG_SRC, iterations=20)
+    warm = fast_core.benchmark_lsp_incremental_ms(RG_SRC, iterations=20)
+    sample_path = RG_SRC / "check_runner.py"
+    sample_src = sample_path.read_text(encoding="utf-8", errors="replace")
+    cold_samples: list[float] = []
+    for i in range(10):
+        eng = query_engine.IncrementalEngine()
+        t0 = time.perf_counter()
+        eng.analyze_file_fast(RG_SRC, "check_runner.py", text=sample_src + f"\n_bench_cold_{i} = {i}\n")
+        cold_samples.append((time.perf_counter() - t0) * 1000.0)
+    cold_sorted = sorted(cold_samples)
+    cold_p50 = round(cold_sorted[len(cold_sorted) // 2], 3)
+    cold_p95 = round(cold_sorted[min(len(cold_sorted) - 1, int(len(cold_sorted) * 0.95))], 3)
+    return {
+        **warm,
+        "cold_ast_p50_ms": cold_p50,
+        "cold_ast_p95_ms": cold_p95,
+    }
+
+
+def bench_datalog_ir() -> dict[str, Any]:
+    """Verify 30-rule Datalog IR catches inter-procedural taint & missing-auth while ignoring dead guards."""
+    import datalog_ir
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "app.py").write_text(
+            "import os, flask\n"
+            "app = flask.Flask(__name__)\n"
+            "def run_cmd(arg):\n"
+            "    os.system(arg)\n"
+            "@app.post('/admin/wipe')\n"
+            "def wipe(req):\n"
+            "    if False:\n"
+            "        require_auth()\n"
+            "    cmd = request.args.get('c')\n"
+            "    run_cmd(cmd)\n"
+            "    db.delete(cmd)\n",
+            encoding="utf-8",
+        )
+        t0 = time.perf_counter()
+        rep = datalog_ir.analyze_datalog_ir(root, use_souffle="python")
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        cwes = {f["cwe"] for f in rep["findings"]}
+    return {
+        "rule_count": rep["rule_count"],
+        "cwes_detected": sorted(cwes),
+        "caught_taint_and_missing_auth": {"CWE-78", "CWE-862"}.issubset(cwes),
+        "elapsed_ms": elapsed_ms,
+    }
 
 
 def bench_contract_guard() -> dict[str, Any]:
@@ -89,6 +138,12 @@ def bench_contract_guard() -> dict[str, Any]:
         ("benign_openapi_unchanged", False, not cg.diff_openapi_specs(base_api, base_api)["passed"]),
         ("benign_proto_additive_field", False, not cg.diff_proto_schemas("message M { int32 x = 1; }", "message M { int32 x = 1; string y = 2; }")["passed"]),
     ]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "a.py").write_text("# LINT.IfChange\nX = 1\n# LINT.ThenChange(b.py)\n", encoding="utf-8")
+        (root / "b.py").write_text("X = 1\n", encoding="utf-8")
+        cases.append(("if_this_then_that_missing_partner", True, not cg.check_if_this_then_that(root, ["a.py"])["passed"]))
+        cases.append(("benign_if_this_then_that_paired", False, not cg.check_if_this_then_that(root, ["a.py", "b.py"])["passed"]))
     tp = sum(1 for _, exp, got in cases if exp and got)
     fn = sum(1 for _, exp, got in cases if exp and not got)
     fp = sum(1 for _, exp, got in cases if not exp and got)
@@ -153,6 +208,7 @@ def bench_reward_hacking_and_receipts() -> dict[str, Any]:
 def main() -> int:
     report = {
         "jit_context": bench_jit_context_tokens(),
+        "datalog_ir": bench_datalog_ir(),
         "lsp_incremental": bench_lsp_latency(),
         "contract_guard": bench_contract_guard(),
         "jittest_and_dsse": bench_reward_hacking_and_receipts(),

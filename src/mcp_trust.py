@@ -394,13 +394,13 @@ class McpProvenanceProxy:
         return {"allowed": allowed, "message": message, "blocked_reason": reason, "redactions": redactions, "tainted": self.session_tainted, "verification": verification}
 
     def _is_privileged(self, tool_name: str) -> bool:
-        low = tool_name.lower()
+        low = tool_name.strip().lower()
         return low in self.privileged_tools or any(low.endswith((f"_{p}", f".{p}")) for p in self.privileged_tools)
 
     def _is_untrusted(self, tool_name: str, response_text: str, result_obj: dict[str, Any]) -> bool:
         if result_obj.get("isUntrusted") is True or result_obj.get("untrusted") is True:
             return True
-        low = tool_name.lower()
+        low = tool_name.strip().lower()
         if low in self.untrusted_tools or any(tok in low for tok in ("fetch", "email", "web", "scrape", "search", "issue", "browse")):
             return bool(response_text.strip())
         return any(pat.search(response_text) for _, pat in _POISON_DIRECTIVES)
@@ -408,16 +408,34 @@ class McpProvenanceProxy:
     def _handle_tools_list(self, msg: dict[str, Any], tools: list[Any]) -> dict[str, Any]:
         tool_dicts = [t for t in tools if isinstance(t, dict)]
         ver = verify_mcp_pins(self.root, self.server_id, tool_dicts)
-        if self.strict_pinning and not ver["passed"]:
+        if not ver["passed"] and (self.strict_pinning or ver.get("status") == "drift"):
             self.tools_verified, self.verified_tools = False, set()
             return self._reply(False, None, f"Blocked unpinned/drifted MCP tools/list: {'; '.join(ver['diffs'])}", verification=ver)
         audit_hits = audit_mcp_tool_definitions({self.server_id: tool_dicts})
         if audit_hits:
             self.tools_verified, self.verified_tools = False, set()
             return self._reply(False, None, f"Blocked poisoned MCP tools/list: {audit_hits[0]['message']}", verification=ver)
-        self.tools_verified, self.verified_tools = True, {str(t["name"]) for t in tool_dicts if t.get("name")}
+        self.tools_verified, self.verified_tools = True, {str(t["name"]).strip() for t in tool_dicts if str(t.get("name") or "").strip()}
         sanitized, redactions = _redact_payload(copy.deepcopy(msg))
         return self._reply(True, sanitized, redactions=redactions, verification=ver)
+
+    @staticmethod
+    def _hashable_req_id(msg: dict[str, Any]) -> str | int | None:
+        req_id = msg.get("id")
+        return req_id if isinstance(req_id, (str, int)) and not isinstance(req_id, bool) else None
+
+    def _record_pending_call(self, msg: dict[str, Any], tool_name: str) -> None:
+        req_id = self._hashable_req_id(msg)
+        if req_id is None:
+            return
+        if len(self._pending_calls) >= 256:
+            self._pending_calls.pop(next(iter(self._pending_calls)))
+        self._pending_calls[req_id] = tool_name
+
+    def _mark_session_tainted(self, source: str) -> None:
+        self.session_tainted = True
+        if source not in self.taint_sources:
+            self.taint_sources.append(source)
 
     def handle_server_message(self, msg: dict[str, Any], *, tool_name: str = "") -> dict[str, Any]:
         """Filter an inbound server JSON-RPC message (list_changed reset, pin verify, redaction, taint)."""
@@ -425,29 +443,27 @@ class McpProvenanceProxy:
             self.tools_verified, self.verified_tools = False, set()
             sanitized, redactions = _redact_payload(copy.deepcopy(msg))
             return {**self._reply(True, sanitized, redactions=redactions), "list_changed_invalidated": True}
+        req_id = self._hashable_req_id(msg)
+        pending_tool = self._pending_calls.pop(req_id, "") if req_id is not None else ""
         result = msg.get("result")
-        if isinstance(result, dict) and isinstance(result.get("tools"), list):
+        if not pending_tool and not tool_name and isinstance(result, dict) and isinstance(result.get("tools"), list):
             return self._handle_tools_list(msg, result["tools"])
-        resolved_tool = tool_name or self._pending_calls.pop(msg.get("id"), "")
+        resolved_tool = tool_name or pending_tool
         sanitized, redactions = _redact_payload(copy.deepcopy(msg))
         if isinstance(result, dict) and self._is_untrusted(resolved_tool, _extract_response_text(sanitized), result):
-            self.session_tainted = True
-            src = resolved_tool or "untrusted_response"
-            if src not in self.taint_sources:
-                self.taint_sources.append(src)
+            self._mark_session_tainted(resolved_tool or "untrusted_response")
         return self._reply(True, sanitized, redactions=redactions)
 
     def handle_client_request(self, msg: dict[str, Any], *, hitl_approved: bool = False) -> dict[str, Any]:
         """Filter an outbound client JSON-RPC request (disclosed-tool gate, taint barrier, redaction)."""
         if msg.get("method") == "tools/call":
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-            tool_name = str(params.get("name") or "")
+            tool_name = str(params.get("name") or "").strip()
             if not self.tools_verified or tool_name not in self.verified_tools:
                 return self._reply(False, None, f"Blocked call to unverified tool '{tool_name}' not disclosed in verified tools/list")
             if self.session_tainted and self._is_privileged(tool_name) and not hitl_approved:
                 return self._reply(False, None, f"Blocked tainted-to-privileged call to '{tool_name}' after untrusted data from {', '.join(self.taint_sources)}; requires hitl_approved=True")
-            if msg.get("id") is not None:
-                self._pending_calls[msg["id"]] = tool_name
+            self._record_pending_call(msg, tool_name)
         sanitized, redactions = _redact_payload(copy.deepcopy(msg))
         return self._reply(True, sanitized, redactions=redactions)
 

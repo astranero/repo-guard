@@ -6,12 +6,13 @@ use std::fs;
 fn classify_unicode_hazard(cp: u32) -> Option<&'static str> {
     if (0x202A..=0x202E).contains(&cp)
         || (0x2066..=0x2069).contains(&cp)
+        || cp == 0x061C
         || cp == 0x200E
         || cp == 0x200F
     {
         return Some("trojan_bidi");
     }
-    if (0xE0000..=0xE007F).contains(&cp) {
+    if (0xE0000..=0xE007F).contains(&cp) || (0xE0100..=0xE01EF).contains(&cp) {
         return Some("invisible_tag");
     }
     if (0x200B..=0x200D).contains(&cp) || cp == 0xFEFF {

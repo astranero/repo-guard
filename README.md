@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/languages-35%2B-06B6D4?style=flat-square" alt="35+ Languages" />
+  <img src="https://img.shields.io/badge/languages-19%2B%20AST%20(28%20exts)-06B6D4?style=flat-square" alt="19+ AST Languages" />
   <img src="https://img.shields.io/badge/security-OWASP%202025%20%26%20ASI01--10-6366F1?style=flat-square" alt="OWASP 2025 & ASI01-10" />
   <a href="https://github.com/astranero/agent-os"><img src="https://img.shields.io/badge/companion-Agent%20OS-8B5CF6?style=flat-square" alt="Companion: Agent OS" /></a>
 </p>
@@ -14,7 +14,7 @@
 
 **Local-First AI-Native Code Quality, AppSec, Architecture, Agentic Guard & Supply-Chain Workbench** (CLI entry points: `repo-guard` and `ai-repo`).
 
-Analyze **35+ languages** offline with real LibCST + Tree-sitter ASTs, catch cross-file taint and AI-agent supply-chain threats, generate EU CRA / CycloneDX 1.6 / SPDX 3.0.1 / CSAF 2.0 VEX artifacts, track DORA 2025 delivery flow, and keep threat-intel feeds and scanners automatically fresh — all in pure Python with zero cloud lock-in.
+Analyze **19 Tree-sitter AST languages (28 extensions) + LibCST** offline, catch cross-file taint and AI-agent supply-chain threats, generate EU CRA / CycloneDX 1.6 / SPDX 3.0.1 / CSAF 2.0 VEX artifacts, track DORA 2025 + DX Core 4 delivery flow, and keep threat-intel feeds and scanners automatically fresh — all local-first with zero cloud lock-in.
 
 ---
 
@@ -38,9 +38,12 @@ repo-guard update --schedule daily
 repo-guard doctor .
 ```
 
-Optional Semgrep SAST bridge (raises security recall via cross-file rules):
+Optional Opengrep (preferred, LGPL-2.1) or Semgrep SAST bridge (raises security recall via cross-function taint):
 
 ```bash
+# Preferred (LGPL-2.1, intra-file cross-function taint)
+brew install opengrep/tap/opengrep
+# Or fallback:
 uv tool install semgrep
 ```
 
@@ -96,7 +99,7 @@ repo-guard update --schedule-status           # verify schedule and launchctl st
 
 | Area | Commands | Highlights |
 |---|---|---|
-| **Unified Gate & Exports** | `check`, `quality`, `drift`, `baseline`, `reflect` | 35+ language ASTs (offline `tree-sitter-language-pack<=1.14.1` + LibCST), SonarSource Cognitive Complexity (`<= 15`), Cyclomatic (`<= 12`), MI/TDR, Tricorder `<10%` effective-FP governance, SARIF 2.1.0, WCAG 2.2 HTML, Persona-3 `--format agent-plan` |
+| **Unified Gate & Exports** | `check`, `quality`, `drift`, `baseline`, `reflect` | 19 Tree-sitter AST languages (28 extensions, offline `tree-sitter-language-pack<=1.14.1`) + LibCST, SonarSource Cognitive Complexity (`<= 15`), Cyclomatic (`<= 12`), MI/TDR, Tricorder `<10%` effective-FP governance, SARIF 2.1.0, WCAG 2.2 HTML, Persona-3 `--format agent-plan` |
 | **AppSec, Datalog & AI Guard** | `ai-guard`, `ai-appsec`, `polyglot-taint`, `datalog`, `mcp-proxy`, `iac`, `audit-agent-env`, `malware`, `verify-secrets` | Opengrep-first LGPL-2.1 SAST bridge, 30-rule zero-compile Souffle-compatible Datalog IR (taint/alias/missing-auth), live `mcp-proxy` stdio rug-pull firewall, OWASP 2025 + LLM01–10 + Agentic ASI01–10, Trojan Source & Unicode Tag smuggling, slopsquatting cooldowns, GitHub Actions/Terraform/K8s/OCI IaC audit |
 | **Supply Chain, Runtime & CRA** | `sbom`, `spdx3`, `vex`, `csaf-vex`, `runtime-trace`, `verify-provenance` | CycloneDX 1.6 (EU CRA BSI TR-03183-2 zero-vuln split), SPDX 2.3 & SPDX 3.0.1 JSON-LD, OpenVEX 0.2.0, CSAF 2.0 VEX, NIST SP 800-218A + OWASP ASVS 5.0 map, conservative 4-verdict reachability, Tier-3 eBPF trace importer (Tetragon/Falco/Kubescape), TUF-aligned & Sigstore feed trust |
 | **Architecture, Contracts & DX4** | `arch`, `value-stream`, `contracts`, `symbols`, `jit-context`, `taste`, `rule` | LCOM4 cohesion, Robert Martin SDP, DORA 2025 + DX Core 4 oppositional Goodhart checks, cross-repo OpenAPI (`x-sunset`)/Protobuf/SCIP/`LINT.IfChange` contract guard, ARISE AST def-use slices & commit-gated RepoMem (`>=50` commits), proof-carrying autofix Gate 4 |

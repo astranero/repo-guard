@@ -10,6 +10,7 @@ Wraps any upstream MCP stdio server command with `McpProvenanceProxy`:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import json
@@ -18,6 +19,7 @@ import select
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +31,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import mcp_trust
 
 SECURITY_DENY_CODE = -32003
+DEFAULT_IFC_DB = Path(tempfile.gettempdir()) / "agent-os-airlock" / "ifc-state.sqlite"
 _IFC_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
@@ -41,6 +44,15 @@ CREATE TABLE IF NOT EXISTS sessions (
     egress_events TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workspace_provenance (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_hash TEXT NOT NULL,
+    taint_kind TEXT NOT NULL,
+    source TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL DEFAULT '',
+    recorded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ws_prov ON workspace_provenance (workspace_hash, taint_kind);
 """
 
 
@@ -53,30 +65,42 @@ def _workspace_hash(root: Path) -> str:
 
 
 def _record_ifc_untrusted(db_path: Path | None, session_id: str, root: Path, sources: list[str]) -> None:
-    """Persist untrusted-input taint leg into the shared Session IFC SQLite database."""
+    """Persist untrusted-input taint leg + workspace provenance into the shared Session IFC SQLite DB."""
     if db_path is None or not session_id:
         return
     db_path.parent.mkdir(parents=True, exist_ok=True)
     ws_hash, now = _workspace_hash(root), _utc_now()
-    with sqlite3.connect(str(db_path), timeout=2.0) as conn:
+    with contextlib.closing(sqlite3.connect(str(db_path), timeout=2.0, isolation_level=None)) as conn:
         conn.executescript(_IFC_SCHEMA_SQL)
-        row = conn.execute(
-            "SELECT untrusted_sources FROM sessions WHERE session_id = ?", (session_id,),
-        ).fetchone()
-        existing = json.loads(row[0]) if row and row[0] else []
-        merged = sorted(set(existing) | set(sources))
-        if row is None:
-            conn.execute(
-                "INSERT INTO sessions (session_id, workspace_hash, has_untrusted_input, untrusted_sources, updated_at) "
-                "VALUES (?, ?, 1, ?, ?)",
-                (session_id, ws_hash, json.dumps(merged), now),
-            )
-        else:
-            conn.execute(
-                "UPDATE sessions SET has_untrusted_input = 1, untrusted_sources = ?, updated_at = ? "
-                "WHERE session_id = ?",
-                (json.dumps(merged), now, session_id),
-            )
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT untrusted_sources FROM sessions WHERE session_id = ?", (session_id,),
+            ).fetchone()
+            existing = json.loads(row[0]) if row and row[0] else []
+            merged = sorted(set(existing) | set(sources))
+            if row is None:
+                conn.execute(
+                    "INSERT INTO sessions (session_id, workspace_hash, has_untrusted_input, untrusted_sources, updated_at) "
+                    "VALUES (?, ?, 1, ?, ?)",
+                    (session_id, ws_hash, json.dumps(merged), now),
+                )
+            else:
+                conn.execute(
+                    "UPDATE sessions SET has_untrusted_input = 1, untrusted_sources = ?, updated_at = ? "
+                    "WHERE session_id = ?",
+                    (json.dumps(merged), now, session_id),
+                )
+            for src in sources:
+                conn.execute(
+                    "INSERT INTO workspace_provenance (workspace_hash, taint_kind, source, content_sha256, recorded_at) "
+                    "VALUES (?, 'untrusted', ?, '', ?)",
+                    (ws_hash, str(src)[:160], now),
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
 
 def _jsonrpc_deny(req_id: Any, reason: str) -> dict[str, Any]:
@@ -84,8 +108,11 @@ def _jsonrpc_deny(req_id: Any, reason: str) -> dict[str, Any]:
 
 
 def _emit_stdout(obj: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        return
 
 
 class _ByteLineReader:
@@ -192,8 +219,13 @@ def _forward_client_message(
         return
     if proc.stdin is None:
         return
-    proc.stdin.write((json.dumps(decision["message"]) + "\n").encode("utf-8"))
-    proc.stdin.flush()
+    try:
+        proc.stdin.write((json.dumps(decision["message"]) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+    except BrokenPipeError:
+        if req_id is not None:
+            _emit_stdout(_jsonrpc_deny(req_id, "Upstream MCP server closed stdin"))
+        return
     if req_id is not None:
         _drain_until_response(reader, proxy, req_id, cfg)
 
@@ -214,8 +246,10 @@ def run_mcp_proxy(upstream_cmd: list[str], cfg: ProxyConfig) -> int:
             if msg is not None:
                 _forward_client_message(msg, proc, reader, proxy, cfg)
     finally:
-        if proc.stdin is not None:
-            proc.stdin.close()
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
         proc.terminate()
         try:
             proc.wait(timeout=2.0)
@@ -245,8 +279,8 @@ def cmd_mcp_proxy(argv: list[str] | None = None) -> int:
         cmd = cmd[1:]
     ifc_env = os.environ.get("AGENT_OS_IFC_DB", "").strip()
     sess_env = os.environ.get("AGENT_OS_AIRLOCK_SESSION", "").strip()
-    ifc_db = args.ifc_db or (Path(ifc_env) if ifc_env else None)
     session_id = args.session_id or sess_env
+    ifc_db = args.ifc_db or (Path(ifc_env) if ifc_env else (DEFAULT_IFC_DB if session_id else None))
     return run_mcp_proxy(
         cmd,
         ProxyConfig(

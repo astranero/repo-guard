@@ -2,7 +2,7 @@
 """
 agent_mcp_tools — Zero-Dependency Native MCP JSON-RPC 2.0 Tool Definitions & Dispatch.
 
-Exposes the 12 structured repo-guard MCP tools over stdio and Streamable HTTP
+Exposes the 15 structured repo-guard MCP tools over stdio and Streamable HTTP
 while delegating PreToolUse/PostToolUse hooks and fix-plan generation to `agent_runtime`.
 """
 from __future__ import annotations

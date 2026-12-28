@@ -17,7 +17,11 @@ __pycache__/
 .venv/
 venv/
 .env
+.env.*
+!.env.example
 frontend/node_modules/
+editors/vscode/node_modules/
+target/
 *.tsbuildinfo
 
 # Magpie plugin data (flashcard decks etc.) — not part of this tool

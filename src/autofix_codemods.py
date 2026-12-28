@@ -424,10 +424,13 @@ def compute_codemod_preview(
 
 
 def _select_python_test_command(root: Path, stem: str, suffix: str) -> tuple[list[str], str] | None:
-    """Select the narrowest pytest command for a Python file or Python project."""
+    """Select the narrowest pytest (or stdlib unittest fallback) command for a Python project."""
+    import importlib.util
+
     is_python_proj = suffix == ".py" or (root / "pytest.ini").is_file() or (root / "pyproject.toml").is_file()
     if not is_python_proj:
         return None
+    has_pytest = importlib.util.find_spec("pytest") is not None
     candidates = (
         root / "tests" / f"test_{stem}.py",
         root / "tests" / f"{stem}_test.py",
@@ -436,9 +439,13 @@ def _select_python_test_command(root: Path, stem: str, suffix: str) -> tuple[lis
     for cand in candidates:
         if cand.is_file():
             rel_t = cand.relative_to(root).as_posix()
-            return [sys.executable, "-m", "pytest", rel_t, "-q"], f"pytest {rel_t} -q"
+            if has_pytest:
+                return [sys.executable, "-m", "pytest", rel_t, "-q"], f"pytest {rel_t} -q"
+            return [sys.executable, "-m", "unittest", rel_t], f"unittest {rel_t}"
     if (root / "tests").is_dir():
-        return [sys.executable, "-m", "pytest", "tests/", "-q", "--maxfail=3"], "pytest tests/ -q --maxfail=3"
+        if has_pytest:
+            return [sys.executable, "-m", "pytest", "tests/", "-q", "--maxfail=3"], "pytest tests/ -q --maxfail=3"
+        return [sys.executable, "-m", "unittest", "discover", "-s", "tests"], "unittest discover -s tests"
     return None
 
 
