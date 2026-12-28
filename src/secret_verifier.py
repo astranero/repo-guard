@@ -244,7 +244,10 @@ class _HttpsAttempt:
 def _extract_iso_expiry(epoch_or_iso: Any) -> tuple[str | None, bool]:
     now, dt = datetime.now(timezone.utc), None
     if isinstance(epoch_or_iso, (int, float)):
-        dt = datetime.fromtimestamp(float(epoch_or_iso), tz=timezone.utc)
+        try:
+            dt = datetime.fromtimestamp(float(epoch_or_iso), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            dt = None
     elif isinstance(epoch_or_iso, str):
         try:
             dt = datetime.fromisoformat(epoch_or_iso.replace("Z", "+00:00"))

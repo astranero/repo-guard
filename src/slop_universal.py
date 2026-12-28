@@ -90,16 +90,18 @@ class UniversalSlopDetector:
                 self.findings.extend(cached)
                 return
 
+        import test_integrity
+
         start_idx = len(self.findings)
         lang = ts_engine.language_for_ext(filepath.suffix)
-        is_test = "test" in rel_path.lower() or "spec" in rel_path.lower()
+        is_test = test_integrity.is_test_path(rel_path)
 
         self._check_line_heuristics(lines, rel_path)
         self._check_bare_catch(lines, rel_path)
         if not is_test:
             self._check_universal_security(source, lines, lang, rel_path)
         check_formatting_consistency(source, rel_path, self.findings)
-        if "test" not in rel_path.lower() and lang:
+        if not is_test and lang:
             self._check_universal_ast(source, lang, rel_path)
 
         if cache is not None and cache_key:

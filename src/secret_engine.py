@@ -72,7 +72,7 @@ _TEMPLATE_INTERP_RE = re.compile(
 )
 _BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/=])([A-Za-z0-9+/]{24,}={0,2})(?![A-Za-z0-9+/=])")
 _SECRET_ASSIGN_RE = re.compile(
-    r"\b([A-Za-z_][A-Za-z0-9_]*(?:secret|token|api[_-]?key|passwd|password|credential|auth[_-]?key|private[_-]?key)[A-Za-z0-9_]*)"
+    r"\b([A-Za-z_][A-Za-z0-9_]{0,40}(?:secret|token|api[_-]?key|passwd|password|credential|auth[_-]?key|private[_-]?key)[A-Za-z0-9_]{0,30})"
     r"\s*[=:]\s*['\"]([^'\"\n]{12,160})['\"]",
     re.IGNORECASE,
 )

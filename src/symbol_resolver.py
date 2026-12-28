@@ -60,22 +60,30 @@ def _find_scip_snapshot(root: Path) -> Path | None:
     return None
 
 
-def _extract_py_imports(source: str) -> dict[str, str]:
+def _record_py_import_from(node: ast.ImportFrom, pkg_parts: list[str], imports: dict[str, str]) -> None:
+    lvl = int(getattr(node, "level", 0) or 0)
+    base_parts = pkg_parts[: max(0, len(pkg_parts) - (lvl - 1))] if lvl > 0 else []
+    mod_parts = base_parts + (node.module.split(".") if node.module else [])
+    mod_path = "/".join(p for p in mod_parts if p and p != ".")
+    for alias in node.names:
+        local = alias.asname or alias.name
+        target = f"{mod_path}/{alias.name}" if (lvl > 0 and not node.module) else f"{mod_path}:{alias.name}"
+        imports[local] = target.lstrip("/")
+
+
+def _extract_py_imports(source: str, rel_file: str = "") -> dict[str, str]:
     imports: dict[str, str] = {}
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return imports
+    pkg_parts = list(Path(rel_file).parent.parts) if rel_file else []
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            mod_path = node.module.replace(".", "/")
-            for alias in node.names:
-                local = alias.asname or alias.name
-                imports[local] = f"{mod_path}:{alias.name}"
+        if isinstance(node, ast.ImportFrom):
+            _record_py_import_from(node, pkg_parts, imports)
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                local = alias.asname or alias.name.split(".")[0]
-                imports[local] = alias.name.replace(".", "/")
+                imports[alias.asname or alias.name.split(".")[0]] = alias.name.replace(".", "/")
     return imports
 
 
@@ -133,7 +141,7 @@ def _build_tree_sitter_index(root: Path) -> dict[str, Any]:
         files_scanned += 1
         definitions.extend(_extract_file_defs(rel, source, lang))
         if lang == "python":
-            imports_by_file[rel] = _extract_py_imports(source)
+            imports_by_file[rel] = _extract_py_imports(source, rel)
         elif lang in ("typescript", "tsx", "javascript"):
             imports_by_file[rel] = _extract_ts_imports(source)
     by_name: dict[str, list[dict[str, Any]]] = {}
@@ -150,20 +158,54 @@ def _build_tree_sitter_index(root: Path) -> dict[str, Any]:
     }
 
 
+def _parse_scip_occ(rel: str, occ: Any) -> dict[str, Any] | None:
+    if not isinstance(occ, dict):
+        return None
+    roles = int(occ.get("symbol_roles") or occ.get("symbolRoles") or 0)
+    if not (roles & 1):
+        return None
+    sym = str(occ.get("symbol") or "")
+    name = re.split(r"[/#.:()]", sym.rstrip(".#()"))[-1] if sym else ""
+    if not name:
+        return None
+    rng = occ.get("range")
+    line = int(rng[0]) + 1 if isinstance(rng, list) and rng else 1
+    return {"symbol": sym, "name": name, "kind": "symbol", "file": rel, "line": line}
+
+
+def _extract_scip_documents_defs(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    defs: list[dict[str, Any]] = []
+    for doc in raw.get("documents") or ():
+        if not isinstance(doc, dict):
+            continue
+        rel = str(doc.get("relative_path") or doc.get("relativePath") or "")
+        for occ in doc.get("occurrences") or ():
+            if entry := _parse_scip_occ(rel, occ):
+                defs.append(entry)
+    return defs
+
+
+def _resolve_scip_defs(raw: dict[str, Any]) -> list[dict[str, Any]] | None:
+    raw_defs = raw.get("definitions")
+    if isinstance(raw_defs, list):
+        return [d for d in raw_defs if isinstance(d, dict) and d.get("name")]
+    if isinstance(raw.get("documents"), list):
+        return _extract_scip_documents_defs(raw)
+    return None
+
+
 def _load_scip_index(scip_path: Path, root: Path) -> dict[str, Any] | None:
     try:
         raw = json.loads(scip_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(raw, dict):
-        return None
-    defs = raw.get("definitions")
-    if not isinstance(defs, list):
+    defs = _resolve_scip_defs(raw) if isinstance(raw, dict) else None
+    if defs is None:
         return None
     by_name: dict[str, list[dict[str, Any]]] = {}
     for d in defs:
-        if isinstance(d, dict) and d.get("name"):
-            by_name.setdefault(str(d["name"]), []).append(d)
+        by_name.setdefault(str(d["name"]), []).append(d)
+    imports = raw.get("imports_by_file")
     return {
         "schema": str(raw.get("schema") or "repo-guard.scip.v1"),
         "tier_used": "scip",
@@ -172,7 +214,7 @@ def _load_scip_index(scip_path: Path, root: Path) -> dict[str, Any] | None:
         "files_scanned": int(raw.get("files_scanned") or len({d.get("file") for d in defs})),
         "definitions": defs,
         "by_name": by_name,
-        "imports_by_file": dict(raw.get("imports_by_file") or {}),
+        "imports_by_file": dict(imports) if isinstance(imports, dict) else {},
     }
 
 
@@ -205,7 +247,8 @@ def build_symbol_index(root: Path | str, *, enable_lsp: bool = False) -> dict[st
     idx = _build_tree_sitter_index(root_path)
     backends = detect_lsp_backends()
     idx["lsp_backends"] = backends
-    if enable_lsp and any(b["available"] for b in backends.values()):
+    repo_langs = {str(d.get("lang") or "").replace("tsx", "typescript") for d in idx["definitions"]}
+    if enable_lsp and any((backends.get(lg) or {}).get("available") for lg in repo_langs):
         idx["lsp_assisted"] = True
     return idx
 

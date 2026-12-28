@@ -15,6 +15,7 @@ Example `.repo-guard/config.json`:
   "disabled": ["docs", "types"]
 }
 """
+import copy
 import json
 from pathlib import Path
 
@@ -58,7 +59,7 @@ DEFAULTS = {
         # many code lines they are reported but never gate.
         "min_code_lines_for_gate": 200,
         # Estimated remediation effort per finding severity, in minutes.
-        "remediation_minutes": {"high": 60, "medium": 30, "low": 10, "info": 0},
+        "remediation_minutes": {"critical": 120, "high": 60, "medium": 30, "low": 10, "info": 0},
         # Development-cost convention used as the TDR denominator.
         "dev_minutes_per_line": 30,
     },
@@ -116,15 +117,16 @@ def _deep_merge(base: dict, override: dict) -> dict:
 
 def load(root) -> dict:
     """Return effective config for `root` (defaults + `.repo-guard/config.json` or `.ai/config.json`)."""
+    base = copy.deepcopy(DEFAULTS)
     path = state_paths.resolve_read_path(root, "config.json")
     if not path.exists():
-        return {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
-                for k, v in DEFAULTS.items()}
+        return base
     try:
-        user = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        user = raw if isinstance(raw, dict) else {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         user = {}
-    return _deep_merge(DEFAULTS, user)
+    return _deep_merge(base, user)
 
 
 def is_disabled(cfg: dict, category: str) -> bool:

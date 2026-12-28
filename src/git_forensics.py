@@ -223,7 +223,7 @@ def _file_loc_map(root: Path, paths: set[str]) -> dict[str, int]:
     return locs
 
 
-_SEVERITY_WEIGHTS = {"high": 10, "medium": 4, "low": 1, "info": 0}
+_SEVERITY_WEIGHTS = {"critical": 20, "high": 10, "medium": 4, "low": 1, "info": 0}
 _SECURITY_CATEGORIES = check_runner.SECURITY_CATEGORIES
 
 
@@ -323,7 +323,9 @@ def _aggregate_finding_points(findings: list[dict[str, Any]]) -> tuple[Counter[s
     sec_pts: Counter[str] = Counter()
     cx_pts: Counter[str] = Counter()
     for finding in findings:
-        fp = str(finding.get("file") or "").replace("\\", "/").lstrip("./")
+        fp = str(finding.get("file") or "").replace("\\", "/")
+        while fp.startswith("./"):
+            fp = fp[2:]
         sev = str(finding.get("severity") or "low").lower()
         weight = _SEVERITY_WEIGHTS.get(sev, 1)
         cat = str(finding.get("category") or "").lower()

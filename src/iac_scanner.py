@@ -380,7 +380,7 @@ def _check_k8s_caps(doc_lines: list[str], start_line: int, rel_path: str, out: l
             continue
         if stripped.startswith("add:"):
             in_add, add_ind = True, ind
-        elif in_add and ind <= add_ind:
+        elif in_add and (ind < add_ind or (ind == add_ind and not stripped.startswith("-"))):
             in_add = False
         if in_add and any(re.search(rf"\b{cap}\b", stripped) for cap in _DANGEROUS_CAPS):
             out.append(_finding("repo-guard/k8s/dangerous-capability", rel_path, start_line + offset, f"Container adds dangerous Linux capability (`{stripped}`)."))
@@ -435,8 +435,13 @@ def scan_k8s_and_helm(root: Path | str, *, run_external: bool = False) -> list[d
     state["findings"].extend(_finding("repo-guard/k8s/missing-network-policy", rel, ln, f"{kind} in namespace '{ns}' has no companion NetworkPolicy.") for kind, rel, ln, ns in state["workloads"] if ns not in state["netpol_ns"])
     _ = run_external
     return state["findings"]
-def _is_safe_tar_member(member: tarfile.TarInfo) -> bool:
-    return member.isfile() and 0 <= member.size <= _MAX_MEMBER_BYTES and ".." not in Path(member.name.replace("\\", "/")).parts
+def _strip_dot_slash(raw: str) -> str:
+    s = raw.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lstrip("/")
+def _is_safe_tar_member(member: tarfile.TarInfo, *, max_bytes: int = _MAX_MEMBER_BYTES) -> bool:
+    return member.isfile() and 0 <= member.size <= max_bytes and ".." not in Path(member.name.replace("\\", "/")).parts
 def _parse_os_pkg_db(text: str, is_dpkg: bool) -> list[dict[str, str]]:
     pkgs, eco, ptype = [], ("Debian" if is_dpkg else "Alpine"), ("deb/debian" if is_dpkg else "apk/alpine")
     nk, vk = ("Package", "Version") if is_dpkg else ("P", "V")
@@ -458,7 +463,7 @@ def _scan_oci_text_secrets(text: str, label: str, out: list[dict[str, Any]]) -> 
         elif (m := _OCI_KV_RE.match(line)) and not security_rules.is_placeholder_secret(m.group(2)) and secret_engine.is_likely_high_randomness_secret(m.group(2)):
             out.append(_finding("repo-guard/oci/baked-secret", label, lineno, f"High-randomness secret baked into image layer for `{m.group(1)}`."))
 def _inspect_layer_member(tar_obj: tarfile.TarFile, member: tarfile.TarInfo, tar_label: str, state: dict[str, Any]) -> None:
-    norm = member.name.replace("\\", "/").lstrip("./").lstrip("/")
+    norm = _strip_dot_slash(member.name)
     entry_label, is_secret, is_pkg_db = f"{tar_label}!/{norm}", _is_baked_secret_path(norm), norm in ("var/lib/dpkg/status", "lib/apk/db/installed")
     if is_secret:
         state["findings"].append(_finding("repo-guard/oci/baked-secret-file", entry_label, 1, f"Sensitive secret/key file `{norm}` baked into OCI image layer."))
@@ -497,11 +502,11 @@ def _layers_from_oci_index(outer: tarfile.TarFile, members: dict[str, tarfile.Ta
 def _resolve_oci_layer_paths(outer: tarfile.TarFile, members: dict[str, tarfile.TarInfo]) -> list[str]:
     docs = _read_tar_json(outer, members.get("manifest.json"))
     if isinstance(docs, list):
-        return [lp.lstrip("./") for doc in docs if isinstance(doc, dict) for lp in (doc.get("Layers") or [])][:_MAX_LAYERS]
+        return [_strip_dot_slash(lp) for doc in docs if isinstance(doc, dict) for lp in (doc.get("Layers") or [])][:_MAX_LAYERS]
     idx = _read_tar_json(outer, members.get("index.json"))
     return _layers_from_oci_index(outer, members, idx) if isinstance(idx, dict) else []
 def _scan_outer_tar(outer: tarfile.TarFile, tar_name: str, state: dict[str, Any]) -> None:
-    members = {m.name.lstrip("./"): m for m in outer.getmembers() if _is_safe_tar_member(m)}
+    members = {_strip_dot_slash(m.name): m for m in outer.getmembers() if _is_safe_tar_member(m, max_bytes=_MAX_TOTAL_BYTES)}
     layer_paths = _resolve_oci_layer_paths(outer, members)
     if not layer_paths:
         state["layers"] = 1

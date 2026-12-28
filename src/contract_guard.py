@@ -186,10 +186,17 @@ def _extract_then_targets(source: str) -> list[str]:
     return targets
 
 
+def _strip_dot_slash(raw: str) -> str:
+    s = raw.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
 def check_if_this_then_that(root: Path | str, changed_files: list[str]) -> dict[str, Any]:
     """Verify Tricorder `LINT.IfChange` / `LINT.ThenChange(target)` tandem-edit contracts."""
     root_path = Path(root).expanduser().resolve()
-    changed_set = {f.replace("\\", "/").lstrip("./") for f in changed_files}
+    changed_set = {_strip_dot_slash(f) for f in changed_files}
     violations: list[dict[str, Any]] = []
     for rel in sorted(changed_set):
         cand = (root_path / rel).resolve()

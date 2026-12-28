@@ -45,10 +45,13 @@ def load(root) -> set:
     if not p.exists():
         return set()
     try:
-        data = json.loads(p.read_text())
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return set()
-    return set(data.get("fingerprints", []))
+    if not isinstance(data, dict):
+        return set()
+    fps = data.get("fingerprints")
+    return set(fps) if isinstance(fps, list) else set()
 
 
 def write(root, findings) -> Path:

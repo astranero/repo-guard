@@ -380,13 +380,23 @@ def _validate_suppression(sup: dict[str, Any], finding: dict[str, Any], today_da
         return False, {"severity": "high", "category": "policy", "rule_id": "repo-guard/policy/expired-suppression", "message": f"Expired suppression for {rule_id}: expired on {expires_date.isoformat()} (reason: {reason}).", "file": rel_file, "line": line_num, "confidence": 1.0}
     return True, None
 
+def _match_suppression(raw: dict[str, Any], suppressions: list[dict[str, Any]], root_path: Path | None) -> dict[str, Any] | None:
+    """Find a configured or inline rule-matching suppression for one finding."""
+    ast_fp, coords = compute_ast_fingerprint(raw, root_path), _finding_coords(raw, root_path)
+    sup = next((e for e in suppressions if isinstance(e, dict) and _entry_matches_finding(e, ast_fp, coords, root_path)), None)
+    if sup is not None:
+        return sup
+    inline_sup = _read_inline_suppression(raw, root_path)
+    if inline_sup is not None and (not inline_sup.get("rule_id") or inline_sup["rule_id"] == coords[2]):
+        return inline_sup
+    return None
+
+
 def _partition_suppressions(findings: list[dict[str, Any]], suppressions: list[dict[str, Any]], today_date: datetime.date, root_path: Path | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Split findings into `(active, suppressed, policy_findings, expired_findings)`."""
     active, suppressed, policy_findings, expired_findings = [], [], [], []
     for raw in findings:
-        ast_fp, coords = compute_ast_fingerprint(raw, root_path), _finding_coords(raw, root_path)
-        sup = next((e for e in suppressions if isinstance(e, dict) and _entry_matches_finding(e, ast_fp, coords, root_path)), None)
-        sup = sup if sup is not None else _read_inline_suppression(raw, root_path)
+        sup = _match_suppression(raw, suppressions, root_path)
         if sup is None:
             active.append(raw)
             continue

@@ -152,10 +152,17 @@ def _extract_cra_ready(doc: dict[str, Any], sbom_score: float | None) -> int:
         if val is not None: return int(bool(val))
     sbom_obj = doc.get("sbom") if isinstance(doc.get("sbom"), dict) else {}
     return int(sbom_score is not None and float(sbom_score) >= 80.0 and not sbom_obj.get("missing_lockfiles") and not sbom_obj.get("unpinned"))
+def _classify_spdx3_graph(doc: dict[str, Any]) -> str:
+    graph = _list_dicts(doc.get("@graph"))
+    if any(str(n.get("type", "")).startswith("security_Vex") for n in graph):
+        return "vex"
+    return "sbom" if any(n.get("type") == "software_Package" for n in graph) else "vex"
+
+
 def _classify_artifact(doc: dict[str, Any], path: Path) -> str:
     if doc.get("version") == "2.1.0" and isinstance(doc.get("runs"), list): return "sarif"
     if doc.get("bomFormat") == "CycloneDX" or str(doc.get("spdxVersion", "")).startswith("SPDX-2."): return "sbom"
-    if _is_spdx_jsonld(doc): return "sbom" if any(n.get("type") == "software_Package" for n in _list_dicts(doc.get("@graph"))) else "vex"
+    if _is_spdx_jsonld(doc): return _classify_spdx3_graph(doc)
     if isinstance(doc.get("statements"), list): return "vex"
     return "summary" if _is_summary_doc(doc) else ("sarif" if path.suffix.lower() == ".sarif" else "")
 def _parse_openvex(doc: dict[str, Any]) -> list[dict[str, Any]]:
@@ -233,6 +240,7 @@ class FleetStore:
         upsert_sql = "INSERT INTO repos (repo_id, name, path, scanned_at, passed, quality_score, security_score, drift_score, sbom_score, total_findings, high_count, cra_ready) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(repo_id) DO UPDATE SET name=excluded.name, path=excluded.path, scanned_at=excluded.scanned_at, passed=excluded.passed, quality_score=excluded.quality_score, security_score=excluded.security_score, drift_score=excluded.drift_score, sbom_score=excluded.sbom_score, total_findings=excluded.total_findings, high_count=excluded.high_count, cra_ready=excluded.cra_ready"
         with self._conn:
             self._conn.execute(upsert_sql, (rid, _first_str(doc, "project_name", "name", default=rid), _first_str(doc, "path", "project_path"), _first_str(doc, "scanned_at", "timestamp", default=_utc_now()), int(bool(passed_val)), scores.get("quality"), scores.get("security"), scores.get("drift"), sbom_score, int(doc.get("total_findings", len(findings))), int(doc.get("high_count", high_cnt)), _extract_cra_ready(doc, sbom_score)))
+            self._conn.execute("DELETE FROM findings WHERE repo_id = ?", (rid,))
             for item in findings: self._insert_finding(rid, item)
             if findings: self._sync_finding_counts(rid)
             self._ingest_summary_pkgs(rid, doc)

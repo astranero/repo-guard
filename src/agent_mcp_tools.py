@@ -146,7 +146,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "new_text": {"type": "string", "description": "Full candidate file contents to verify."},
                 "finding": {"type": "object", "description": "Target finding dict that must be resolved."},
                 "commit": {"type": "boolean", "description": "Atomically write to disk if all enabled gates pass (default false)."},
-                "run_tests": {"type": "boolean", "description": "Run Gate 4 local unit test proof (default false)."},
+                "run_tests": {"type": "boolean", "description": "Run Gate 4 local unit test proof (default true)."},
             },
             "required": ["path", "file", "new_text"],
         },
@@ -210,6 +210,20 @@ def _run_path_analyzer(
     return getattr(mod, func_name)(target)
 
 
+def _safe_output_path(raw_out: Any, target: Path, workspace_root: Path | None = None) -> str | None:
+    """Resolve an optional MCP output path strictly inside `target` or `workspace_root`."""
+    if not raw_out:
+        return None
+    bases = [target.resolve()]
+    if workspace_root is not None:
+        bases.append(workspace_root.resolve())
+    cand = Path(str(raw_out)).expanduser()
+    resolved = cand.resolve() if cand.is_absolute() else (bases[0] / cand).resolve()
+    if not any(resolved.is_relative_to(b) for b in bases):
+        raise PermissionError(f"Output path outside project/workspace root is forbidden: {raw_out}")
+    return str(resolved)
+
+
 def _mcp_analyze_project(args: dict[str, Any], default_root: Path) -> dict[str, Any]:
     """Execute full project analysis for `rg_analyze_project`."""
     import dashboard_server as ds
@@ -217,6 +231,12 @@ def _mcp_analyze_project(args: dict[str, Any], default_root: Path) -> dict[str, 
     target = resolve_target_path(args.get("path"), default_root)
     if not target.is_dir():
         return {"error": f"Project directory not found: {target}"}
+    try:
+        html_out = _safe_output_path(args.get("html_output"), target, default_root)
+        sbom_out = _safe_output_path(args.get("sbom_output"), target, default_root)
+        vex_out = _safe_output_path(args.get("vex_output"), target, default_root)
+    except PermissionError as exc:
+        return {"error": str(exc)}
     res = ds.run_full_analysis(
         target,
         include_sca=bool(args.get("include_sca", True)),
@@ -224,10 +244,10 @@ def _mcp_analyze_project(args: dict[str, Any], default_root: Path) -> dict[str, 
         include_ai_guard=bool(args.get("include_ai_guard", True)),
         scan_history=bool(args.get("scan_history", False)),
         threshold=float(args.get("threshold", 70.0)),
-        html_output=args.get("html_output"),
-        sbom_output=args.get("sbom_output"),
+        html_output=html_out,
+        sbom_output=sbom_out,
         sbom_profile=str(args.get("sbom_profile") or "standard"),
-        vex_output=args.get("vex_output"),
+        vex_output=vex_out,
     )
     sbom_sum = res.get("sbom_summary") or {}
     return {
@@ -304,7 +324,11 @@ def _mcp_generate_sbom(args: dict[str, Any], default_root: Path) -> dict[str, An
 
     written = None
     if args.get("output_path"):
-        out_p = _rep.write_report_file(str(args["output_path"]), json.dumps(doc, indent=2) + "\n")
+        try:
+            safe_out = _safe_output_path(args["output_path"], target, default_root)
+        except PermissionError as exc:
+            return {"error": str(exc)}
+        out_p = _rep.write_report_file(str(safe_out), json.dumps(doc, indent=2) + "\n")
         written = str(out_p)
     return {
         "project_name": inv.project_name,
@@ -426,10 +450,12 @@ def _mcp_apply_and_verify(args: dict[str, Any], default_root: Path) -> dict[str,
         return {"ok": False, "passed": False, "error": f"File not found: {rel_file}"}
     safe_rel = str(fpath.relative_to(target.resolve())).replace("\\", "/")
     old_text = fpath.read_text(encoding="utf-8", errors="replace")
-    new_text = str(args.get("new_text") or "")
+    raw_new = args.get("new_text")
+    if not isinstance(raw_new, str) or (bool(args.get("commit", False)) and old_text.strip() and not raw_new.strip()):
+        return {"ok": False, "passed": False, "error": "Missing or empty 'new_text' string argument"}
     finding = args.get("finding") if isinstance(args.get("finding"), dict) else {}
     return structural_autofix.verify_patch_shadow(
-        target, safe_rel, old_text, new_text, finding,
+        target, safe_rel, old_text, raw_new, finding,
         commit=bool(args.get("commit", False)), run_tests=bool(args.get("run_tests", True)),
     )
 
@@ -489,7 +515,7 @@ def handle_mcp_tool_call(name: str, args: dict[str, Any], default_root: Path) ->
 
 def _mcp_initialize_result(req: dict[str, Any]) -> dict[str, Any]:
     """Build the MCP JSON-RPC `initialize` result payload."""
-    params = req.get("params") or {}
+    params = req.get("params") if isinstance(req.get("params"), dict) else {}
     proto = str(params.get("protocolVersion") or "2025-03-26")
     return {
         "protocolVersion": proto,
@@ -505,9 +531,10 @@ def _mcp_initialize_result(req: dict[str, Any]) -> dict[str, Any]:
 
 def _mcp_execute_tool_call(req: dict[str, Any], default_root: Path) -> dict[str, Any]:
     """Dispatch an MCP `tools/call` request with stdout redirected to stderr."""
-    params = req.get("params") or {}
+    params = req.get("params") if isinstance(req.get("params"), dict) else {}
     tool_name = str(params.get("name") or "")
-    tool_args = params.get("arguments") or {}
+    raw_args = params.get("arguments")
+    tool_args = raw_args if isinstance(raw_args, dict) else {}
     try:
         # Never allow accidental stdout prints inside analyzers to corrupt MCP stdio framing.
         with contextlib.redirect_stdout(sys.stderr):

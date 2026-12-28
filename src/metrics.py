@@ -121,7 +121,7 @@ def technical_debt_ratio(findings, code_lines: int, cfg: dict = None) -> dict:
     configurable estimates, not measurements.
     """
     mcfg = (cfg or {}).get("metrics", {})
-    per_sev = {**{"high": 60, "medium": 30, "low": 10, "info": 0},
+    per_sev = {**{"critical": 120, "high": 60, "medium": 30, "low": 10, "info": 0},
                **(mcfg.get("remediation_minutes") or {})}
     dev_per_line = mcfg.get("dev_minutes_per_line", 30)
 
@@ -162,7 +162,7 @@ def _measure_source_file(filepath: Path) -> dict | None:
     if not lang:
         return None
     name = filepath.name.lower()
-    if "test" in name or "spec" in name:
+    if name.startswith("test_") or name.endswith(("_test.py", "_test.go", ".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx")):
         return None
     try:
         src = filepath.read_text(errors="replace")

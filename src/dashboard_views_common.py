@@ -12,9 +12,9 @@ from typing import Any
 
 from sarif_reporter import normalize_posix_path
 
-SEVERITY_WEIGHTS = {"high": 4, "medium": 3, "low": 2, "info": 1}
-RISK_POINTS = {"high": 10, "medium": 4, "low": 1, "info": 0}
-SECURITY_CATS = frozenset({"security", "ai_guard", "dependency", "supply_chain", "license"})
+SEVERITY_WEIGHTS = {"critical": 5, "high": 4, "medium": 3, "low": 2, "info": 1}
+RISK_POINTS = {"critical": 20, "high": 10, "medium": 4, "low": 1, "info": 0}
+SECURITY_CATS = frozenset({"security", "ai_guard", "ai_appsec", "iac", "malware", "dependency", "supply_chain", "license"})
 
 CAT_LABELS = {
     "security": "Security",

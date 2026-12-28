@@ -501,9 +501,11 @@ def verify_patch_shadow(root: Path | str, rel_file: str, old_text: str, new_text
     """Run the 4-gate (+ optional reproducer) shadow oracle; only commit when all enabled gates pass."""
     if set(options) - {"commit", "run_typecheck", "run_tests", "timeout", "reproducer_code"}:
         raise TypeError("Unexpected keyword argument(s) passed to verify_patch_shadow")
-    root_path, target_path = Path(root).expanduser().resolve(), _safe_resolve_inside(Path(root).expanduser().resolve(), rel_file)
+    root_path = Path(root).expanduser().resolve()
+    target_path = _safe_resolve_inside(root_path, rel_file)
+    safe_rel = target_path.relative_to(root_path).as_posix()
     lang = ts_engine.language_for_ext(target_path.suffix) or "python"
-    ctx = {"root": root_path, "rel": rel_file, "old": old_text, "new": new_text, "lang": lang}
+    ctx = {"root": root_path, "rel": safe_rel, "old": old_text, "new": new_text, "lang": lang}
     pipeline = _build_shadow_pipeline(ctx, target_finding, options)
     gates, failed_gate = {}, None
     for name, runner in pipeline:
@@ -519,9 +521,11 @@ def verify_patch_shadow(root: Path | str, rel_file: str, old_text: str, new_text
 class BoundedRepairSession:
     """CRC bounded recovery loop capped at 3 attempts: L1 slice -> reflect_replan -> escalate_tier -> escalate_to_human."""
     MAX_ATTEMPTS: int = 3
-    def __init__(self, root: Path | str, finding: dict[str, Any], *, max_attempts: int = 3, run_typecheck: bool = False, run_tests: bool = True) -> None:
+    def __init__(self, root: Path | str, finding: dict[str, Any], *, max_attempts: int = 3, **opts: Any) -> None:
         self.root, self.finding, self.max_attempts = Path(root).expanduser().resolve(), dict(finding), min(max(1, int(max_attempts)), self.MAX_ATTEMPTS)
-        self.run_typecheck, self.run_tests, self.slice_info = run_typecheck, run_tests, extract_repair_slice(self.root, finding)
+        self.run_typecheck, self.run_tests, self.slice_info = bool(opts.get("run_typecheck", False)), bool(opts.get("run_tests", True)), extract_repair_slice(self.root, finding)
+        self.reproducer_code: str | None = opts.get("reproducer_code")
+        self.timeout: int = int(opts.get("timeout", 30))
         self.rel_file = _s(self.slice_info, "file")
         self.target_path = _safe_resolve_inside(self.root, self.rel_file)
         self.original_text, self.attempts, self.state, self.resolved, self.history = self.target_path.read_text(encoding="utf-8", errors="replace"), 0, "l1_slice", False, []
@@ -539,9 +543,11 @@ class BoundedRepairSession:
         return ctx
     def submit_patch(self, candidate: str, *, commit: bool = False, is_node_replacement: bool = False) -> dict[str, Any]:
         """Evaluate one candidate patch through the 4-gate oracle under the 3-attempt hard cap."""
+        if self.resolved:
+            return {"ok": True, "accepted": False, "committed": False, "attempt": self.attempts, "max_attempts": self.max_attempts, "state": "resolved", "message": "Repair session already resolved; no further mutations allowed.", "history": list(self.history)}
         if self.state == "escalate_to_human" or self.attempts >= self.max_attempts:
             self.state = "escalate_to_human"
-            return {"ok": False, "accepted": False, "committed": False, "attempt": self.attempts, "max_attempts": self.max_attempts, "state": "escalate_to_human", "error": "max_attempts_exceeded", "reasoning_tier": "human", "message": "Repair budget exhausted (3/3 attempts failed); refusing further mutations. Workspace untouched.", "history": list(self.history)}
+            return {"ok": False, "accepted": False, "committed": False, "attempt": self.attempts, "max_attempts": self.max_attempts, "state": "escalate_to_human", "error": "max_attempts_exceeded", "reasoning_tier": "human", "message": f"Repair budget exhausted ({self.attempts}/{self.max_attempts} attempts failed); refusing further mutations. Workspace untouched.", "history": list(self.history)}
         self.attempts += 1
         new_text = candidate
         if is_node_replacement:
@@ -549,7 +555,7 @@ class BoundedRepairSession:
             if not repl["ok"]:
                 return self._record_failure({"ok": False, "passed": False, "committed": False, "failed_gate": "syntax", "error": f"AST node replacement failed: {repl['error']}", "gates": {}})
             new_text = str(repl["new_source"])
-        ver = verify_patch_shadow(self.root, self.rel_file, self.original_text, new_text, self.finding, commit=commit, run_typecheck=self.run_typecheck, run_tests=self.run_tests)
+        ver = verify_patch_shadow(self.root, self.rel_file, self.original_text, new_text, self.finding, commit=commit, run_typecheck=self.run_typecheck, run_tests=self.run_tests, timeout=self.timeout, reproducer_code=self.reproducer_code)
         if ver["passed"]:
             self.resolved, self.state = True, "resolved"; self.history.append({"attempt": self.attempts, "state": "resolved", "passed": True, "failure_trace": ""})
             return {"ok": True, "accepted": True, "committed": ver["committed"], "attempt": self.attempts, "max_attempts": self.max_attempts, "state": "resolved", "verification": ver, "next_context": None}

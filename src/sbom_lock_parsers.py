@@ -96,13 +96,14 @@ def parse_sri_hash(integrity: str) -> dict[str, str] | None:
     alg, b64 = integrity.split("-", 1)
     alg_map = {"sha256": "SHA-256", "sha384": "SHA-384", "sha512": "SHA-512", "sha1": "SHA-1"}
     cdx_alg = alg_map.get(alg.lower())
-    if not cdx_alg:
+    token = b64.strip().split()[0] if b64.strip() else ""
+    if not cdx_alg or not token:
         return None
     try:
-        hex_digest = base64.b64decode(b64.split()[0]).hex()
+        raw_bytes = base64.b64decode(token, validate=True)
     except (ValueError, TypeError):
         return None
-    return {"alg": cdx_alg, "content": hex_digest}
+    return {"alg": cdx_alg, "content": raw_bytes.hex()} if raw_bytes else None
 
 
 def parse_prefixed_hash(raw: str) -> dict[str, str] | None:

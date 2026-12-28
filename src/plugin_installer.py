@@ -29,6 +29,10 @@ HOOK_CONFIG_RELS: dict[str, Path] = {
     "codex": Path(".codex") / "hooks.json",
 }
 _RG_HOOK_CMD_RE = re.compile(r"\b(?:repo-guard|ai-repo)\s+hook\b")
+_PRE_TOOL_MATCHER = (
+    "run_command|write_file|write_to_file|edit_file|"
+    "replace_file_content|multi_replace_file_content"
+)
 _POST_TOOL_MATCHER = (
     "run_command|write_file|write_to_file|edit_file|"
     "replace_file_content|multi_replace_file_content|call_mcp_tool|mcp_tool"
@@ -63,7 +67,7 @@ def render_antigravity_hooks_json(mode: str = "auto") -> str:
         raise ValueError(f"Unsupported hook mode: {mode}")
     group: dict[str, Any] = {
         "PreToolUse": [{
-            "matcher": "run_command",
+            "matcher": _PRE_TOOL_MATCHER,
             "hooks": [{"type": "command", "command": _antigravity_hook_cmd("pre-tool", mode), "timeout": 10}],
         }],
         "PostToolUse": [{
@@ -165,14 +169,13 @@ def install_plugin(
 
 
 def _load_json_dict(path: Path) -> dict[str, Any]:
-    """Read an existing JSON object from `path`, returning `{}` on absence or parse failure."""
+    """Read an existing JSON object from `path`, raising ValueError on malformed JSON."""
     if not path.is_file():
         return {}
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        return loaded if isinstance(loaded, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Expected JSON object in {path}")
+    return loaded
 
 
 def _is_rg_hook_entry(entry: Any) -> bool:

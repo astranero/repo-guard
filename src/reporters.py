@@ -30,7 +30,7 @@ __all__ = [
     "get_tool_version", "normalize_uri", "parse_related_locations", "write_report_file",
 ]
 
-_SECURITY_CATS = frozenset({"security", "ai_guard", "dependency", "supply_chain", "license"})
+_SECURITY_CATS = frozenset({"security", "ai_guard", "ai_appsec", "iac", "malware", "dependency", "supply_chain", "license"})
 _HTML_OPTION_KEYS = frozenset({
     "metrics", "metadata", "sbom", "ai_guard", "gate", "forensics", "history", "workbench",
 })
@@ -133,17 +133,20 @@ def _ensure_security_score(
     """Populate a derived security score when the caller did not supply one."""
     if "security" in effective_scores:
         return
+    sec_crits = 0
     sec_highs = 0
     sec_meds = 0
     for item in findings:
         if item.get("category") not in _SECURITY_CATS:
             continue
         sev = item.get("severity")
-        if sev == "high":
+        if sev == "critical":
+            sec_crits += 1
+        elif sev == "high":
             sec_highs += 1
         elif sev == "medium":
             sec_meds += 1
-    effective_scores["security"] = max(0.0, 100.0 - sec_highs * 15.0 - sec_meds * 5.0)
+    effective_scores["security"] = max(0.0, 100.0 - sec_crits * 25.0 - sec_highs * 15.0 - sec_meds * 5.0)
 
 
 def _resolve_effective_gate(
@@ -155,7 +158,7 @@ def _resolve_effective_gate(
         return gate
     blocking = [
         f for f in findings
-        if f.get("severity") == "high" and f.get("category") != "structure"
+        if f.get("severity") in ("critical", "high") and f.get("category") != "structure"
     ]
     return {
         "passed": not blocking,

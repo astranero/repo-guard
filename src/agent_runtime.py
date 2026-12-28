@@ -102,6 +102,21 @@ def _extract_command_and_path(payload: dict[str, Any]) -> tuple[str, str]:
     return cmd, fpath
 
 
+def _parse_install_token(tok: str) -> str | None:
+    """Parse one non-flag install argument token into a package name (supports `@scope/pkg`)."""
+    if not tok or tok.startswith(("-", ".")):
+        return None
+    if tok.startswith("@"):
+        parts = tok.split("/")
+        if len(parts) != 2 or not parts[0][1:] or not parts[1] or ".." in tok:
+            return None
+        tail = re.split(r"[=<>~^!@\[]", parts[1], maxsplit=1)[0].strip("\"'")
+        return f"{parts[0]}/{tail}" if tail else None
+    if "/" in tok:
+        return None
+    return re.split(r"[=<>~^!@\[]", tok, maxsplit=1)[0].strip("\"'") or None
+
+
 def _extract_install_packages(tail: str) -> list[str]:
     """Extract package names from an install argument tail, skipping flags and paths."""
     pkgs: list[str] = []
@@ -114,10 +129,7 @@ def _extract_install_packages(tail: str) -> list[str]:
         if tok in _FLAG_WITH_VALUE:
             skip_next = True
             continue
-        if not tok or tok.startswith("-") or "/" in tok or tok.startswith("."):
-            continue
-        pkg = re.split(r"[=<>~^!@\[]", tok, maxsplit=1)[0].strip("\"'")
-        if pkg:
+        if pkg := _parse_install_token(tok):
             pkgs.append(pkg)
     return pkgs
 

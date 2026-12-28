@@ -10,8 +10,8 @@ Security 2025: 19.7% hallucination rate, 8.7% cross-ecosystem collisions) by com
        - Flags brand-new packages under a configurable release-age cooldown (default 30d).
        - Detects cross-ecosystem collisions (e.g., PyPI miss that exists on npm).
        - Checks repository/homepage hygiene signals.
-  3. `repo-guard doctor`: 7-point diagnostic verifying offline Tree-sitter, LibCST,
-     Semgrep bridge, SQLite AST cache, React SPA bundle, hooks, and MCP rug-pull locks.
+  3. `repo-guard doctor`: 8-point diagnostic verifying offline Tree-sitter, LibCST,
+     Opengrep/Semgrep bridge, SQLite AST cache, React SPA bundle, hooks, MCP locks, and feeds.
 """
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ import os
 import re
 import sqlite3
 import ssl
-import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -34,7 +33,7 @@ from typing import Any
 _LOG = logging.getLogger(__name__)
 _CACHE_TTL_SECONDS = 86_400
 _DEFAULT_COOLDOWN_DAYS = 30
-_VALID_PKG_RE = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9._/@-]{0,127}$")
+_VALID_PKG_RE = re.compile(r"^(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,63}/)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 # Popular adjacent-ecosystem names commonly hallucinated across PyPI <-> npm.
 _NPM_ONLY_COMMON = frozenset({
@@ -49,15 +48,8 @@ _PYPI_ONLY_COMMON = frozenset({
 
 
 def _cache_file() -> Path:
-    base = Path.home() / ".cache" / "repo-guard"
-    try:
-        base.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return base / "pkg-reputation.json"
-    except OSError:
-        uid = getattr(os, "getuid", lambda: "user")()
-        fb = Path(tempfile.gettempdir()) / f"repo-guard-{uid}"
-        fb.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return fb / "pkg-reputation.json"
+    import security_feeds
+    return security_feeds.cache_root() / "pkg-reputation.json"
 
 
 def _load_cache() -> dict[str, Any]:
@@ -72,11 +64,15 @@ def _load_cache() -> dict[str, Any]:
 
 
 def _save_cache(cache: dict[str, Any]) -> None:
+    import security_feeds
     try:
         if len(cache) > 2000:
-            items = sorted(cache.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0))[-1500:]
+            items = sorted(
+                cache.items(),
+                key=lambda kv: float(kv[1].get("ts") or 0) if isinstance(kv[1], dict) else 0.0,
+            )[-1500:]
             cache = dict(items)
-        _cache_file().write_text(json.dumps(cache), encoding="utf-8")
+        security_feeds.atomic_write_json(_cache_file(), cache)
     except OSError:
         pass
 
@@ -273,6 +269,9 @@ def _evaluate_existing_package(
             [],
             [f"Package '{pkg}' is {age}d old (< {cooldown_days}d release-age cooldown) — verify maintainer before installing."],
         )
+    if age is None:
+        next_verdict = "warn" if current_verdict == "allow" else current_verdict
+        return next_verdict, [], [f"Package '{pkg}' has no verified release timestamp (cannot confirm {cooldown_days}d cooldown)."]
     if not has_repo:
         return current_verdict, [], [f"Package '{pkg}' has no linked homepage or source repository metadata."]
     return current_verdict, [], []
@@ -311,7 +310,7 @@ def verify_package(
 
     eco_norm = _normalize_ecosystem(ecosystem)
     pkg = (name or "").strip()
-    if not pkg or not _VALID_PKG_RE.match(pkg):
+    if not pkg or ".." in pkg or not _VALID_PKG_RE.match(pkg):
         return {
             "ecosystem": eco_norm, "package": pkg, "safe": False, "verdict": "block",
             "reasons": ["Invalid or malformed package name."], "registry_checked": False,

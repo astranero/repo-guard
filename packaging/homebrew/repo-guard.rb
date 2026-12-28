@@ -1,7 +1,7 @@
 class RepoGuard < Formula
   include Language::Python::Virtualenv
 
-  desc "Local-first AI-native code quality, AppSec, Datalog IR & EU-CRA compliance workbench"
+  desc "Local-first code quality, AppSec, Datalog IR & EU-CRA compliance CLI"
   homepage "https://github.com/astranero/repo-guard"
   url "https://github.com/astranero/repo-guard/archive/refs/tags/v4.0.0.tar.gz"
   sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"

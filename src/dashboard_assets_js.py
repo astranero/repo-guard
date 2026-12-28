@@ -282,7 +282,7 @@ DASHBOARD_JS_CORE = r"""
       var spdx = {
         spdxVersion: "SPDX-2.3", dataLicense: "CC0-1.0", SPDXID: "SPDXRef-DOCUMENT",
         name: (sbom.project_name || payload.project_name || "project") + "-sbom",
-        creationInfo: { created: now, creators: ["Tool: repo-guard-" + (payload.version || "3.0.0")] },
+        creationInfo: { created: now, creators: ["Tool: repo-guard-" + (payload.version || "4.0.0")] },
         packages: comps.map(function (c, i) {
           return {
             SPDXID: "SPDXRef-Pkg-" + (i + 1), name: c.name, versionInfo: c.version,
@@ -326,7 +326,7 @@ DASHBOARD_JS_CORE = r"""
       bomFormat: "CycloneDX", specVersion: "1.6", version: 1,
       metadata: {
         timestamp: now,
-        tools: { components: [{ type: "application", name: "repo-guard", version: payload.version || "3.0.0" }] },
+        tools: { components: [{ type: "application", name: "repo-guard", version: payload.version || "4.0.0" }] },
         component: { type: "application", name: sbom.project_name || payload.project_name || "project", version: sbom.project_version || "0.0.0" }
       },
       components: comps.map(function (c) {

@@ -1,6 +1,8 @@
+<!-- Experimental LSP4IJ manifest template; pair with a Kotlin/Java RepoGuardLspFactory implementing ProcessStreamConnectionProvider (`repo-guard lsp`). -->
 <idea-plugin>
   <id>dev.astranero.repoguard.lsp</id>
   <name>repo-guard LSP</name>
+  <version>4.0.0</version>
   <vendor url="https://github.com/astranero/repo-guard">astranero</vendor>
   <description>Thin JetBrains LSP 3.17 client attaching to local `repo-guard lsp` over stdio for sub-15ms incremental diagnostics, CWE/OWASP hover cards, and deterministic QuickFixes.</description>
   <depends>com.intellij.modules.platform</depends>

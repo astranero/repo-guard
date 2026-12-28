@@ -292,6 +292,127 @@ class TestAuditHardeningRegressions(unittest.TestCase):
             )
             self.assertEqual(scored_no_cwe["tp"], 0)
 
+    def test_mcp_and_workbench_security_guards(self) -> None:
+        import agent_mcp_tools
+        import workbench_http
+        import workbench_routes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            proj = ws / "app"
+            proj.mkdir(parents=True)
+            (proj / "main.py").write_text("x = 1\n", encoding="utf-8")
+
+            # Sibling path inside workspace allowed; outside workspace/project forbidden.
+            self.assertIsNotNone(agent_mcp_tools._safe_output_path(str(ws / "out" / "r.html"), proj, ws))
+            with self.assertRaises(PermissionError):
+                agent_mcp_tools._safe_output_path(str(Path(tmp) / "outside.html"), proj, ws)
+
+            # Empty new_text on commit=True must refuse without clobbering.
+            res = agent_mcp_tools._mcp_apply_and_verify(
+                {"path": str(proj), "file": "main.py", "line": 1, "new_text": "", "commit": True}, ws,
+            )
+            self.assertIn("error", res)
+            self.assertEqual((proj / "main.py").read_text(encoding="utf-8"), "x = 1\n")
+
+            # Non-dict arguments return a clean JSON-RPC result without crashing.
+            import agent_runtime
+            err_resp = agent_runtime.handle_mcp_request(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "rg_check_diff", "arguments": ["bad"]}},
+                ws,
+            )
+            self.assertIn("result", err_resp)
+            self.assertIn("content", err_resp["result"])
+
+        # Host header hardening + HTML meta escaping.
+        for bad_host in ("", "localhost@evil.com", "127.0.0.1:99999", "127.0.0.1:abc", "localhost/x"):
+            self.assertFalse(workbench_http.is_local_host_header(bad_host), f"Must reject Host: {bad_host!r}")
+        for ok_host in ("127.0.0.1:8765", "localhost:3800", "[::1]:8765"):
+            self.assertTrue(workbench_http.is_local_host_header(ok_host), f"Must allow Host: {ok_host!r}")
+        injected = workbench_routes.inject_auth_meta("<head></head>", 'a"b<script>')
+        self.assertNotIn("<script>", injected)
+        self.assertIn("&quot;", injected)
+
+    def test_ci_gates_inline_rule_id_slopsquat_and_secret_expiry(self) -> None:
+        import agent_runtime
+        import ci_gates
+        import datetime
+        import secret_verifier
+        import slopsquat_guard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "app.py"
+            src.write_text("x = 1  # repo-guard:ignore[repo-guard/security/rule-a] reason=ok expires=2099-01-01\n", encoding="utf-8")
+            findings = [
+                {"file": "app.py", "line": 1, "severity": "high", "category": "security", "rule_id": "repo-guard/security/rule-a", "message": "a"},
+                {"file": "app.py", "line": 1, "severity": "high", "category": "security", "rule_id": "repo-guard/security/rule-b", "message": "b"},
+            ]
+            active, suppressed, _, _ = ci_gates._partition_suppressions(findings, [], datetime.date(2026, 12, 28), root)
+            self.assertEqual([f["rule_id"] for f in suppressed], ["repo-guard/security/rule-a"])
+            self.assertEqual([f["rule_id"] for f in active], ["repo-guard/security/rule-b"])
+
+        # Slopsquat path traversal rejection + scoped npm extraction.
+        self.assertEqual(slopsquat_guard.verify_package("npm", "../evil", allow_network=False)["verdict"], "block")
+        self.assertEqual(slopsquat_guard.verify_package("npm", "a/b", allow_network=False)["verdict"], "block")
+        self.assertEqual(agent_runtime._extract_install_packages("@scope/pkg@^1.2.3 ./local/dir"), ["@scope/pkg"])
+
+        # Huge Unix timestamp must not raise OverflowError.
+        self.assertEqual(secret_verifier._extract_iso_expiry({"exp": 99999999999999}), (None, False))
+
+    def test_critical_scoring_test_paths_sbom_vex_and_scip(self) -> None:
+        import fleet_bench
+        import metrics
+        import sbom
+        import sbom_lock_parsers
+        import scoring
+        import symbol_resolver
+        import test_integrity
+
+        class _F:
+            def __init__(self, sev: str) -> None:
+                self.severity = sev
+
+        self.assertEqual(scoring.DRIFT_POINTS["critical"], 12)
+        self.assertEqual(scoring.QUALITY_POINTS["critical"], 10)
+        self.assertEqual(scoring.severity_metadata([_F("critical")])["critical_severity"], 1)
+        self.assertNotIn("critical_severity", scoring.severity_metadata([]))
+        self.assertGreater(metrics.technical_debt_ratio([{"severity": "critical"}], 100)["remediation_minutes"], 0)
+
+        self.assertFalse(test_integrity.is_test_path("src/inspector.ts"))
+        self.assertTrue(test_integrity.is_test_path("pkg/auth_test.go"))
+        self.assertTrue(test_integrity.is_test_path("tests/integration.rs"))
+
+        import types
+        comp = types.SimpleNamespace(name="ruamel.yaml", version="0.18.6", ecosystem="PyPI")
+        self.assertEqual(sbom._bsi_component_filename(comp), "ruamel.yaml-0.18.6.whl")
+        self.assertIsNone(sbom_lock_parsers.parse_sri_hash("sha256-"))
+        self.assertIsNone(sbom_lock_parsers.parse_sri_hash("sha256-!!!invalid!!!"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(sbom.main(["--format", "spdx", "--profile", "eu-cra", str(root)]), 2)
+
+            spdx3_vex = {
+                "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
+                "@graph": [
+                    {"type": "software_Package", "spdxId": "urn:pkg"},
+                    {"type": "security_VexNotAffectedVulnAssessmentRelationship", "spdxId": "urn:vex"},
+                ],
+            }
+            self.assertEqual(fleet_bench._classify_artifact(spdx3_vex, root / "v.json"), "vex")
+
+            scip = root / "scip-index.json"
+            scip.write_text(json.dumps({
+                "documents": [{"relative_path": "pkg/api.py", "occurrences": [{"symbol": "scip-python pypi app 1.0 pkg/api/run().", "symbol_roles": 1, "range": [9, 4, 7]}]}],
+            }), encoding="utf-8")
+            idx = symbol_resolver._load_scip_index(scip, root)
+            self.assertIsNotNone(idx)
+            self.assertEqual(idx["definitions"][0]["name"], "run")
+            self.assertEqual(idx["definitions"][0]["line"], 10)
+            rel_imp = symbol_resolver._extract_py_imports("from .sub import helper\n", "pkg/mod.py")
+            self.assertEqual(rel_imp["helper"], "pkg/sub:helper")
+
 
 if __name__ == "__main__":
     unittest.main()

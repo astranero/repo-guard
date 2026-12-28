@@ -44,9 +44,17 @@ class HardenedWorkbenchServer(ThreadingHTTPServer):
 
 
 def is_local_host_header(host: str) -> bool:
-    """Guard against DNS rebinding by accepting only localhost Host headers."""
+    """Guard against DNS rebinding by accepting only strict localhost Host headers."""
     clean = (host or "").strip().lower()
-    return not clean or any(clean == p or clean.startswith(p + ":") for p in ALLOWED_HOST_PREFIXES)
+    if not clean or "@" in clean or "/" in clean or "\\" in clean:
+        return False
+    for prefix in ALLOWED_HOST_PREFIXES:
+        if clean == prefix:
+            return True
+        if clean.startswith(prefix + ":"):
+            port_str = clean[len(prefix) + 1:]
+            return port_str.isdigit() and 1 <= int(port_str) <= 65535
+    return False
 
 
 def is_local_origin(origin: str) -> bool:

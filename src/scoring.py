@@ -51,8 +51,8 @@ from typing import Any, Iterable
 
 # Deduction points per finding severity. Drift and quality historically used
 # different weights; both are kept so neither detector's balance shifts.
-DRIFT_POINTS = {"high": 8, "medium": 4, "low": 2}
-QUALITY_POINTS = {"high": 5, "medium": 3, "low": 1}
+DRIFT_POINTS = {"critical": 12, "high": 8, "medium": 4, "low": 2}
+QUALITY_POINTS = {"critical": 10, "high": 5, "medium": 3, "low": 1}
 
 # Below this size a codebase is too small for density to mean anything: one
 # finding in a 40-line file would otherwise imply a density of 200/kloc. Acts as
@@ -104,12 +104,16 @@ def count_lines(root: Path | str, rel_paths: Iterable[str]) -> int:
 
 def severity_metadata(findings: list[Any]) -> dict[str, int]:
     """The severity breakdown every report carries."""
-    return {
+    meta = {
         "total_findings": len(findings),
         "high_severity": sum(1 for f in findings if f.severity == "high"),
         "medium_severity": sum(1 for f in findings if f.severity == "medium"),
         "low_severity": sum(1 for f in findings if f.severity == "low"),
     }
+    crit = sum(1 for f in findings if f.severity == "critical")
+    if crit:
+        meta["critical_severity"] = crit
+    return meta
 
 
 def finding_to_dict(finding: Any) -> dict[str, Any]:

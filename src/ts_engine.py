@@ -215,14 +215,14 @@ def _parse_source_cached(lang: str, source: str | bytes) -> tuple[Any, bytes]:
 
 def _parse_bytes(source: Any, lang: str) -> tuple[Any, bytes]:
     """Parse `source` into `(tree, raw_bytes)` or return `(None, b'')`."""
-    if not HAS_TS or not lang:
+    if not HAS_TS or not lang or source is None:
         return None, b""
-    key_src = source if isinstance(source, (str, bytes)) else bytes(source)
-    parsed = None
     try:
+        key_src = source if isinstance(source, (str, bytes)) else bytes(source)
         parsed = _parse_source_cached(lang, key_src)
     except (KeyError, LookupError, OSError, RuntimeError, TypeError, ValueError) as exc:
         _LOGGER.debug("Tree-sitter parse skipped for %s: %s", lang, exc)
+        return None, b""
     return parsed if parsed is not None else (None, b"")
 
 

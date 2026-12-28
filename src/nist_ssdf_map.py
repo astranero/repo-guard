@@ -61,7 +61,7 @@ def _build_asvs_summary(p: dict[str, bool]) -> dict[str, Any]:
     chapters = {
         "V1_architecture_ai_guard": p["ai"],
         "V5_validation_sast_taint": p["sast"],
-        "V10_supply_chain_sbom_vex": p["cra"] and p["bsi"] and p["mal"],
+        "V10_supply_chain_sbom_vex": p["cra"] and p["bsi"] and p["mal"] and p["vex"],
         "V14_config_provenance_feeds": p["prov"] and p["feeds"],
     }
     passed = sum(1 for ok in chapters.values() if ok)
@@ -86,6 +86,16 @@ def evaluate_nist_800_218a(**flags: Any) -> dict[str, Any]:
         "missing_controls": missing,
         "owasp_asvs_5": _build_asvs_summary(posture),
     }
+
+
+def _has_signed_feeds_configured() -> bool:
+    import os
+    import feed_trust
+
+    if os.environ.get("REPO_GUARD_RULE_PACK_IDENTITY", "").strip() and os.environ.get("REPO_GUARD_RULE_PACK_ISSUER", "").strip():
+        return True
+    feeds = feed_trust.load_trust_state().get("feeds") or {}
+    return any(isinstance(meta, dict) and bool(meta.get("signed")) for meta in feeds.values())
 
 
 def summarize_project_nist_800_218a(
@@ -113,7 +123,7 @@ def summarize_project_nist_800_218a(
         has_sast_and_taint=has_sast_and_taint,
         has_ai_guard=has_ai_guard,
         has_malware_gate=has_malware_gate,
-        has_signed_feeds=True,
+        has_signed_feeds=_has_signed_feeds_configured(),
     )
 
 

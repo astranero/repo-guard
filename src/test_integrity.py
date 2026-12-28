@@ -21,10 +21,10 @@ _EXCLUDE_DIRS = {
     ".eggs", "site-packages", ".tox", "target", "vendor", ".next", ".pytest_cache",
 }
 _TEST_DIRS = frozenset({"test", "tests", "__tests__", "spec", "specs"})
-_TEST_EXTS = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+_TEST_EXTS = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs"}
 _CODE_EXTS = {".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs"}
 _VERIFY_PREFIXES = ("assert", "check_", "verify_", "expect_", "validate_", "_assert", "_check", "_verify")
-_VERIFY_EXACT = frozenset({"raises", "warns", "fail", "skip", "skipTest", "xfail", "approx", "expect"})
+_VERIFY_EXACT = frozenset({"raises", "warns", "fail", "xfail", "approx", "expect"})
 _SKIP_DECS = frozenset({"skip", "skipIf", "skipUnless", "xfail"})
 _JS_TEST_RE = re.compile(r"\b(?:it|test)\s*\(\s*(['\"`])([^'\"`]{1,80})\1\s*,\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{")
 _JS_TAUTOLOGY_RE = re.compile(r"\bexpect\s*\(\s*(true|false|\d+|'[^']*'|" + '"[^"]*"' + r")\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*\1\s*\)")
@@ -42,8 +42,8 @@ def is_test_path(rel: str) -> bool:
         return False
     return (
         name.startswith("test_")
-        or name.endswith(("_test.py", ".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx"))
-        or (in_dir and name.endswith((".py", ".ts", ".tsx", ".js", ".jsx")) and "helper" not in name and "fixture" not in name)
+        or name.endswith(("_test.py", "_test.go", ".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx"))
+        or (in_dir and name.endswith((".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs")) and "helper" not in name and "fixture" not in name)
     )
 
 

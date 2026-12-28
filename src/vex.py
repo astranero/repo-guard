@@ -165,7 +165,10 @@ def _check_horizon_expiry(horizon: dict[str, Any], now_dt: datetime.datetime) ->
         exp = datetime.datetime.fromisoformat(valid_until_str.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return f"expired on {valid_until_str}" if now_dt > exp else None
+    if exp.tzinfo is None:
+        exp = exp.replace(tzinfo=datetime.timezone.utc)
+    cmp_now = now_dt.replace(tzinfo=datetime.timezone.utc) if now_dt.tzinfo is None else now_dt
+    return f"expired on {valid_until_str}" if cmp_now > exp else None
 
 
 def _check_live_escalation(horizon: dict[str, Any], live: dict[str, Any] | None) -> list[str]:
@@ -177,9 +180,10 @@ def _check_live_escalation(horizon: dict[str, Any], live: dict[str, Any] | None)
         reasons.append("CVE newly added to CISA KEV")
     old_epss = horizon.get("epss_at_triage")
     new_epss = live.get("epss")
-    has_epss = isinstance(new_epss, (int, float)) and isinstance(old_epss, (int, float))
-    if has_epss and (new_epss - old_epss) >= 0.10:
-        reasons.append(f"EPSS spiked {old_epss:.2f} -> {new_epss:.2f}")
+    if isinstance(new_epss, (int, float)):
+        base_epss = float(old_epss) if isinstance(old_epss, (int, float)) else 0.0
+        if (float(new_epss) - base_epss) >= 0.10:
+            reasons.append(f"EPSS spiked {base_epss:.2f} -> {float(new_epss):.2f}")
     return reasons
 
 

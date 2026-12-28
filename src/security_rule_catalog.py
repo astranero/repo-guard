@@ -51,7 +51,7 @@ UNIVERSAL_SECURITY_PATTERNS: tuple[tuple[str, str, str, re.Pattern[str]], ...] =
     ),
     (
         "high", "CWE-89", "Potential SQL injection via interpolated template literal in query",
-        re.compile(r"\.(?:query|execute)\s*\(\s*`[^`]*(?:SELECT|INSERT|UPDATE|DELETE|DROP)[^`]*\$\{", re.IGNORECASE),
+        re.compile(r"\.(?:query|execute)\s*\(\s*`[^`\n]{0,200}(?:SELECT|INSERT|UPDATE|DELETE|DROP)[^`\n]{0,200}\$\{", re.IGNORECASE),
     ),
     (
         "medium", "CWE-328", "Weak cryptographic hash algorithm (MD5/SHA-1)",
@@ -85,17 +85,17 @@ RULE_META: tuple[tuple[str, dict[str, str]], ...] = (
         "owasp": "A05:2025 Injection",
         "remediation": "Replace `eval()`/`exec()`/`new Function()` with safe parsers (`json.loads`, `ast.literal_eval`, or explicit dispatch maps).",
     }),
-    ("hardcoded secret", {
-        "rule_id": "repo-guard/security/hardcoded-secret",
-        "cwe": "CWE-798",
-        "owasp": "A07:2025 Authentication Failures",
-        "remediation": "Revoke/rotate the exposed credential immediately and load secrets from environment variables or a secret manager.",
-    }),
     ("private key", {
         "rule_id": "repo-guard/security/private-key",
         "cwe": "CWE-321",
         "owasp": "A04:2025 Cryptographic Failures",
         "remediation": "Remove the private key from source control, purge git history if committed, and rotate the keypair.",
+    }),
+    ("hardcoded secret", {
+        "rule_id": "repo-guard/security/hardcoded-secret",
+        "cwe": "CWE-798",
+        "owasp": "A07:2025 Authentication Failures",
+        "remediation": "Revoke/rotate the exposed credential immediately and load secrets from environment variables or a secret manager.",
     }),
     ("deserialization", {
         "rule_id": "repo-guard/security/insecure-deserialization",

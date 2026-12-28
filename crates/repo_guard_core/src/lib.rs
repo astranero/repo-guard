@@ -21,16 +21,34 @@ fn classify_unicode_hazard(cp: u32) -> Option<&'static str> {
     None
 }
 
+fn is_python_linebreak(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{001C}' | '\u{001D}' | '\u{001E}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
 #[pyfunction]
 fn scan_unicode_hazards(py: Python<'_>, text: &str) -> Vec<(usize, u32, String)> {
     py.allow_threads(|| {
         let mut out = Vec::new();
-        for (line_idx, line) in text.lines().enumerate() {
-            for ch in line.chars() {
-                let cp = ch as u32;
-                if let Some(kind) = classify_unicode_hazard(cp) {
-                    out.push((line_idx + 1, cp, kind.to_string()));
+        let mut line_no: usize = 1;
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
                 }
+                line_no += 1;
+                continue;
+            }
+            if is_python_linebreak(ch) {
+                line_no += 1;
+                continue;
+            }
+            let cp = ch as u32;
+            if let Some(kind) = classify_unicode_hazard(cp) {
+                out.push((line_no, cp, kind.to_string()));
             }
         }
         out

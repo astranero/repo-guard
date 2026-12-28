@@ -8,6 +8,7 @@ keeping HTTP transport logic cleanly separated from domain route logic.
 from __future__ import annotations
 
 import datetime
+import html as _html
 import mimetypes
 import time
 import urllib.parse
@@ -25,7 +26,7 @@ from workbench_analysis import read_file_context, serialize_spa_report
 
 def inject_auth_meta(html_text: str, token: str) -> str:
     """Inject the per-session auth token meta tag into served HTML."""
-    meta = f'<meta name="rg-auth-token" content="{token}" />'
+    meta = f'<meta name="rg-auth-token" content="{_html.escape(token, quote=True)}" />'
     if "</head>" in html_text:
         return html_text.replace("</head>", f"  {meta}\n  </head>", 1)
     return meta + "\n" + html_text
@@ -224,14 +225,31 @@ def handle_get_report(handler: Any, qs: dict[str, list[str]]) -> None:
     handler.send_json(HTTPStatus.OK, serialize_spa_report(res))
 
 
+def _is_allowed_project_root(state: Any, raw_proj: str) -> bool:
+    """Return True if `raw_proj` is the active/registered project or lies inside `state.workspace`."""
+    cand = Path(raw_proj).expanduser().resolve()
+    ws = Path(state.workspace).expanduser().resolve()
+    if cand.is_relative_to(ws):
+        return True
+    allowed = {p for p in (state.active_project, *getattr(state, "custom_paths", ())) if p}
+    return any(cand == Path(p).expanduser().resolve() for p in allowed)
+
+
 def handle_get_file(handler: Any, qs: dict[str, list[str]]) -> None:
-    """Serve `GET /api/file` bounded source snippet strictly within the project root."""
+    """Serve `GET /api/file` bounded source snippet strictly within an allowed project root."""
     req_proj = _qs_first(qs, "project", handler.state.active_project)
     rel_file = _qs_first(qs, "file", "") or ""
-    line_num = int(_qs_first(qs, "line", "1") or "1")
-    radius = int(_qs_first(qs, "radius", "12") or "12")
     if not req_proj:
         handler.send_json(HTTPStatus.BAD_REQUEST, {"error": "No active project"})
+        return
+    if not _is_allowed_project_root(handler.state, req_proj):
+        handler.send_json(HTTPStatus.FORBIDDEN, {"error": "Project path outside workspace is forbidden"})
+        return
+    try:
+        line_num = int(_qs_first(qs, "line", "1") or "1")
+        radius = int(_qs_first(qs, "radius", "12") or "12")
+    except ValueError:
+        handler.send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid numeric line or radius parameter"})
         return
     try:
         ctx = read_file_context(req_proj, rel_file, focus_line=line_num, radius=radius)

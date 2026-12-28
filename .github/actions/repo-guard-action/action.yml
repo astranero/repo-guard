@@ -40,7 +40,7 @@ runs:
   using: "composite"
   steps:
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
       with:
         python-version: ${{ inputs.python_version }}
 
@@ -63,20 +63,29 @@ runs:
         SARIF_OUT="${RUNNER_TEMP}/repo-guard.sarif"
         echo "sarif_path=${SARIF_OUT}" >> "$GITHUB_OUTPUT"
         ARGS=("check" "$RG_PATH" "--sarif" "$SARIF_OUT")
+        SPDX_ARGS=("spdx3" "$RG_PATH" "-o" "${RUNNER_TEMP}/sbom.spdx3.json" "--vex-output" "${RUNNER_TEMP}/vex.spdx3.json")
         if [ "$RG_NO_SCA" = "true" ]; then
           ARGS+=("--no-sca")
+          SPDX_ARGS+=("--no-sca")
         fi
         if [ -n "$RG_DIFF_BASE" ]; then
           ARGS+=("--diff" "$RG_DIFF_BASE")
         fi
-        repo-guard "${ARGS[@]}"
-        if [ "$RG_EMIT_CRA" = "true" ]; then
-          repo-guard spdx3 "$RG_PATH" -o "${RUNNER_TEMP}/sbom.spdx3.json" --vex-output "${RUNNER_TEMP}/vex.spdx3.json"
+        CHECK_RC=0
+        repo-guard "${ARGS[@]}" || CHECK_RC=$?
+        if [ -s "$SARIF_OUT" ]; then
+          echo "sarif_exists=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "sarif_exists=false" >> "$GITHUB_OUTPUT"
         fi
+        if [ "$RG_EMIT_CRA" = "true" ]; then
+          repo-guard "${SPDX_ARGS[@]}"
+        fi
+        exit "$CHECK_RC"
 
     - name: Upload SARIF 2.1.0 to GitHub Code Scanning
-      if: ${{ always() && inputs.upload_sarif == 'true' }}
-      uses: github/codeql-action/upload-sarif@v3
+      if: ${{ always() && inputs.upload_sarif == 'true' && steps.scan.outputs.sarif_exists == 'true' }}
+      uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.39.5
       with:
         sarif_file: ${{ steps.scan.outputs.sarif_path }}
         category: "repo-guard"

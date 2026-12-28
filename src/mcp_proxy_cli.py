@@ -34,7 +34,7 @@ SECURITY_DENY_CODE = -32003
 DEFAULT_IFC_DB = Path(tempfile.gettempdir()) / "agent-os-airlock" / "ifc-state.sqlite"
 _IFC_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
-    session_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
     workspace_hash TEXT NOT NULL,
     has_private_data INTEGER NOT NULL DEFAULT 0,
     has_untrusted_input INTEGER NOT NULL DEFAULT 0,
@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     private_sources TEXT NOT NULL DEFAULT '[]',
     untrusted_sources TEXT NOT NULL DEFAULT '[]',
     egress_events TEXT NOT NULL DEFAULT '[]',
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, workspace_hash)
 );
 CREATE TABLE IF NOT EXISTS workspace_provenance (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -75,7 +76,7 @@ def _record_ifc_untrusted(db_path: Path | None, session_id: str, root: Path, sou
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute(
-                "SELECT untrusted_sources FROM sessions WHERE session_id = ?", (session_id,),
+                "SELECT untrusted_sources FROM sessions WHERE session_id = ? AND workspace_hash = ?", (session_id, ws_hash),
             ).fetchone()
             existing = json.loads(row[0]) if row and row[0] else []
             merged = sorted(set(existing) | set(sources))
@@ -88,8 +89,8 @@ def _record_ifc_untrusted(db_path: Path | None, session_id: str, root: Path, sou
             else:
                 conn.execute(
                     "UPDATE sessions SET has_untrusted_input = 1, untrusted_sources = ?, updated_at = ? "
-                    "WHERE session_id = ?",
-                    (json.dumps(merged), now, session_id),
+                    "WHERE session_id = ? AND workspace_hash = ?",
+                    (json.dumps(merged), now, session_id, ws_hash),
                 )
             for src in sources:
                 conn.execute(

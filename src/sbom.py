@@ -117,9 +117,15 @@ _ECO_ARCHIVE_EXT: dict[str, str] = {
 }
 
 
+_KNOWN_ARTIFACT_EXTS = frozenset({
+    ".whl", ".tgz", ".tar.gz", ".zip", ".crate", ".jar", ".gem", ".nupkg", ".exe", ".dll", ".so", ".dylib", ".bin",
+})
+
+
 def _bsi_component_filename(comp: SbomComponent) -> str:
-    """Derive a BSI TR-03183-2 artifact filename preserving explicit extensions."""
-    if Path(comp.name).suffix:
+    """Derive a BSI TR-03183-2 artifact filename without confusing dotted package names for extensions."""
+    low = comp.name.lower()
+    if Path(low).suffix in _KNOWN_ARTIFACT_EXTS or low.endswith(".tar.gz"):
         return comp.name
     ext = _ECO_ARCHIVE_EXT.get(comp.ecosystem.lower(), "")
     return f"{comp.name}-{comp.version}{ext}"
@@ -368,6 +374,15 @@ def _format_text_summary(inventory: SbomInventory, vulns: list[dict[str, Any]]) 
     return "\n".join(lines)
 
 
+def _render_sbom_output(args: argparse.Namespace, inventory: SBOMInventory, vulns: list[dict[str, Any]]) -> str:
+    """Serialize inventory in the selected CLI format (`text`, `spdx`, or `cyclonedx`)."""
+    if args.sbom_format == "text":
+        return _format_text_summary(inventory, vulns)
+    if args.sbom_format == "spdx":
+        return json.dumps(build_spdx(inventory), indent=2)
+    return json.dumps(build_cyclonedx(inventory, vulnerabilities=vulns, profile=args.profile), indent=2)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for `repo-guard sbom`."""
     parser = argparse.ArgumentParser(
@@ -382,6 +397,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-sca", action="store_true", help="Skip live OSV vulnerability enrichment")
     args = parser.parse_args(argv)
 
+    if args.sbom_format == "spdx" and args.profile == "eu-cra":
+        sys.stderr.write("Error: BSI TR-03183-2 EU-CRA profile requires CycloneDX 1.6 (`--format cyclonedx`) or SPDX 3.0.1 (`repo-guard spdx3`), not SPDX 2.3.\n")
+        return 2
     target = Path(args.dir_path or args.path or ".").resolve()
     if not target.is_dir():
         sys.stderr.write(f"Error: not a directory: {target}\n")
@@ -391,15 +409,8 @@ def main(argv: list[str] | None = None) -> int:
     vulns: list[dict[str, Any]] = []
     if not args.no_sca and inventory.components and args.profile != "eu-cra":
         import sca as _sca
-        sca_res = _sca.scan(target)
-        vulns = sca_res.get("vulnerable") or []
-
-    if args.sbom_format == "text":
-        output = _format_text_summary(inventory, vulns)
-    elif args.sbom_format == "spdx":
-        output = json.dumps(build_spdx(inventory), indent=2)
-    else:
-        output = json.dumps(build_cyclonedx(inventory, vulnerabilities=vulns, profile=args.profile), indent=2)
+        vulns = _sca.scan(target).get("vulnerable") or []
+    output = _render_sbom_output(args, inventory, vulns)
 
     if args.output_path:
         out_path = Path(args.output_path)

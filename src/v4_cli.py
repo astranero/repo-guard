@@ -44,7 +44,7 @@ def _cmd_iac(argv: list[str]) -> int:
     )
     findings = rep.get("findings") or []
     _emit_json_or_summary(rep, args.as_json, f"IaC audit: {len(findings)} finding(s)")
-    return 1 if any(f.get("severity") == "high" for f in findings) else 0
+    return 1 if any(f.get("severity") in ("critical", "high") for f in findings) else 0
 
 
 def _cmd_arch(argv: list[str]) -> int:
@@ -62,7 +62,7 @@ def _cmd_arch(argv: list[str]) -> int:
     score = rep.get("architecture_health_score", 100.0)
     count = len(rep.get("findings") or [])
     _emit_json_or_summary(rep, args.as_json, f"Architecture health: {score}/100 ({count} finding(s))")
-    return 1 if any(f.get("severity") == "high" for f in (rep.get("findings") or [])) else 0
+    return 1 if any(f.get("severity") in ("critical", "high") for f in (rep.get("findings") or [])) else 0
 
 
 def _cmd_ai_appsec(argv: list[str]) -> int:
@@ -76,7 +76,7 @@ def _cmd_ai_appsec(argv: list[str]) -> int:
     rep = ai_appsec.analyze_ai_appsec(Path(args.path))
     findings = rep.get("findings") or []
     _emit_json_or_summary(rep, args.as_json, f"AI AppSec: {len(findings)} finding(s) across {rep.get('files_scanned', 0)} file(s)")
-    return 1 if any(f.get("severity") == "high" for f in findings) else 0
+    return 1 if any(f.get("severity") in ("critical", "high") for f in findings) else 0
 
 
 def _cmd_polyglot_taint(argv: list[str]) -> int:
@@ -117,7 +117,7 @@ def _cmd_audit_agent_env(argv: list[str]) -> int:
     findings = list(env_rep.get("findings") or []) + list(planted)
     payload = {**env_rep, "binary_planting": planted, "findings": findings}
     _emit_json_or_summary(payload, args.as_json, f"Agent env audit: {len(findings)} finding(s)")
-    return 1 if any(f.get("severity") == "high" for f in findings) else 0
+    return 1 if any(f.get("severity") in ("critical", "high") for f in findings) else 0
 
 
 def _cmd_verify_provenance(argv: list[str]) -> int:
@@ -232,7 +232,7 @@ def _cmd_malware(argv: list[str]) -> int:
             rep = package_malware.scan_repo_dependencies(target)
     findings = rep.get("findings") or []
     _emit_json_or_summary(rep, args.as_json, f"Package malware scan: {len(findings)} finding(s)")
-    return 1 if any(f.get("severity") == "high" for f in findings) else 0
+    return 1 if any(f.get("severity") in ("critical", "high") for f in findings) else 0
 
 
 def _cmd_verify_secrets(argv: list[str]) -> int:

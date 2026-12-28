@@ -28,7 +28,10 @@ function activate(context) {
     ],
   };
   client = new LanguageClient("repoGuardLsp", "repo-guard LSP", serverOptions, clientOptions);
-  context.subscriptions.push(client.start());
+  void client.start();
+  context.subscriptions.push({
+    dispose: () => (client ? client.stop() : undefined),
+  });
 }
 
 function deactivate() {
