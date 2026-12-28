@@ -36,6 +36,7 @@ packages = ["repo_guard_ui", "repo_guard_plugin", "repo_guard_plugin.hooks"]
 # `scoring.py` without this line broke `ai-repo drift` with ModuleNotFoundError
 # for anyone who pip-installed it. tests/test_packaging.py enforces the match.
 py-modules = [
+    "agent_mcp_specs",
     "agent_mcp_tools",
     "agent_runtime",
     "ai_appsec",
@@ -45,6 +46,7 @@ py-modules = [
     "arch_health",
     "autofix_codemods",
     "autofix_proofs",
+    "autofix_test_runner",
     "baseline",
     "check_runner",
     "ci_gates",
@@ -91,6 +93,7 @@ py-modules = [
     "polyglot_taint",
     "query_engine",
     "reachability",
+    "reachability_feeds",
     "reachability_verdicts",
     "reporters",
     "rule_governance",

@@ -11,4 +11,5 @@ PLUGIN_ASSET_FILES: tuple[str, ...] = (
     "rules/AGENTS.md",
     "skills/repo-guard-workflow/SKILL.md",
     "hooks/antigravity_hook.py",
+    "hooks/hook_utils.py",
 )

@@ -12,12 +12,27 @@ from __future__ import annotations
 import ast
 import difflib
 import re
-import shutil
-import subprocess
-import sys
-import time
 from pathlib import Path
 from typing import Any
+
+from autofix_test_runner import (
+    run_local_test_proof,
+    select_go_test_command as _select_go_test_command,
+    select_js_test_command as _select_js_test_command,
+    select_python_test_command as _select_python_test_command,
+    select_rust_test_command as _select_rust_test_command,
+    select_test_command as _select_test_command,
+)
+
+__all__ = [
+    "compute_codemod_preview",
+    "run_local_test_proof",
+    "_select_go_test_command",
+    "_select_js_test_command",
+    "_select_python_test_command",
+    "_select_rust_test_command",
+    "_select_test_command",
+]
 
 # Verified 40-char commit SHAs for common GitHub Actions major tags.
 _PINNED_GH_ACTIONS: dict[str, tuple[str, str]] = {
@@ -467,134 +482,3 @@ def compute_codemod_preview(
         "available": False,
         "reason": "No deterministic 1-click codemod applies to this structural/logic finding. Use 'Copy AI Fix Prompt' or dispatch via MCP.",
     }
-
-
-def _select_python_test_command(root: Path, stem: str, suffix: str) -> tuple[list[str], str] | None:
-    """Select the narrowest pytest (or stdlib unittest fallback) command for a Python project."""
-    import importlib.util
-
-    is_python_proj = suffix == ".py" or (root / "pytest.ini").is_file() or (root / "pyproject.toml").is_file()
-    if not is_python_proj:
-        return None
-    has_pytest = importlib.util.find_spec("pytest") is not None
-    candidates = (
-        root / "tests" / f"test_{stem}.py",
-        root / "tests" / f"{stem}_test.py",
-        root / f"test_{stem}.py",
-    )
-    for cand in candidates:
-        if cand.is_file():
-            rel_t = cand.relative_to(root).as_posix()
-            if has_pytest:
-                return [sys.executable, "-m", "pytest", rel_t, "-q"], f"pytest {rel_t} -q"
-            return [sys.executable, "-m", "unittest", rel_t], f"unittest {rel_t}"
-    if (root / "tests").is_dir():
-        if has_pytest:
-            return [sys.executable, "-m", "pytest", "tests/", "-q", "--maxfail=3"], "pytest tests/ -q --maxfail=3"
-        return [sys.executable, "-m", "unittest", "discover", "-s", "tests"], "unittest discover -s tests"
-    return None
-
-
-def _select_js_test_command(root: Path, suffix: str) -> tuple[list[str], str] | None:
-    """Select Vitest command when editing JS/TS in a Vitest-configured project."""
-    if suffix not in (".ts", ".tsx", ".js", ".jsx") or not (root / "package.json").is_file():
-        return None
-    npx = shutil.which("npx")
-    has_vitest = (root / "vitest.config.ts").is_file() or (root / "vitest.config.js").is_file()
-    if npx and has_vitest:
-        return [npx, "vitest", "run", "--passWithNoTests"], "npx vitest run"
-    return None
-
-
-def _select_go_test_command(root: Path, rel_path: Path, suffix: str) -> tuple[list[str], str] | None:
-    """Select `go test` package command for a Go source file."""
-    if suffix != ".go" or not (root / "go.mod").is_file():
-        return None
-    go_bin = shutil.which("go")
-    if not go_bin:
-        return None
-    pkg_dir = "./" + rel_path.parent.as_posix() if str(rel_path.parent) not in ("", ".") else "./..."
-    return [go_bin, "test", pkg_dir], f"go test {pkg_dir}"
-
-
-def _select_rust_test_command(root: Path, suffix: str) -> tuple[list[str], str] | None:
-    """Select `cargo test` command for a Rust source file."""
-    if suffix != ".rs" or not (root / "Cargo.toml").is_file():
-        return None
-    cargo = shutil.which("cargo")
-    return ([cargo, "test", "--quiet"], "cargo test --quiet") if cargo else None
-
-
-def _select_test_command(root: Path, rel_file: str) -> tuple[list[str], str] | None:
-    """Select the fastest relevant local test command for `rel_file` inside `root`."""
-    rel_path = Path(rel_file)
-    suffix = rel_path.suffix.lower()
-    chosen = _select_python_test_command(root, rel_path.stem, suffix)
-    if chosen is not None:
-        return chosen
-    chosen = _select_js_test_command(root, suffix)
-    if chosen is not None:
-        return chosen
-    chosen = _select_go_test_command(root, rel_path, suffix)
-    if chosen is not None:
-        return chosen
-    return _select_rust_test_command(root, suffix)
-
-
-def run_local_test_proof(
-    project_path: Path | str,
-    rel_file: str,
-    *,
-    timeout: int = 30,
-) -> dict[str, Any]:
-    """Execute the matching local test suite safely (no shell) to prove a patch didn't break tests."""
-    root = Path(project_path).expanduser().resolve()
-    chosen = _select_test_command(root, rel_file)
-    if chosen is None:
-        return {
-            "ok": True,
-            "status": "skipped",
-            "passed": True,
-            "command": "",
-            "duration_ms": 0,
-            "output_tail": "No local test runner detected for this file.",
-        }
-
-    cmd, label = chosen
-    t0 = time.monotonic()
-    try:
-        proc = subprocess.run(
-            cmd, cwd=str(root), capture_output=True, text=True,
-            timeout=max(5, int(timeout)), errors="replace",
-        )
-        elapsed_ms = int(round((time.monotonic() - t0) * 1000))
-        combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-        tail_lines = combined.splitlines()[-12:] if combined else []
-        passed = proc.returncode == 0
-        return {
-            "ok": True,
-            "status": "passed" if passed else "failed",
-            "passed": passed,
-            "returncode": proc.returncode,
-            "command": label,
-            "duration_ms": elapsed_ms,
-            "output_tail": "\n".join(tail_lines),
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            "ok": True,
-            "status": "timeout",
-            "passed": False,
-            "command": label,
-            "duration_ms": int(timeout * 1000),
-            "output_tail": f"Test command timed out after {timeout}s.",
-        }
-    except OSError as exc:
-        return {
-            "ok": True,
-            "status": "skipped",
-            "passed": True,
-            "command": label,
-            "duration_ms": 0,
-            "output_tail": f"Could not invoke test runner: {exc}",
-        }

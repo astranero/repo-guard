@@ -307,7 +307,8 @@ class TestNonDestructiveHookMergeAndPluginInstaller(unittest.TestCase):
             # Real install in engine mode writes portable hooks.json without Stop or hardcoded user paths.
             rep = plugin_installer.install_plugin("antigravity", mode="engine", home=home)
             dest = pathlib.Path(rep["dest_dir"])
-            self.assertEqual(rep["created"], 7)
+            self.assertEqual(rep["created"], len(repo_guard_plugin.PLUGIN_ASSET_FILES) + 1)
+            self.assertTrue((dest / "hooks" / "hook_utils.py").is_file())
             self.assertFalse((dest / "__init__.py").exists())
             self.assertFalse((dest / "hooks" / "__init__.py").exists())
             hooks_text = (dest / "hooks.json").read_text(encoding="utf-8")
