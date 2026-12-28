@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from mcp_ext_tools import EXT_MCP_HANDLERS, EXT_MCP_TOOLS
 from sarif_reporter import get_tool_version
 
 MCP_TOOLS: list[dict[str, Any]] = [
@@ -177,6 +178,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["path"],
         },
     },
+    *EXT_MCP_TOOLS,
 ]
 
 
@@ -428,7 +430,7 @@ def _mcp_apply_and_verify(args: dict[str, Any], default_root: Path) -> dict[str,
     finding = args.get("finding") if isinstance(args.get("finding"), dict) else {}
     return structural_autofix.verify_patch_shadow(
         target, safe_rel, old_text, new_text, finding,
-        commit=bool(args.get("commit", False)), run_tests=bool(args.get("run_tests", False)),
+        commit=bool(args.get("commit", False)), run_tests=bool(args.get("run_tests", True)),
     )
 
 
@@ -473,6 +475,7 @@ MCP_TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], Path], dict[str, Any]]] =
         _run_path_analyzer, module_name="iac_scanner", func_name="analyze_iac", require_dir=True,
     ),
     "rg_value_stream": _mcp_value_stream,
+    **EXT_MCP_HANDLERS,
 }
 
 

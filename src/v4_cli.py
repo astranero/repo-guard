@@ -266,6 +266,78 @@ def _cmd_value_stream(argv: list[str]) -> int:
     return 0
 
 
+def _cmd_datalog(argv: list[str]) -> int:
+    """Run zero-compile Neuro-Symbolic Datalog IR analysis (Souffle or in-process fixpoint)."""
+    import datalog_ir
+
+    p = argparse.ArgumentParser(prog="repo-guard datalog")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--emit-dl", default=None, help="Export Souffle .dl program and TSV facts to DIR")
+    p.add_argument("--solver", choices=["auto", "python"], default="auto")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    rep = datalog_ir.analyze_datalog_ir(Path(args.path), use_souffle=args.solver)
+    if args.emit_dl:
+        facts = datalog_ir.extract_datalog_facts(Path(args.path))
+        rep["exported"] = datalog_ir.export_souffle_program(facts, Path(args.emit_dl))
+    findings = rep.get("findings") or []
+    _emit_json_or_summary(
+        rep, args.as_json,
+        f"Datalog IR ({rep['solver']}, {rep['rule_count']} rules): {len(findings)} finding(s)",
+    )
+    return 1 if findings else 0
+
+
+def _cmd_symbols(argv: list[str]) -> int:
+    """Build or export a hybrid SCIP/LSP/Tree-sitter symbol index."""
+    import symbol_resolver
+
+    p = argparse.ArgumentParser(prog="repo-guard symbols")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--export-scip", default=None, help="Write SCIP-compatible JSON snapshot to PATH")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    if args.export_scip:
+        res = symbol_resolver.export_scip_snapshot(Path(args.path), Path(args.export_scip))
+        _emit_json_or_summary(res, args.as_json, f"Exported SCIP snapshot ({res['definitions_count']} symbol(s))")
+        return 0
+    idx = symbol_resolver.build_symbol_index(Path(args.path))
+    summary = {
+        "tier_used": idx["tier_used"],
+        "files_scanned": idx["files_scanned"],
+        "definitions_count": len(idx["definitions"]),
+        "lsp_backends": idx.get("lsp_backends") or {},
+    }
+    _emit_json_or_summary(
+        summary, args.as_json,
+        f"Symbols ({summary['tier_used']}): {summary['definitions_count']} symbol(s) across {summary['files_scanned']} file(s)",
+    )
+    return 0
+
+
+def _cmd_jit_context(argv: list[str]) -> int:
+    """Extract an ARISE AST def-use slice and commit-gated RepoMem lookup."""
+    import jit_context
+
+    p = argparse.ArgumentParser(prog="repo-guard jit-context")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--file", required=True, help="Relative source file path")
+    p.add_argument("--line", type=int, required=True, help="Target 1-based line number")
+    p.add_argument("--var", default="", help="Optional variable name")
+    p.add_argument("--query", default="", help="Optional RepoMem search query")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    sl = jit_context.extract_def_use_slice(Path(args.path), args.file, args.line, target_var=args.var)
+    mem = jit_context.query_repomem(Path(args.path), args.query or args.file)
+    payload = {"slice": sl, "repomem": mem}
+    _emit_json_or_summary(
+        payload, args.as_json,
+        f"JIT context: {len(sl.get('slice_lines') or [])}/{sl.get('full_file_lines', 0)} lines "
+        f"(-{sl.get('token_reduction_pct', 0)}% tokens) · RepoMem={'ON' if mem['enabled'] else 'GATED'}",
+    )
+    return 0 if sl.get("ok") else 1
+
+
 _V4_HANDLERS = {
     "daemon": lambda a: __import__("query_engine").cmd_daemon(a),
     "lsp": lambda a: __import__("lsp_server").cmd_lsp(a),
@@ -275,6 +347,9 @@ _V4_HANDLERS = {
     "arch": _cmd_arch,
     "ai-appsec": _cmd_ai_appsec,
     "polyglot-taint": _cmd_polyglot_taint,
+    "datalog": _cmd_datalog,
+    "symbols": _cmd_symbols,
+    "jit-context": _cmd_jit_context,
     "audit-agent-env": _cmd_audit_agent_env,
     "verify-provenance": _cmd_verify_provenance,
     "spdx3": _cmd_spdx_jsonld,

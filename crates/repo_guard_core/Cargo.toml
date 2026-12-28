@@ -1,0 +1,15 @@
+[package]
+name = "repo_guard_core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Surgical PyO3/Rayon Rust hot-path accelerator for repo-guard (Unicode/Trojan-Source scan, Shannon entropy, GIL-free content hashing)"
+
+[lib]
+name = "repo_guard_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["extension-module"] }
+rayon = "1.10"
+sha2 = "0.10"

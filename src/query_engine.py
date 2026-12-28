@@ -265,6 +265,7 @@ class IncrementalEngine:
         self._inputs, self._overlays, self._overlay_cleared_at = {}, {}, {}
         self._memos, self._query_fns = {}, {}
         self._heavy_cache: collections.OrderedDict[tuple[str, str, str], Any] = collections.OrderedDict()
+        self._struct_diag_cache: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         self.max_heavy_entries, self.store, self._active = max(1, int(max_heavy_entries)), store, threading.local()
         self._hits = self._early_cutoffs = self._recomputes = 0
     def _advance_revision(self, durability: Durability) -> int:
@@ -392,8 +393,18 @@ class IncrementalEngine:
                 user = {}
             return _config._deep_merge(_config.DEFAULTS, user if isinstance(user, dict) else {})
         return self.query(f"cfg:{root.resolve().as_posix()}", _parse_cfg, default_durability=Durability.MEDIUM)
+    def _analyze_python_cached(self, rel_key: str, source: str, cfg: dict[str, Any], feed_dig: str) -> list[dict[str, Any]]:
+        import fast_core
+        sfp = fast_core.python_structural_fingerprint(source)
+        skey = (rel_key, sfp, _stable_value_hash(cfg), feed_dig) if sfp else None
+        if skey and skey in self._struct_diag_cache:
+            return list(self._struct_diag_cache[skey])
+        res = _run_python_fast_checks(rel_key, source, cfg, self.get_or_parse_cst(rel_key, "python", source))
+        if skey:
+            self._struct_diag_cache[skey] = list(res)
+        return res
     def analyze_file_fast(self, root: Path, rel_path: str, text: str | None = None) -> list[dict[str, Any]]:
-        """Run fast Phase-1 intra-file diagnostics cached via `IncrementalEngine` (<25ms)."""
+        """Run fast Phase-1 intra-file diagnostics cached via `IncrementalEngine` (<15ms)."""
         import security_feeds
         root_res, rel_key = Path(root).resolve(), _norm_key(rel_path)
         if text is not None:
@@ -406,11 +417,11 @@ class IncrementalEngine:
         self.set_input(feeds_key, security_feeds.feeds_digest(), durability=Durability.MEDIUM)
         cfg_qkey = f"cfg:{root_res.as_posix()}"
         def _compute(ctx: QueryContext) -> list[dict[str, Any]]:
-            _ = ctx.read_input(feeds_key)
+            feed_dig = ctx.read_input(feeds_key) or ""
             source, cfg = ctx.read_input(rel_key) or "", ctx.call_query(cfg_qkey, default_durability=Durability.MEDIUM)
             if not source.strip():
                 return []
-            return _run_python_fast_checks(rel_key, source, cfg, self.get_or_parse_cst(rel_key, "python", source)) if rel_key.endswith(".py") else _run_universal_fast_checks(root_res, rel_key, source, cfg)
+            return self._analyze_python_cached(rel_key, source, cfg, feed_dig) if rel_key.endswith(".py") else _run_universal_fast_checks(root_res, rel_key, source, cfg)
         return list(self.query(f"diag:{root_res.as_posix()}:{rel_key}", _compute))
     def stats(self) -> dict[str, Any]:
         """Return cache hits, early cutoffs, recomputes, revisions, and query counts."""

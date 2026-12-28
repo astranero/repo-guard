@@ -481,13 +481,30 @@ def _gate_tests(root: Path, rel_file: str, new_text: str, run_tests: bool, timeo
         res = autofix_codemods.run_local_test_proof(shadow_root, rel_file, timeout=timeout)
     return {"gate": "tests", "status": _s(res, "status", "skipped"), "passed": bool(res.get("passed", True)), "command": _s(res, "command"), "output": _s(res, "output_tail")}
 
+def _build_shadow_pipeline(ctx: dict[str, Any], target_finding: dict[str, Any], options: dict[str, Any]) -> list[tuple[str, Any]]:
+    root_path, rel_file, old_text, new_text, lang = ctx["root"], ctx["rel"], ctx["old"], ctx["new"], ctx["lang"]
+    timeout = int(options.get("timeout", 30))
+    pipeline: list[tuple[str, Any]] = [
+        ("syntax", lambda: _gate_syntax(new_text, lang)),
+        ("security_delta", lambda: _gate_security_delta(root_path, rel_file, old_text, new_text, target_finding)),
+        ("typecheck", lambda: _gate_typecheck(rel_file, new_text, bool(options.get("run_typecheck", False)), timeout)),
+        ("tests", lambda: _gate_tests(root_path, rel_file, new_text, bool(options.get("run_tests", True)), timeout)),
+    ]
+    repro_code = options.get("reproducer_code")
+    if isinstance(repro_code, str) and repro_code.strip():
+        import autofix_proofs
+        pipeline.append(("reproducer", lambda: autofix_proofs.verify_reproducer_proof(root_path, rel_file, old_text, new_text, repro_code, timeout=timeout)))
+    return pipeline
+
+
 def verify_patch_shadow(root: Path | str, rel_file: str, old_text: str, new_text: str, target_finding: dict[str, Any], **options: Any) -> dict[str, Any]:
-    """Run the 4-gate shadow oracle; only commit atomically when `commit=True` and all gates pass."""
-    if set(options) - {"commit", "run_typecheck", "run_tests", "timeout"}:
+    """Run the 4-gate (+ optional reproducer) shadow oracle; only commit when all enabled gates pass."""
+    if set(options) - {"commit", "run_typecheck", "run_tests", "timeout", "reproducer_code"}:
         raise TypeError("Unexpected keyword argument(s) passed to verify_patch_shadow")
     root_path, target_path = Path(root).expanduser().resolve(), _safe_resolve_inside(Path(root).expanduser().resolve(), rel_file)
-    lang, timeout = ts_engine.language_for_ext(target_path.suffix) or "python", int(options.get("timeout", 30))
-    pipeline = [("syntax", lambda: _gate_syntax(new_text, lang)), ("security_delta", lambda: _gate_security_delta(root_path, rel_file, old_text, new_text, target_finding)), ("typecheck", lambda: _gate_typecheck(rel_file, new_text, bool(options.get("run_typecheck", False)), timeout)), ("tests", lambda: _gate_tests(root_path, rel_file, new_text, bool(options.get("run_tests", False)), timeout))]
+    lang = ts_engine.language_for_ext(target_path.suffix) or "python"
+    ctx = {"root": root_path, "rel": rel_file, "old": old_text, "new": new_text, "lang": lang}
+    pipeline = _build_shadow_pipeline(ctx, target_finding, options)
     gates, failed_gate = {}, None
     for name, runner in pipeline:
         gates[name] = runner() if failed_gate is None else {"gate": name, "status": "skipped", "passed": name != "security_delta", "output": f"Skipped after {failed_gate} gate failure.", "error": ""}
@@ -502,7 +519,7 @@ def verify_patch_shadow(root: Path | str, rel_file: str, old_text: str, new_text
 class BoundedRepairSession:
     """CRC bounded recovery loop capped at 3 attempts: L1 slice -> reflect_replan -> escalate_tier -> escalate_to_human."""
     MAX_ATTEMPTS: int = 3
-    def __init__(self, root: Path | str, finding: dict[str, Any], *, max_attempts: int = 3, run_typecheck: bool = False, run_tests: bool = False) -> None:
+    def __init__(self, root: Path | str, finding: dict[str, Any], *, max_attempts: int = 3, run_typecheck: bool = False, run_tests: bool = True) -> None:
         self.root, self.finding, self.max_attempts = Path(root).expanduser().resolve(), dict(finding), min(max(1, int(max_attempts)), self.MAX_ATTEMPTS)
         self.run_typecheck, self.run_tests, self.slice_info = run_typecheck, run_tests, extract_repair_slice(self.root, finding)
         self.rel_file = _s(self.slice_info, "file")

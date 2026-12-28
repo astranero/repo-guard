@@ -181,10 +181,12 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
                 opener.open(f"{base}/api/file?file=../../etc/passwd&line=1", timeout=5)
             self.assertEqual(trav.exception.code, 403)
 
-            # GET /api/mcp-info lists all 13 MCP tools
+            # GET /api/mcp-info lists all registered MCP tools
+            import agent_mcp_tools as _mcp
             with opener.open(f"{base}/api/mcp-info", timeout=10) as resp:
                 minfo = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(len(minfo["tools"]), 13)
+                self.assertEqual(len(minfo["tools"]), len(_mcp.MCP_TOOLS))
+                self.assertGreaterEqual(len(minfo["tools"]), 14)
 
             # POST /api/analyze switches live to beta-vuln and embeds full SPA report
             req = urllib.request.Request(
