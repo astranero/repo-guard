@@ -91,6 +91,72 @@ class TestReassessmentV2Regressions(unittest.TestCase):
             blocked = proxy.handle_client_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "send_email"}})
             self.assertFalse(blocked["allowed"])
 
+    def test_p05_comment_secret_cache_lsp_overlay_dora_and_go_rust_tests(self) -> None:
+        import dx_metrics
+        import fast_core
+        import git_forensics
+        import lsp_server
+        import query_engine
+        import test_integrity
+
+        # 1. Secret added inside Python comment MUST invalidate structural fingerprint & trigger finding
+        tok = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz9876543210"
+        base_py = "def ok():\n    return 1\n"
+        sec_py = f"def ok():\n    return 1  # {tok}\n"
+        self.assertNotEqual(
+            fast_core.python_structural_fingerprint(base_py),
+            fast_core.python_structural_fingerprint(sec_py),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            eng = query_engine.IncrementalEngine()
+            self.assertEqual(eng.analyze_file_fast(root, "app.py", text=base_py), [])
+            hits = eng.analyze_file_fast(root, "app.py", text=sec_py)
+            self.assertTrue(any(h.get("category") == "security" for h in hits), hits)
+
+            # 2. MEDIUM-durability buffer overlay invalidates MEDIUM query
+            eng.set_input("pyproject.toml", "[project]\nname='a'\n", durability=query_engine.Durability.MEDIUM)
+            q1 = eng.query("q_cfg", lambda ctx: ctx.read_input("pyproject.toml"), default_durability=query_engine.Durability.MEDIUM)
+            eng.set_buffer_overlay("pyproject.toml", "[project]\nname='b'\n", version=2)
+            q2 = eng.query("q_cfg", lambda ctx: ctx.read_input("pyproject.toml"), default_durability=query_engine.Durability.MEDIUM)
+            self.assertNotEqual(q1, q2)
+            eng.clear_buffer_overlay("pyproject.toml")
+            q3 = eng.query("q_cfg", lambda ctx: ctx.read_input("pyproject.toml"), default_durability=query_engine.Durability.MEDIUM)
+            self.assertEqual(q3, q1)
+
+            # 3. Out-of-root LSP URIs with identical basenames do not collide
+            srv = lsp_server.LspServer(root)
+            d1, d2 = root.parent / "ext_a" / "app.py", root.parent / "ext_b" / "app.py"
+            _, rel1 = srv._rel_path_for_uri(d1.as_uri())
+            _, rel2 = srv._rel_path_for_uri(d2.as_uri())
+            self.assertNotEqual(rel1, rel2)
+
+            # 4. Go & Rust test files score > 0 with real assertions
+            (root / "math_test.go").write_text(
+                "package m\nfunc TestAdd(t *testing.T) {\n  if 1+1 != 2 { t.Fatalf(\"bad\") }\n}\n",
+                encoding="utf-8",
+            )
+            (root / "tests").mkdir()
+            (root / "tests" / "core_test.rs").write_text(
+                "#[test]\nfn works() {\n  assert_eq!(2 + 2, 4);\n}\n",
+                encoding="utf-8",
+            )
+            ti = test_integrity.analyze_test_integrity(root)
+            self.assertEqual(ti["tests_analyzed"], 2)
+            self.assertGreaterEqual(ti["score"], 90.0)
+
+        # 5. DORA proxies include commits_analyzed + oversized_gt400_pct -> DX Core 4 reads real count
+        commits = [
+            {"sha": "a1", "ts": 100, "churn_loc": 500, "files": ["a.py"], "is_revert": False, "is_fix_subject": False, "ai_authored": False},
+            {"sha": "a2", "ts": 200, "churn_loc": 50, "files": ["b.py"], "is_revert": False, "is_fix_subject": False, "ai_authored": True},
+        ]
+        dora = git_forensics._compute_dora_proxies(commits, {})
+        self.assertEqual(dora["commits_analyzed"], 2)
+        self.assertEqual(dora["oversized_gt400_pct"], 50.0)
+        dx = dx_metrics.evaluate_oppositional_dx(dora=dora, test_integrity={"score": 100.0}, capabilities={"score": 100.0}, friction={"level": "low"}, findings=[])
+        self.assertEqual(dx["oppositional_pairs"][0]["velocity_signal"]["commits_analyzed"], 2)
+        self.assertEqual(dx["oppositional_pairs"][1]["oppositional_counterweight"]["oversized_gt400_pct"], 50.0)
+
 
 if __name__ == "__main__":
     unittest.main()

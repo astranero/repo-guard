@@ -235,12 +235,12 @@ class TestReachabilityAndCatalogHotReload(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {"REPO_GUARD_CACHE_DIR": tmp}, clear=False):
-                self.assertFalse(compliance_v4.parse_spdx_expression("MIT-Modern-Variant")["valid"])
+                self.assertFalse(compliance_v4.parse_spdx_expression("RG-Custom-Proprietary-1.0")["valid"])
                 security_feeds.atomic_write_json(
                     security_feeds.feeds_dir() / "spdx-licenses.json",
-                    {"licenses": ["MIT-Modern-Variant"], "exceptions": ["Swift-exception"]},
+                    {"licenses": ["RG-Custom-Proprietary-1.0"], "exceptions": ["RG-Custom-Exception"]},
                 )
-                parsed = compliance_v4.parse_spdx_expression("MIT-Modern-Variant WITH Swift-exception")
+                parsed = compliance_v4.parse_spdx_expression("RG-Custom-Proprietary-1.0 WITH RG-Custom-Exception")
                 self.assertTrue(parsed["valid"], parsed)
 
                 self.assertIsNone(sbom_audit.find_typosquat_match("PyPI", "polras"))

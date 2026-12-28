@@ -288,11 +288,14 @@ def _compute_dora_proxies(
     rework_shas = _collect_rework_shas(commits)
     total = len(commits)
     rework_commits = len(rework_shas)
+    oversized = sum(1 for loc in batch_locs if loc > 400)
     return {
         **wt_status,
+        "commits_analyzed": total,
         "median_batch_loc": _percentile(batch_locs, 50.0),
         "p90_batch_loc": _percentile(batch_locs, 90.0),
-        "oversized_commits_gt400": sum(1 for loc in batch_locs if loc > 400),
+        "oversized_commits_gt400": oversized,
+        "oversized_gt400_pct": round((oversized / total) * 100.0, 1) if total else 0.0,
         "revert_commits": sum(1 for c in commits if c.get("is_revert")),
         "rework_commits": rework_commits,
         "rework_rate_pct": round((rework_commits / total) * 100.0, 1) if total else 0.0,

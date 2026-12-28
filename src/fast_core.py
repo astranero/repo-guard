@@ -110,11 +110,8 @@ def batch_content_hashes(paths: list[str | Path]) -> dict[str, str]:
     return out
 
 
-_SPECIAL_COMMENT_RE = re.compile(r"#.*\b(?:TODO|FIXME|HACK|XXX|noqa|type:\s*ignore|repo-guard)\b", re.I)
-
-
 def python_structural_fingerprint(source: str) -> str | None:
-    """Return a fast line-preserving AST + Unicode + directive-comment fingerprint for LSP early-cutoff."""
+    """Return a fast line-preserving AST + Unicode + comment fingerprint for LSP early-cutoff."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -124,7 +121,7 @@ def python_structural_fingerprint(source: str) -> str | None:
     for haz in scan_unicode_hazards(source):
         h.update(f"|{haz['line']}:{haz['codepoint']}".encode("ascii"))
     for idx, ln in enumerate(source.splitlines(), start=1):
-        if "#" in ln and _SPECIAL_COMMENT_RE.search(ln):
+        if "#" in ln:
             h.update(f"\n{idx}:{ln.strip()}".encode("utf-8", errors="replace"))
     return h.hexdigest()
 

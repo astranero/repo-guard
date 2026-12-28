@@ -29,6 +29,12 @@ _SKIP_DECS = frozenset({"skip", "skipIf", "skipUnless", "xfail"})
 _JS_TEST_RE = re.compile(r"\b(?:it|test)\s*\(\s*(['\"`])([^'\"`]{1,80})\1\s*,\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{")
 _JS_TAUTOLOGY_RE = re.compile(r"\bexpect\s*\(\s*(true|false|\d+|'[^']*'|" + '"[^"]*"' + r")\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*\1\s*\)")
 _JS_ASSERT_RE = re.compile(r"\b(?:expect|assert|should|toThrow|rejects|resolves)\b")
+_GO_TEST_RE = re.compile(r"\bfunc\s+(Test[A-Za-z0-9_]+|Fuzz[A-Za-z0-9_]+)\s*\([^)]*\)\s*\{")
+_GO_ASSERT_RE = re.compile(r"(?:\b(?:t|tb|f)\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\b|\b(?:assert|require)\.[A-Z]\w*\s*\(|\bcmp\.Diff\s*\(|\breflect\.DeepEqual\s*\()")
+_GO_TAUTOLOGY_RE = re.compile(r"(?:\b(?:assert|require)\.True\s*\([^,]+,\s*true\s*\)|\b(?:assert|require)\.Equal\s*\([^,]+,\s*(true|false|\d+|\"[^\"]*\")\s*,\s*\1\s*\))")
+_RS_TEST_RE = re.compile(r"((?:#\[(?:[\w:]+::)?test(?:\([^\]]*\))?\]\s*)(?:#\[[^\]]+\]\s*)*)(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*\([^)]*\)[^{]*\{")
+_RS_ASSERT_RE = re.compile(r"(?:\b(?:debug_)?assert(?:_eq|_ne)?!\s*\(|\bpanic!\s*\(|\bmatches!\s*\()")
+_RS_TAUTOLOGY_RE = re.compile(r"(?:\bassert!\s*\(\s*true\s*\)|\bassert_eq!\s*\(\s*(true|false|\d+|\"[^\"]*\")\s*,\s*\1\s*\))")
 
 
 def is_test_path(rel: str) -> bool:
@@ -229,6 +235,48 @@ def _analyze_js_test_file(source: str, rel: str) -> dict[str, Any]:
     }
 
 
+def _analyze_brace_tests(
+    source: str, rel: str, spec: tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str], str, int],
+) -> dict[str, Any]:
+    """Shared analyzer for brace-delimited Go and Rust test functions."""
+    fn_re, assert_re, taut_re, hint, name_grp = spec
+    tests = assertions = assertion_free = tautologies = 0
+    findings: list[dict[str, Any]] = []
+    for match in fn_re.finditer(source):
+        tests += 1
+        name = match.group(name_grp)
+        line = source.count("\n", 0, match.start()) + 1
+        attrs = match.group(1) if name_grp == 2 else ""
+        body = _slice_brace_block(source, match.end() - 1)
+        hits = len(assert_re.findall(body)) + (1 if "should_panic" in attrs else 0)
+        assertions += hits
+        if taut_re.search(body):
+            tautologies += 1
+            findings.append(_make_finding(
+                "repo-guard/testing/tautological-assert", "medium",
+                f"Tautological assertion in test '{name}' — compares identical literal values",
+                rel, line, hint,
+            ))
+        elif hits == 0 and len([ln for ln in body.splitlines() if ln.strip()]) >= 2:
+            assertion_free += 1
+            findings.append(_make_finding(
+                "repo-guard/testing/assertion-free-test", "low",
+                f"Test '{name}' contains no assertion checks",
+                rel, line, hint,
+            ))
+    return {"tests": tests, "assertions": assertions, "assertion_free": assertion_free, "tautologies": tautologies, "findings": findings}
+
+
+def _analyze_test_file_by_ext(ext: str, text: str, rel: str) -> dict[str, Any]:
+    if ext == ".py":
+        return _analyze_py_test_file(text, rel)
+    if ext == ".go":
+        return _analyze_brace_tests(text, rel, (_GO_TEST_RE, _GO_ASSERT_RE, _GO_TAUTOLOGY_RE, "Add `t.Errorf`/`t.Fatalf` or `assert.*`/`require.*` checks.", 1))
+    if ext == ".rs":
+        return _analyze_brace_tests(text, rel, (_RS_TEST_RE, _RS_ASSERT_RE, _RS_TAUTOLOGY_RE, "Add `assert!`/`assert_eq!`/`assert_ne!` or `#[should_panic]` checks.", 2))
+    return _analyze_js_test_file(text, rel)
+
+
 def _find_changed_untested_files(
     changed_files: list[str], test_corpus: str, test_names: set[str],
 ) -> list[str]:
@@ -286,7 +334,7 @@ def analyze_test_integrity(
         test_names.add(fp.name.lower())
         if changed_files:
             corpus_chunks.append(text)
-        res = _analyze_py_test_file(text, rel) if fp.suffix.lower() == ".py" else _analyze_js_test_file(text, rel)
+        res = _analyze_test_file_by_ext(fp.suffix.lower(), text, rel)
         total_tests += res["tests"]
         total_asserts += res["assertions"]
         total_free += res["assertion_free"]

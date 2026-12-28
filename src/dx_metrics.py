@@ -33,17 +33,23 @@ def _extract_metrics(
     dora: dict[str, Any], test_integrity: dict[str, Any],
     capabilities: dict[str, Any], friction: dict[str, Any], findings: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    commits = int(dora.get("commits_analyzed", 0))
-    oversized = int(dora.get("oversized_commits_gt400", 0))
     ai_block = dora.get("ai_vs_human") if isinstance(dora.get("ai_vs_human"), dict) else {}
+    inferred_commits = int(ai_block.get("ai_commits", 0)) + int(ai_block.get("human_commits", 0))
+    commits = int(dora.get("commits_analyzed", 0)) or inferred_commits
+    oversized = int(dora.get("oversized_commits_gt400", 0))
     raw_ai_share = ai_block.get("ai_share_pct", dora.get("ai_commit_share_pct", 0.0))
+    oversized_pct = (
+        float(dora["oversized_gt400_pct"])
+        if dora.get("oversized_gt400_pct") is not None
+        else (round((oversized / max(1, commits)) * 100.0, 1) if commits else 0.0)
+    )
     return {
         "commits": commits,
         "rework": float(dora.get("rework_rate_pct", 0.0)),
         "reverts": int(dora.get("revert_commits", 0)),
         "med_loc": float(dora.get("median_batch_loc", 0.0)),
         "p90_loc": float(dora.get("p90_batch_loc", 0.0)),
-        "oversized_pct": round((oversized / max(1, commits)) * 100.0, 1) if commits else 0.0,
+        "oversized_pct": oversized_pct,
         "ai_share": float(raw_ai_share or 0.0),
         "test_score": float(test_integrity.get("score", 100.0)),
         "sec_blockers": _count_blocking_security(findings),

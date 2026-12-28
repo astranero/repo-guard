@@ -286,11 +286,12 @@ class IncrementalEngine:
             self.store.upsert_file(file_id, nkey, time.time_ns(), digest, int(durability))
         return True
     def set_buffer_overlay(self, path: str, text: str, version: int) -> None:
-        """Mount or update an open-editor buffer overlay at LOW durability (overrides disk)."""
+        """Mount or update an open-editor buffer overlay (invalidating matching durability tiers)."""
         nkey, digest = _norm_key(path), _sha256(text)
         with self._lock:
-            prev = self._overlays.get(nkey)
-            rev = prev.changed_at if (prev is not None and prev.value_hash == digest) else self._advance_revision(Durability.LOW)
+            prev, prev_in = self._overlays.get(nkey), self._inputs.get(nkey)
+            dur = max(classify_path_durability(nkey), prev_in.durability if prev_in is not None else Durability.LOW)
+            rev = prev.changed_at if (prev is not None and prev.value_hash == digest) else self._advance_revision(dur)
             self._overlays[nkey] = _OverlayEntry(text, int(version), digest, rev)
             self.interner.intern(nkey)
     def clear_buffer_overlay(self, path: str) -> None:
@@ -298,7 +299,9 @@ class IncrementalEngine:
         nkey = _norm_key(path)
         with self._lock:
             if self._overlays.pop(nkey, None) is not None:
-                self._overlay_cleared_at[nkey] = self._advance_revision(Durability.LOW)
+                prev_in = self._inputs.get(nkey)
+                dur = max(classify_path_durability(nkey), prev_in.durability if prev_in is not None else Durability.LOW)
+                self._overlay_cleared_at[nkey] = self._advance_revision(dur)
     def has_buffer_overlay(self, path: str) -> bool:
         """Return True if an open buffer overlay currently owns `path`."""
         with self._lock:
@@ -513,7 +516,7 @@ class ResidentDaemon:
         if not rel:
             return 200, {"ok": True, "exit_code": 0, "stderr": "", "result": {"decision": "allow", "findings": []}}
         findings = self.engine_for(root).analyze_file_fast(root, rel, text=payload.get("text") if isinstance(payload.get("text"), str) else None)
-        blockers = [f for f in findings if f.get("severity") == "high" and f.get("category") in ("security", "ai_guard", "supply_chain")]
+        blockers = [f for f in findings if f.get("severity") in ("critical", "high") and f.get("category") in ("security", "ai_guard", "ai_appsec", "malware", "iac", "supply_chain")]
         rc, err = (2, agent_runtime._format_post_tool_blockers(rel, blockers)) if blockers else (0, "")
         out = {"decision": "block", "findings": blockers} if blockers else {"decision": "allow", "findings": findings[:25]}
         return 200, {"ok": True, "exit_code": rc, "stderr": err, "result": out, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2)}

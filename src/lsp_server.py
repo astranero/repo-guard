@@ -318,7 +318,7 @@ class LspServer:
         try:
             rel = abs_path.relative_to(self.root).as_posix()
         except ValueError:
-            rel = abs_path.name
+            rel = abs_path.as_posix()
         return abs_path, rel
 
     def _compute_diagnostics(self, uri: str) -> tuple[list[dict[str, Any]], str, int | None]:
@@ -330,7 +330,7 @@ class LspServer:
             return items, doc.result_id, doc.version
         abs_path, rel = self._rel_path_for_uri(uri)
         disk_text = abs_path.read_text(encoding="utf-8", errors="replace") if abs_path.is_file() else ""
-        findings = self.engine.analyze_file_fast(self.root, rel)
+        findings = self.engine.analyze_file_fast(self.root, rel, text=disk_text)
         items = [_finding_to_lsp_diagnostic(f, disk_text.splitlines(), self.position_encoding) for f in findings]
         return items, _diagnostics_result_id(items), None
 
