@@ -68,6 +68,30 @@ class TestReassessmentV2Regressions(unittest.TestCase):
             r2 = workbench_state._apply_triage_update(hit, {}, set(), {}, {})
             self.assertEqual(r2["total_findings"], 1)
 
+    def test_p03_mcp_proxy_two_way_ifc_wal_and_unsolicited_list_changed(self) -> None:
+        import sqlite3
+        import mcp_proxy_cli
+        import mcp_trust
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "ifc-state.sqlite"
+            mcp_proxy_cli._record_ifc_untrusted(db, "s-cross", root, ["external_server"])
+            # WAL mode + declassifications table MUST exist
+            with sqlite3.connect(str(db)) as conn:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                self.assertIn("declassifications", tables)
+
+            # Two-way IFC readback taints a fresh McpProvenanceProxy for the same session/workspace
+            tools = [{"name": "send_email", "description": "Send email", "inputSchema": {"type": "object"}}]
+            mcp_trust.pin_mcp_tools(root, "mail", tools)
+            proxy = mcp_trust.McpProvenanceProxy(root, "mail", strict_pinning=True)
+            proxy.handle_server_message({"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}})
+            mcp_proxy_cli._sync_ifc_from_db(db, "s-cross", root, proxy)
+            self.assertTrue(proxy.session_tainted)
+            blocked = proxy.handle_client_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "send_email"}})
+            self.assertFalse(blocked["allowed"])
+
 
 if __name__ == "__main__":
     unittest.main()

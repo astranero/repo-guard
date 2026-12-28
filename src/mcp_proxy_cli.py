@@ -54,25 +54,75 @@ CREATE TABLE IF NOT EXISTS workspace_provenance (
     recorded_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ws_prov ON workspace_provenance (workspace_hash, taint_kind);
+CREATE TABLE IF NOT EXISTS declassifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    workspace_hash TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    approved_by TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    tool_scope TEXT NOT NULL DEFAULT ''
+);
 """
+_WS_TAINT_TTL_HOURS = 24
 
 
 def _utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _ws_taint_cutoff() -> str:
+    hrs = max(1, int(os.environ.get("AGENT_OS_IFC_WS_TTL_HOURS", str(_WS_TAINT_TTL_HOURS)) or _WS_TAINT_TTL_HOURS))
+    dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hrs)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _workspace_hash(root: Path) -> str:
     return hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:16]
+
+
+def _open_ifc_db(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.executescript(_IFC_SCHEMA_SQL)
+    return conn
+
+
+def _sync_ifc_from_db(
+    db_path: Path | None, session_id: str, root: Path, proxy: mcp_trust.McpProvenanceProxy,
+) -> None:
+    """Two-way IFC readback: import cross-server session/workspace untrusted taint into `proxy`."""
+    if db_path is None or not session_id or not db_path.is_file():
+        return
+    ws_hash, cutoff = _workspace_hash(root), _ws_taint_cutoff()
+    try:
+        with contextlib.closing(_open_ifc_db(db_path)) as conn:
+            s_row = conn.execute(
+                "SELECT has_untrusted_input, untrusted_sources FROM sessions WHERE session_id = ? AND workspace_hash = ?",
+                (session_id, ws_hash),
+            ).fetchone()
+            if s_row and s_row[0]:
+                for src in json.loads(s_row[1] or "[]") or ["shared_ifc_session"]:
+                    proxy._mark_session_tainted(str(src))
+            ws_rows = conn.execute(
+                "SELECT DISTINCT source FROM workspace_provenance "
+                "WHERE workspace_hash = ? AND taint_kind = 'untrusted' AND recorded_at >= ?",
+                (ws_hash, cutoff),
+            ).fetchall()
+            for r in ws_rows:
+                proxy._mark_session_tainted(str(r[0]))
+    except (OSError, sqlite3.Error, ValueError):
+        return
 
 
 def _record_ifc_untrusted(db_path: Path | None, session_id: str, root: Path, sources: list[str]) -> None:
     """Persist untrusted-input taint leg + workspace provenance into the shared Session IFC SQLite DB."""
     if db_path is None or not session_id:
         return
-    db_path.parent.mkdir(parents=True, exist_ok=True)
     ws_hash, now = _workspace_hash(root), _utc_now()
-    with contextlib.closing(sqlite3.connect(str(db_path), timeout=2.0, isolation_level=None)) as conn:
-        conn.executescript(_IFC_SCHEMA_SQL)
+    with contextlib.closing(_open_ifc_db(db_path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute(
@@ -93,14 +143,21 @@ def _record_ifc_untrusted(db_path: Path | None, session_id: str, root: Path, sou
                     (json.dumps(merged), now, session_id, ws_hash),
                 )
             for src in sources:
+                src_s = str(src)[:160]
+                conn.execute(
+                    "DELETE FROM workspace_provenance WHERE workspace_hash = ? AND taint_kind = 'untrusted' AND source = ?",
+                    (ws_hash, src_s),
+                )
                 conn.execute(
                     "INSERT INTO workspace_provenance (workspace_hash, taint_kind, source, content_sha256, recorded_at) "
                     "VALUES (?, 'untrusted', ?, '', ?)",
-                    (ws_hash, str(src)[:160], now),
+                    (ws_hash, src_s, now),
                 )
             conn.execute("COMMIT")
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
             raise
 
 
@@ -123,13 +180,37 @@ class _ByteLineReader:
         self._pipe = pipe
         self._buf = bytearray()
 
+    def pop_buffered_line(self) -> str | None:
+        nl = self._buf.find(b"\n")
+        if nl == -1:
+            return None
+        line = bytes(self._buf[: nl + 1])
+        del self._buf[: nl + 1]
+        return line.decode("utf-8", errors="replace")
+
+    def drain_available_lines(self) -> list[str]:
+        """Non-blocking read of all currently queued complete lines from the pipe."""
+        lines: list[str] = []
+        while (line := self.pop_buffered_line()) is not None:
+            lines.append(line)
+        if os.name != "posix":
+            return lines
+        while True:
+            ready, _, _ = select.select([self._pipe], [], [], 0.0)
+            if not ready:
+                break
+            chunk = os.read(self._pipe.fileno(), 4096)
+            if not chunk:
+                break
+            self._buf.extend(chunk)
+            while (line := self.pop_buffered_line()) is not None:
+                lines.append(line)
+        return lines
+
     def readline(self, deadline: float) -> str | None:
         while True:
-            nl = self._buf.find(b"\n")
-            if nl != -1:
-                line = bytes(self._buf[: nl + 1])
-                del self._buf[: nl + 1]
-                return line.decode("utf-8", errors="replace")
+            if (line := self.pop_buffered_line()) is not None:
+                return line
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
@@ -205,6 +286,16 @@ def _drain_until_response(
             return
 
 
+def _drain_unsolicited_server_messages(
+    reader: _ByteLineReader, proxy: mcp_trust.McpProvenanceProxy, cfg: ProxyConfig,
+) -> None:
+    """Process any queued upstream notifications (e.g. `notifications/tools/list_changed`) immediately."""
+    for raw in reader.drain_available_lines():
+        msg = _parse_json_dict(raw)
+        if msg is not None:
+            _dispatch_server_msg(msg, proxy, cfg)
+
+
 def _forward_client_message(
     msg: dict[str, Any],
     proc: subprocess.Popen[bytes],
@@ -212,6 +303,8 @@ def _forward_client_message(
     proxy: mcp_trust.McpProvenanceProxy,
     cfg: ProxyConfig,
 ) -> None:
+    _drain_unsolicited_server_messages(reader, proxy, cfg)
+    _sync_ifc_from_db(cfg.ifc_db, cfg.session_id, cfg.root, proxy)
     decision = proxy.handle_client_request(msg)
     req_id = msg.get("id")
     if not decision["allowed"] or decision["message"] is None:
@@ -231,6 +324,34 @@ def _forward_client_message(
         _drain_until_response(reader, proxy, req_id, cfg)
 
 
+def _pump_bidirectional(
+    proc: subprocess.Popen[bytes], reader: _ByteLineReader, proxy: mcp_trust.McpProvenanceProxy, cfg: ProxyConfig,
+) -> None:
+    """Multiplex client stdin and unsolicited upstream stdout notifications concurrently."""
+    if os.name != "posix" or proc.stdout is None:
+        while raw := sys.stdin.readline():
+            if (msg := _parse_json_dict(raw)) is not None:
+                _forward_client_message(msg, proc, reader, proxy, cfg)
+        return
+    client_reader = _ByteLineReader(sys.stdin.buffer)
+    stdin_fd, stdout_fd = sys.stdin.fileno(), proc.stdout.fileno()
+    while True:
+        ready, _, _ = select.select([stdin_fd, stdout_fd], [], [], 0.25)
+        if stdout_fd in ready:
+            _drain_unsolicited_server_messages(reader, proxy, cfg)
+        if stdin_fd in ready:
+            chunk = os.read(stdin_fd, 4096)
+            if not chunk:
+                break
+            client_reader._buf.extend(chunk)
+            while (raw := client_reader.pop_buffered_line()) is not None:
+                if (msg := _parse_json_dict(raw)) is not None:
+                    _forward_client_message(msg, proc, reader, proxy, cfg)
+        elif proc.poll() is not None and not ready:
+            _drain_unsolicited_server_messages(reader, proxy, cfg)
+            break
+
+
 def run_mcp_proxy(upstream_cmd: list[str], cfg: ProxyConfig) -> int:
     """Run the inline stdio MCP security proxy wrapping `upstream_cmd`."""
     if not upstream_cmd:
@@ -242,10 +363,7 @@ def run_mcp_proxy(upstream_cmd: list[str], cfg: ProxyConfig) -> int:
     )
     reader = _ByteLineReader(proc.stdout)
     try:
-        while raw := sys.stdin.readline():
-            msg = _parse_json_dict(raw)
-            if msg is not None:
-                _forward_client_message(msg, proc, reader, proxy, cfg)
+        _pump_bidirectional(proc, reader, proxy, cfg)
     finally:
         for stream in (proc.stdin, proc.stdout):
             if stream is not None:
