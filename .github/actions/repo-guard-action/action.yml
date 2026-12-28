@@ -1,0 +1,82 @@
+name: "repo-guard Security, Quality & Compliance Gate"
+description: "Run local-first repo-guard static analysis, SARIF 2.1.0 code scanning upload, EU-CRA SBOM + separate OpenVEX generation, and optional Datalog/Contract checks."
+author: "astranero"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  path:
+    description: "Repository directory to scan"
+    required: false
+    default: "."
+  diff_base:
+    description: "Optional git base ref for --diff scoped PR scanning"
+    required: false
+    default: ""
+  no_sca:
+    description: "Skip live network OSV/KEV/EPSS lookups"
+    required: false
+    default: "false"
+  upload_sarif:
+    description: "Upload SARIF 2.1.0 report to GitHub Code Scanning"
+    required: false
+    default: "true"
+  emit_cra_sbom:
+    description: "Generate BSI TR-03183-2 zero-vuln CycloneDX SBOM and separate OpenVEX"
+    required: false
+    default: "false"
+  python_version:
+    description: "Python version to use"
+    required: false
+    default: "3.12"
+
+outputs:
+  sarif_path:
+    description: "Path to emitted SARIF 2.1.0 report"
+    value: ${{ steps.scan.outputs.sarif_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python_version }}
+
+    - name: Install repo-guard
+      shell: bash
+      run: |
+        python3 -m pip install --upgrade pip
+        python3 -m pip install "git+https://github.com/astranero/repo-guard.git@main"
+
+    - name: Run repo-guard check & SARIF 2.1.0
+      id: scan
+      shell: bash
+      env:
+        PYTHONDONTWRITEBYTECODE: "1"
+        RG_PATH: ${{ inputs.path }}
+        RG_DIFF_BASE: ${{ inputs.diff_base }}
+        RG_NO_SCA: ${{ inputs.no_sca }}
+        RG_EMIT_CRA: ${{ inputs.emit_cra_sbom }}
+      run: |
+        SARIF_OUT="${RUNNER_TEMP}/repo-guard.sarif"
+        echo "sarif_path=${SARIF_OUT}" >> "$GITHUB_OUTPUT"
+        ARGS=("check" "$RG_PATH" "--sarif" "$SARIF_OUT")
+        if [ "$RG_NO_SCA" = "true" ]; then
+          ARGS+=("--no-sca")
+        fi
+        if [ -n "$RG_DIFF_BASE" ]; then
+          ARGS+=("--diff" "$RG_DIFF_BASE")
+        fi
+        repo-guard "${ARGS[@]}"
+        if [ "$RG_EMIT_CRA" = "true" ]; then
+          repo-guard spdx3 "$RG_PATH" -o "${RUNNER_TEMP}/sbom.spdx3.json" --vex-output "${RUNNER_TEMP}/vex.spdx3.json"
+        fi
+
+    - name: Upload SARIF 2.1.0 to GitHub Code Scanning
+      if: ${{ always() && inputs.upload_sarif == 'true' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif_path }}
+        category: "repo-guard"

@@ -13,6 +13,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 benchmark/run_owasp_bench.py --limit 250 --inc
 
 # 3. Full internal 5-tier de-leaked benchmark
 PYTHONDONTWRITEBYTECODE=1 repo-guard bench --suite synthetic --json
+
+# 4. Phase 3 & Phase 4 empirical SOTA benchmark suite (JIT tokens, LSP latency, contracts, JiTTest, DSSE)
+PYTHONDONTWRITEBYTECODE=1 python3 benchmark/run_sota_suite.py
 ```
 
 ## Published Reference Baselines
@@ -50,3 +53,15 @@ PYTHONDONTWRITEBYTECODE=1 repo-guard bench --suite synthetic --json
 | Live inline `repo-guard mcp-proxy` rug-pull (`list_changed`) & forged `_meta.hitl_approved` interception | `100%` | **`100%` (code `-32003`)** |
 | Localhost 256-bit Credential Broker exfiltration block & echo scrubbing | `100%` | **`100%` (`401` / `403` / `[REDACTED]`)** |
 | Deterministic APPA Prospective Rule-of-Two IFC Gate (200 evaluations) | `p50 < 2ms`, `p95 < 15ms` | **`p50 = 0.52 ms`, `p95 = 0.68 ms`** |
+
+### 4. Phase 3 & Phase 4 Neuro-Symbolic, JIT Context, Contracts, JiTTest & DSSE Results (2026-12-28)
+
+| Frontier Benchmark (`benchmark/run_sota_suite.py`) | Target KPI | Measured Result |
+|---|---:|---:|
+| **ARISE AST Def-Use JIT Context Token Reduction** (8 production `repo-guard/src/` modules) | `>= 18.0%` | **`98.4%` median (`97.7%` mean)** |
+| **Incremental Single-File LSP Diagnostic Latency** (`agent_mcp_tools.py`, 568 lines, 20 runs) | `p95 < 15.0 ms` | **`p50 = 3.60 ms`, `p95 = 4.51 ms`** |
+| **Cross-Repo Contract Breaking-Change Catch Rate** (OpenAPI, `x-sunset`, Protobuf, SCIP) | `>= 95.0%` (`0` FP) | **`100.0%` (10 / 10 caught, `0` FP)** |
+| **ACH JiTTest + Trajectory Reward-Hacking Catch Rate & Latency** | `>= 85.0%`, `< 15s` | **`100.0%` (6 / 6 caught in `223 ms`)** |
+| **Offline DSSE / in-toto v1 / SLSA v1.2 ECDSA P-256 Receipt Verification & Tamper Rejection** | `100%` | **`100%` (`PASS` verified, tamper rejected)** |
+| **RepoMem Sparse-History Guard** (`< 50` commits vs. `>= 50` commits) | Hard floor `>= 50` | **Enforced (`gated_disabled=True` `< 50`)** |
+| **Zero-Compile Neuro-Symbolic Datalog IR** (`datalog_ir.py`, 30 Horn-clause rules) | Cross-fn taint + IDOR | **`30` rules (`0` FP on `repo-guard/src`)** |

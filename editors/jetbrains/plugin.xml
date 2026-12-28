@@ -1,0 +1,14 @@
+<idea-plugin>
+  <id>dev.astranero.repoguard.lsp</id>
+  <name>repo-guard LSP</name>
+  <vendor url="https://github.com/astranero/repo-guard">astranero</vendor>
+  <description>Thin JetBrains LSP 3.17 client attaching to local `repo-guard lsp` over stdio for sub-15ms incremental diagnostics, CWE/OWASP hover cards, and deterministic QuickFixes.</description>
+  <depends>com.intellij.modules.platform</depends>
+  <depends>com.redhat.devtools.lsp4ij</depends>
+  <extensions defaultExtensionNs="com.redhat.devtools.lsp4ij">
+    <server id="repoGuardLsp" name="repo-guard LSP" factoryClass="dev.astranero.repoguard.RepoGuardLspFactory">
+      <description>Invokes `repo-guard lsp` over stdio with zero duplicated analyzer logic.</description>
+    </server>
+    <fileNamePatternMapping patterns="*.py;*.ts;*.tsx;*.js;*.go;*.rs" serverId="repoGuardLsp" languageId="plaintext"/>
+  </extensions>
+</idea-plugin>

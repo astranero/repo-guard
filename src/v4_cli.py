@@ -338,6 +338,54 @@ def _cmd_jit_context(argv: list[str]) -> int:
     return 0 if sl.get("ok") else 1
 
 
+def _cmd_contracts(argv: list[str]) -> int:
+    """Run cross-repo contract impact checks (OpenAPI, Protobuf, SCIP, LINT.IfChange)."""
+    import mcp_ext_tools
+
+    p = argparse.ArgumentParser(prog="repo-guard contracts")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--changed", action="append", default=[])
+    p.add_argument("--old-openapi", default=None)
+    p.add_argument("--new-openapi", default=None)
+    p.add_argument("--old-proto", default=None)
+    p.add_argument("--new-proto", default=None)
+    p.add_argument("--old-scip", default=None)
+    p.add_argument("--new-scip", default=None)
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    rep = mcp_ext_tools.EXT_MCP_HANDLERS["rg_contract_impact"]({
+        "path": args.path, "changed_files": args.changed,
+        "old_openapi": args.old_openapi, "new_openapi": args.new_openapi,
+        "old_proto": args.old_proto, "new_proto": args.new_proto,
+        "old_scip": args.old_scip, "new_scip": args.new_scip,
+    }, Path(args.path).resolve())
+    _emit_json_or_summary(rep, args.as_json, f"Contracts: {'PASS' if rep.get('passed') else 'BREAKING CHANGES DETECTED'}")
+    return 0 if rep.get("passed") else 1
+
+
+def _cmd_runtime_trace(argv: list[str]) -> int:
+    """Ingest Tier-3 eBPF traces (Tetragon/Falco/Kubescape) against an SBOM and emit VEX."""
+    import reporters
+    import runtime_ebpf
+
+    p = argparse.ArgumentParser(prog="repo-guard runtime-trace")
+    p.add_argument("--sbom", required=True, help="Path to CycloneDX/SPDX SBOM JSON")
+    p.add_argument("--trace", action="append", required=True, help="Path to Tetragon/Falco/Kubescape JSONL trace")
+    p.add_argument("--vex-output", default=None, help="Optional path to write separate OpenVEX enrichment")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    sbom_doc = json.loads(Path(args.sbom).read_text(encoding="utf-8"))
+    rep = runtime_ebpf.ingest_runtime_traces(sbom_doc, [Path(t) for t in args.trace])
+    if args.vex_output:
+        vdoc = runtime_ebpf.build_runtime_vex_enrichment(Path(args.sbom).stem, rep["enriched_vulnerabilities"])
+        reporters.write_report_file(args.vex_output, json.dumps(vdoc, indent=2) + "\n")
+    _emit_json_or_summary(
+        rep, args.as_json,
+        f"Runtime eBPF ({rep['events_parsed']} events): {len(rep['runtime_confirmed_active'])} active, {len(rep['runtime_dormant'])} dormant",
+    )
+    return 0
+
+
 _V4_HANDLERS = {
     "daemon": lambda a: __import__("query_engine").cmd_daemon(a),
     "lsp": lambda a: __import__("lsp_server").cmd_lsp(a),
@@ -350,6 +398,8 @@ _V4_HANDLERS = {
     "datalog": _cmd_datalog,
     "symbols": _cmd_symbols,
     "jit-context": _cmd_jit_context,
+    "contracts": _cmd_contracts,
+    "runtime-trace": _cmd_runtime_trace,
     "audit-agent-env": _cmd_audit_agent_env,
     "verify-provenance": _cmd_verify_provenance,
     "spdx3": _cmd_spdx_jsonld,

@@ -437,9 +437,18 @@ def analyze_value_stream(
     })
     flow_score = _compute_flow_score(forensics_rep, test_rep, capabilities, friction)
     compact_test = {k: v for k, v in test_rep.items() if k != "findings"}
+    import dx_metrics
+    dx_core4 = dx_metrics.evaluate_oppositional_dx(
+        dora=forensics_rep.get("dora", {}),
+        test_integrity=compact_test,
+        capabilities=capabilities,
+        friction=friction,
+        findings=base_findings,
+    )
     return {
         "flow_score": flow_score,
         "dora": forensics_rep.get("dora", {}),
+        "dx_core4": dx_core4,
         "test_integrity": compact_test,
         "capabilities": capabilities,
         "friction": friction,

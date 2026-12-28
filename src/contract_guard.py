@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""
+contract_guard — Cross-Repo API Contract, Schema Lockstep & Impact Verification Engine.
+
+Detects cross-repo breaking changes locally with zero mandatory SaaS/network dependencies:
+  1. OpenAPI 3.x structural breaking-change & `x-sunset` expiration checks (optional `oasdiff`)
+  2. Protobuf/gRPC breaking-change checks (optional `buf breaking`)
+  3. Tricorder-style `LINT.IfChange` / `LINT.ThenChange(file)` tandem-edit verification
+  4. Cross-repo SCIP symbol snapshot removal impact diffing
+"""
+from __future__ import annotations
+
+import re
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+_HTTP_METHODS = frozenset({"get", "post", "put", "delete", "patch", "head", "options"})
+_PROTO_PKG_RE = re.compile(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", re.M)
+_PROTO_MSG_RE = re.compile(r"\bmessage\s+([A-Za-z_]\w*)\s*\{([^}]*)\}", re.S)
+_PROTO_FIELD_RE = re.compile(r"^(?:repeated\s+|optional\s+)?([A-Za-z0-9_.]+)\s+([A-Za-z_]\w*)\s*=\s*(\d+)$")
+_PROTO_RPC_RE = re.compile(r"\brpc\s+([A-Za-z_]\w*)\s*\(\s*(?:stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*returns\s*\(\s*(?:stream\s+)?([A-Za-z0-9_.]+)\s*\)")
+_IF_CHANGE_RE = re.compile(r"LINT\.IfChange(?:\(([^)]*)\))?")
+_THEN_CHANGE_RE = re.compile(r"LINT\.ThenChange\(([^)]+)\)")
+
+
+def _req_params(op: dict[str, Any]) -> set[tuple[str, str]]:
+    out: set[tuple[str, str]] = set()
+    for p in op.get("parameters") or []:
+        if isinstance(p, dict) and p.get("required") and p.get("name"):
+            out.add((str(p.get("in") or "query"), str(p["name"])))
+    return out
+
+
+def _resp_props(op: dict[str, Any]) -> set[str]:
+    props: set[str] = set()
+    for resp in (op.get("responses") or {}).values():
+        if not isinstance(resp, dict):
+            continue
+        for media in (resp.get("content") or {}).values():
+            if not isinstance(media, dict):
+                continue
+            schema = media.get("schema") or {}
+            if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
+                props.update(str(k) for k in schema["properties"].keys())
+    return props
+
+
+def _diff_openapi_operation(
+    path_key: str, method: str, old_op: dict[str, Any], new_op: dict[str, Any],
+) -> list[dict[str, Any]]:
+    breaks: list[dict[str, Any]] = []
+    for loc, pname in sorted(_req_params(new_op) - _req_params(old_op)):
+        breaks.append({"kind": "added_required_param", "path": path_key, "method": method, "detail": f"Added required {loc} parameter `{pname}`."})
+    for field_name in sorted(_resp_props(old_op) - _resp_props(new_op)):
+        breaks.append({"kind": "removed_response_field", "path": path_key, "method": method, "detail": f"Removed response property `{field_name}`."})
+    return breaks
+
+
+def _check_sunset_expiry(new_paths: dict[str, Any], today_iso: str) -> list[dict[str, Any]]:
+    expired: list[dict[str, Any]] = []
+    for path_key, item in new_paths.items():
+        if not isinstance(item, dict):
+            continue
+        for method, op in item.items():
+            if method.lower() not in _HTTP_METHODS or not isinstance(op, dict):
+                continue
+            sunset = str(op.get("x-sunset") or "").strip()
+            if sunset and sunset[:10] < today_iso[:10]:
+                expired.append({"path": path_key, "method": method.lower(), "x_sunset": sunset, "today": today_iso})
+    return expired
+
+
+def _diff_openapi_path(path_key: str, old_item: Any, new_item: Any) -> list[dict[str, Any]]:
+    if not isinstance(old_item, dict):
+        return []
+    new_map = new_item if isinstance(new_item, dict) else {}
+    breaks: list[dict[str, Any]] = []
+    for method, old_op in old_item.items():
+        m_low = method.lower()
+        if m_low not in _HTTP_METHODS or not isinstance(old_op, dict):
+            continue
+        new_op = new_map.get(method) or new_map.get(m_low)
+        if not isinstance(new_op, dict):
+            breaks.append({"kind": "removed_method", "path": path_key, "method": m_low, "detail": f"Removed `{m_low.upper()} {path_key}`."})
+        else:
+            breaks.extend(_diff_openapi_operation(path_key, m_low, old_op, new_op))
+    return breaks
+
+
+def diff_openapi_specs(
+    old_spec: dict[str, Any], new_spec: dict[str, Any], *, now_iso: str = "",
+) -> dict[str, Any]:
+    """Compare two OpenAPI 3.x specs for breaking changes and expired `x-sunset` endpoints."""
+    today = now_iso or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    old_paths = old_spec.get("paths") if isinstance(old_spec.get("paths"), dict) else {}
+    new_paths = new_spec.get("paths") if isinstance(new_spec.get("paths"), dict) else {}
+    breaks: list[dict[str, Any]] = []
+    for path_key, old_item in old_paths.items():
+        if path_key not in new_paths:
+            breaks.append({"kind": "removed_path", "path": path_key, "method": "*", "detail": f"Removed endpoint `{path_key}`."})
+        else:
+            breaks.extend(_diff_openapi_path(path_key, old_item, new_paths.get(path_key)))
+    return {
+        "passed": len(breaks) == 0,
+        "oasdiff_available": bool(shutil.which("oasdiff")),
+        "breaking_changes": breaks,
+        "expired_sunsets": _check_sunset_expiry(new_paths, today),
+    }
+
+
+def _parse_proto(text: str) -> dict[str, Any]:
+    pkg_m = _PROTO_PKG_RE.search(text)
+    messages: dict[str, dict[int, tuple[str, str]]] = {}
+    for m in _PROTO_MSG_RE.finditer(text):
+        fields: dict[int, tuple[str, str]] = {}
+        for stmt in m.group(2).split(";"):
+            fm = _PROTO_FIELD_RE.match(stmt.strip())
+            if fm:
+                fields[int(fm.group(3))] = (fm.group(1), fm.group(2))
+        messages[m.group(1)] = fields
+    rpcs = {m.group(1): (m.group(2), m.group(3)) for m in _PROTO_RPC_RE.finditer(text)}
+    return {"package": pkg_m.group(1) if pkg_m else "", "messages": messages, "rpcs": rpcs}
+
+
+def _diff_proto_messages(old_msgs: dict[str, dict[int, tuple[str, str]]], new_msgs: dict[str, dict[int, tuple[str, str]]]) -> list[dict[str, Any]]:
+    breaks: list[dict[str, Any]] = []
+    for mname, old_fields in old_msgs.items():
+        if mname not in new_msgs:
+            breaks.append({"kind": "removed_message", "symbol": mname, "detail": f"Removed protobuf message `{mname}`."})
+            continue
+        new_fields = new_msgs[mname]
+        for num, (ftype, fname) in old_fields.items():
+            if num not in new_fields:
+                breaks.append({"kind": "removed_field", "symbol": f"{mname}.{fname}", "detail": f"Removed field #{num} `{fname}`."})
+            elif new_fields[num][0] != ftype:
+                breaks.append({"kind": "field_type_changed", "symbol": f"{mname}.{fname}", "detail": f"Field #{num} type changed `{ftype}` -> `{new_fields[num][0]}`."})
+    return breaks
+
+
+def diff_proto_schemas(old_text: str, new_text: str) -> dict[str, Any]:
+    """Compare two Protobuf/gRPC `.proto` definitions for wire-breaking schema changes."""
+    old_p, new_p = _parse_proto(old_text), _parse_proto(new_text)
+    breaks: list[dict[str, Any]] = []
+    if old_p["package"] and new_p["package"] and old_p["package"] != new_p["package"]:
+        breaks.append({"kind": "package_changed", "symbol": old_p["package"], "detail": f"Package changed `{old_p['package']}` -> `{new_p['package']}`."})
+    breaks.extend(_diff_proto_messages(old_p["messages"], new_p["messages"]))
+    for rname, sig in old_p["rpcs"].items():
+        if rname not in new_p["rpcs"]:
+            breaks.append({"kind": "removed_rpc", "symbol": rname, "detail": f"Removed RPC `{rname}`."})
+        elif new_p["rpcs"][rname] != sig:
+            breaks.append({"kind": "rpc_signature_changed", "symbol": rname, "detail": f"Changed RPC `{rname}` signature."})
+    return {"passed": len(breaks) == 0, "buf_available": bool(shutil.which("buf")), "breaking_changes": breaks}
+
+
+def _extract_then_targets(source: str) -> list[str]:
+    targets: list[str] = []
+    if not _IF_CHANGE_RE.search(source):
+        return targets
+    for m in _THEN_CHANGE_RE.finditer(source):
+        for raw in m.group(1).split(","):
+            cleaned = raw.strip().strip("'\"").split(":", 1)[0].lstrip("/")
+            if cleaned:
+                targets.append(cleaned)
+    return targets
+
+
+def check_if_this_then_that(root: Path | str, changed_files: list[str]) -> dict[str, Any]:
+    """Verify Tricorder `LINT.IfChange` / `LINT.ThenChange(target)` tandem-edit contracts."""
+    root_path = Path(root).expanduser().resolve()
+    changed_set = {f.replace("\\", "/").lstrip("./") for f in changed_files}
+    violations: list[dict[str, Any]] = []
+    for rel in sorted(changed_set):
+        cand = (root_path / rel).resolve()
+        if not cand.is_relative_to(root_path) or not cand.is_file():
+            continue
+        text = cand.read_text(encoding="utf-8", errors="replace")
+        for target in _extract_then_targets(text):
+            if target not in changed_set:
+                violations.append({
+                    "kind": "missing_tandem_edit",
+                    "source_file": rel,
+                    "expected_partner": target,
+                    "detail": f"`{rel}` has LINT.ThenChange({target}) but `{target}` was not modified in the same diff.",
+                })
+    return {"passed": len(violations) == 0, "violations": violations, "files_checked": len(changed_set)}
+
+
+def _valid_scip_defs(scip: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = scip.get("definitions")
+    if not isinstance(raw, list):
+        return []
+    return [d for d in raw if isinstance(d, dict) and d.get("name")]
+
+
+def diff_scip_snapshots(old_scip: dict[str, Any], new_scip: dict[str, Any]) -> dict[str, Any]:
+    """Detect removed public symbols between two SCIP JSON snapshots across repos."""
+    old_defs = _valid_scip_defs(old_scip)
+    new_keys = {(str(d.get("file") or ""), str(d["name"])) for d in _valid_scip_defs(new_scip)}
+    removed: list[dict[str, Any]] = []
+    for d in old_defs:
+        name = str(d["name"])
+        rel = str(d.get("file") or "")
+        if not name.startswith("_") and (rel, name) not in new_keys:
+            removed.append({"file": rel, "name": name, "kind": str(d.get("kind") or "symbol")})
+    return {"passed": len(removed) == 0, "removed_symbols": removed, "total_old_symbols": len(old_defs)}

@@ -1,0 +1,11 @@
+id = "repo-guard"
+name = "repo-guard LSP"
+version = "4.0.0"
+schema_version = 1
+authors = ["astranero"]
+description = "Thin Zed LSP 3.17 adapter attaching to local `repo-guard lsp` over stdio."
+repository = "https://github.com/astranero/repo-guard"
+
+[language_servers.repo-guard]
+name = "repo-guard"
+languages = ["Python", "TypeScript", "TSX", "JavaScript", "Go", "Rust"]

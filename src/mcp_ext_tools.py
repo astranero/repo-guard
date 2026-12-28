@@ -34,6 +34,32 @@ def _mcp_jit_context(args: dict[str, Any], default_root: Path) -> dict[str, Any]
     return {"slice": sl, "repomem": mem}
 
 
+def _mcp_contract_impact(args: dict[str, Any], default_root: Path) -> dict[str, Any]:
+    """Run cross-repo contract & IfThisThenThat tandem-edit impact check for `rg_contract_impact`."""
+    import json
+    import contract_guard as cg
+
+    root = _resolve_root(args.get("path"), default_root)
+    changed = [str(f) for f in (args.get("changed_files") or [])]
+    out: dict[str, Any] = {"if_this_then_that": cg.check_if_this_then_that(root, changed)}
+    if args.get("old_openapi") and args.get("new_openapi"):
+        old_s = json.loads(Path(str(args["old_openapi"])).read_text(encoding="utf-8"))
+        new_s = json.loads(Path(str(args["new_openapi"])).read_text(encoding="utf-8"))
+        out["openapi"] = cg.diff_openapi_specs(old_s, new_s)
+    if args.get("old_proto") and args.get("new_proto"):
+        out["proto"] = cg.diff_proto_schemas(
+            Path(str(args["old_proto"])).read_text(encoding="utf-8"),
+            Path(str(args["new_proto"])).read_text(encoding="utf-8"),
+        )
+    if args.get("old_scip") and args.get("new_scip"):
+        out["scip"] = cg.diff_scip_snapshots(
+            json.loads(Path(str(args["old_scip"])).read_text(encoding="utf-8")),
+            json.loads(Path(str(args["new_scip"])).read_text(encoding="utf-8")),
+        )
+    out["passed"] = all(bool(v.get("passed", True)) for v in out.values() if isinstance(v, dict))
+    return out
+
+
 EXT_MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "rg_jit_context",
@@ -54,8 +80,30 @@ EXT_MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["path"],
         },
     },
+    {
+        "name": "rg_contract_impact",
+        "description": (
+            "Verify cross-repo API & schema contracts: OpenAPI breaking changes + x-sunset, "
+            "Protobuf breaking changes, SCIP symbol removals, and Tricorder LINT.IfChange/ThenChange."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Repository root path."},
+                "changed_files": {"type": "array", "items": {"type": "string"}},
+                "old_openapi": {"type": "string"},
+                "new_openapi": {"type": "string"},
+                "old_proto": {"type": "string"},
+                "new_proto": {"type": "string"},
+                "old_scip": {"type": "string"},
+                "new_scip": {"type": "string"},
+            },
+            "required": ["path"],
+        },
+    },
 ]
 
 EXT_MCP_HANDLERS: dict[str, Callable[[dict[str, Any], Path], dict[str, Any]]] = {
     "rg_jit_context": _mcp_jit_context,
+    "rg_contract_impact": _mcp_contract_impact,
 }

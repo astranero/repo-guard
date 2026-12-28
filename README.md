@@ -96,23 +96,25 @@ repo-guard update --schedule-status           # verify schedule and launchctl st
 
 | Area | Commands | Highlights |
 |---|---|---|
-| **Unified Gate & Exports** | `check`, `quality`, `drift`, `baseline`, `reflect` | 35+ language ASTs (offline `tree-sitter-language-pack<=1.14.1` + LibCST), SonarSource Cognitive Complexity (`<= 15`), Cyclomatic (`<= 12`), MI/TDR, SARIF 2.1.0, WCAG 2.2 HTML, Persona-3 `--format agent-plan` |
-| **AppSec, Taint & AI Guard** | `ai-guard`, `ai-appsec`, `polyglot-taint`, `iac`, `audit-agent-env`, `malware`, `verify-secrets` | Cross-file Python/TS/JS/Go/Rust taint, OWASP 2025 + LLM01–10 + Agentic ASI01–10, Trojan Source & Unicode Tag smuggling (`U+E0000–U+E01EF`), MCP rug-pull SHA-256 pinning (`mcp-pin`), slopsquatting cooldowns, GitHub Actions/Terraform/K8s/OCI IaC audit |
-| **Supply Chain & EU CRA** | `sbom`, `spdx3`, `vex`, `csaf-vex`, `verify-provenance` | CycloneDX 1.6 (EU CRA BSI TR-03183-2), SPDX 2.3 & SPDX 3.0.1 JSON-LD, OpenVEX 0.2.0, CSAF 2.0 VEX, Sigstore/SLSA provenance, OSV + CISA KEV + FIRST EPSS v4 + SSVC reachability |
-| **Architecture & DORA Flow** | `arch`, `value-stream`, `taste`, `rule` | LCOM4 cohesion, Robert Martin SDP, hidden temporal coupling, DORA 2025 batch/rework/test-integrity & primary bottleneck diagnosis, promotable project-local custom rules |
-| **IDE, MCP, Daemon & Fleet** | `serve`, `mcp-serve`, `daemon`, `lsp`, `fleet`, `bench` | Native 12-tool MCP JSON-RPC 2.0 server (stdio + HTTP), warm Salsa incremental daemon, zero-dep LSP 3.17 server, multi-repo fleet ingestion, adversarial benchmark runner |
-| **Setup, Updates & Health** | `update`, `doctor`, `install-mcp`, `install-plugin`, `install-hooks`, `init`, `migrate`, `ci`, `sync`, `health`, `new` | 8-point `doctor`, portable Antigravity plugin installer, non-destructive hook merging (`claude`, `codex`, Cursor v1), automated feed/scanner scheduler |
+| **Unified Gate & Exports** | `check`, `quality`, `drift`, `baseline`, `reflect` | 35+ language ASTs (offline `tree-sitter-language-pack<=1.14.1` + LibCST), SonarSource Cognitive Complexity (`<= 15`), Cyclomatic (`<= 12`), MI/TDR, Tricorder `<10%` effective-FP governance, SARIF 2.1.0, WCAG 2.2 HTML, Persona-3 `--format agent-plan` |
+| **AppSec, Datalog & AI Guard** | `ai-guard`, `ai-appsec`, `polyglot-taint`, `datalog`, `mcp-proxy`, `iac`, `audit-agent-env`, `malware`, `verify-secrets` | Opengrep-first LGPL-2.1 SAST bridge, 30-rule zero-compile Souffle-compatible Datalog IR (taint/alias/missing-auth), live `mcp-proxy` stdio rug-pull firewall, OWASP 2025 + LLM01–10 + Agentic ASI01–10, Trojan Source & Unicode Tag smuggling, slopsquatting cooldowns, GitHub Actions/Terraform/K8s/OCI IaC audit |
+| **Supply Chain, Runtime & CRA** | `sbom`, `spdx3`, `vex`, `csaf-vex`, `runtime-trace`, `verify-provenance` | CycloneDX 1.6 (EU CRA BSI TR-03183-2 zero-vuln split), SPDX 2.3 & SPDX 3.0.1 JSON-LD, OpenVEX 0.2.0, CSAF 2.0 VEX, NIST SP 800-218A + OWASP ASVS 5.0 map, conservative 4-verdict reachability, Tier-3 eBPF trace importer (Tetragon/Falco/Kubescape), TUF-aligned & Sigstore feed trust |
+| **Architecture, Contracts & DX4** | `arch`, `value-stream`, `contracts`, `symbols`, `jit-context`, `taste`, `rule` | LCOM4 cohesion, Robert Martin SDP, DORA 2025 + DX Core 4 oppositional Goodhart checks, cross-repo OpenAPI (`x-sunset`)/Protobuf/SCIP/`LINT.IfChange` contract guard, ARISE AST def-use slices & commit-gated RepoMem (`>=50` commits), proof-carrying autofix Gate 4 |
+| **IDE, MCP, Daemon & Distro** | `serve`, `mcp-serve`, `daemon`, `lsp`, `fleet`, `bench` | Native 15-tool MCP JSON-RPC 2.0 server (`rg_jit_context`, `rg_contract_impact`, etc.), sub-15ms incremental LSP 3.17 server (`editors/{vscode,zed,jetbrains}/`), optional PyO3 Rust hot-path crate (`crates/repo_guard_core/`), Homebrew formula (`packaging/homebrew/`), drop-in GitHub Action (`.github/actions/repo-guard-action/`) |
+| **Setup, Updates & Health** | `update`, `doctor`, `install-mcp`, `install-plugin`, `install-hooks`, `init`, `migrate`, `ci`, `sync`, `health`, `new` | 8-point `doctor`, portable Antigravity plugin installer, non-destructive hook merging (`claude`, `codex`, Cursor v1), TUF/Sigstore-verified feed & scanner scheduler |
 
 ---
 
 ## Benchmarks & Verification
 
-[SPEC.md](SPEC.md) defines the ~35 rules enforced by `repo-guard check`. Run the bundled offline accuracy benchmarks anytime:
+[SPEC.md](SPEC.md) defines the core rules enforced by `repo-guard check`, and [benchmark/SCORECARD.md](benchmark/SCORECARD.md) tracks reproducible external & SOTA measurements:
 
 ```bash
-python3 benchmark/run_benchmark.py                  # paired CWE security suite (7/7 CWEs, 1.00 F1)
-python3 benchmark/run_maintainability_benchmark.py  # 36-case maintainability suite (1.00 F1)
-python3 benchmark/run_external_benchmark.py         # 100-case multi-file taint + CredData secrets + OWASP/AI Guard (1.00 F1, 0.00 FPR)
+python3 benchmark/run_sota_suite.py                 # Phase 3/4 KPIs: JIT tokens, <15ms LSP, contracts, JiTTest, DSSE
+python3 benchmark/run_oss_fp_bench.py --limit 5     # Real-world OSS false-positive density audit
+python3 benchmark/run_owasp_bench.py --limit 250    # OWASP Benchmark v1.2 F1 & FPR harness
+python3 benchmark/run_benchmark.py                  # Paired CWE security suite (7/7 CWEs, 1.00 F1)
+python3 benchmark/run_external_benchmark.py         # 100-case multi-file taint + CredData secrets + OWASP/AI Guard
 ```
 
 ---

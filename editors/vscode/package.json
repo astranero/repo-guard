@@ -1,0 +1,36 @@
+{
+  "name": "repo-guard-lsp",
+  "displayName": "repo-guard (LSP 3.17)",
+  "description": "Thin VS Code LSP client attaching to the local repo-guard LSP 3.17 diagnostics, hover, and QuickFix server.",
+  "version": "4.0.0",
+  "publisher": "astranero",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": ["Linters", "Programming Languages"],
+  "activationEvents": [
+    "onLanguage:python",
+    "onLanguage:typescript",
+    "onLanguage:typescriptreact",
+    "onLanguage:javascript",
+    "onLanguage:go",
+    "onLanguage:rust"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "repo-guard",
+      "properties": {
+        "repoGuard.executablePath": {
+          "type": "string",
+          "default": "repo-guard",
+          "description": "Path to the local repo-guard binary."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}
