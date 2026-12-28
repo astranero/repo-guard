@@ -8,15 +8,74 @@ future fleet-contract MCP tools cleanly through the standard MCP registry.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Callable
 
+_SENSITIVE_DIR_NAMES = frozenset({
+    ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".npmrc", ".pypirc", ".netrc", ".git-credentials",
+})
+
+
+def is_sensitive_host_path(resolved: Path) -> bool:
+    """Return True if `resolved` points at or inside sensitive host credential locations."""
+    parts = set(resolved.parts)
+    if parts & _SENSITIVE_DIR_NAMES:
+        return True
+    posix = resolved.as_posix()
+    return (
+        posix.startswith(("/etc/shadow", "/etc/master.passwd", "/etc/passwd", "/Library/Keychains"))
+        or "/Library/Keychains" in posix
+        or "/.config/gh" in posix
+        or "/.config/gcloud" in posix
+    )
+
+
+def _allowed_mcp_roots(default_root: Path) -> list[Path]:
+    """Return workspace root plus any explicit operator-configured `REPO_GUARD_ALLOW_ROOTS`."""
+    roots = [default_root.resolve()]
+    extra = os.environ.get("REPO_GUARD_ALLOW_ROOTS", "").strip()
+    if extra:
+        for item in extra.split(os.pathsep):
+            if item.strip():
+                roots.append(Path(item.strip()).expanduser().resolve())
+    return roots
+
+
+def resolve_safe_workspace_path(raw_path: Any, default_root: Path) -> Path:
+    """Resolve `raw_path` strictly inside `default_root` (or allowed roots), blocking host credential paths."""
+    base = default_root.resolve()
+    if not raw_path:
+        resolved = base
+    else:
+        cand = Path(str(raw_path)).expanduser()
+        resolved = cand.resolve() if cand.is_absolute() else (base / cand).resolve()
+    if is_sensitive_host_path(resolved):
+        raise PermissionError(f"Access to sensitive host credential path is forbidden: {raw_path}")
+    if not any(resolved.is_relative_to(r) for r in _allowed_mcp_roots(default_root)):
+        raise PermissionError(f"Path outside workspace root is forbidden: {raw_path}")
+    return resolved
+
+
+def resolve_safe_output_path(raw_out: Any, target: Path, workspace_root: Path | None = None) -> str | None:
+    """Resolve an optional MCP output path strictly inside the verified workspace/target root."""
+    if not raw_out:
+        return None
+    root_anchor = workspace_root.resolve() if workspace_root is not None else target.resolve()
+    cand = Path(str(raw_out)).expanduser()
+    resolved = cand.resolve() if cand.is_absolute() else (target.resolve() / cand).resolve()
+    if is_sensitive_host_path(resolved):
+        raise PermissionError(f"Output path targeting sensitive host location is forbidden: {raw_out}")
+    allowed = [root_anchor]
+    if target.resolve().is_relative_to(root_anchor):
+        allowed.append(target.resolve())
+    if not any(resolved.is_relative_to(b) for b in allowed):
+        raise PermissionError(f"Output path outside workspace root is forbidden: {raw_out}")
+    return str(resolved)
+
 
 def _resolve_root(raw_path: Any, default_root: Path) -> Path:
-    if not raw_path:
-        return default_root.resolve()
-    cand = Path(str(raw_path)).expanduser()
-    return cand.resolve() if cand.is_absolute() else (default_root / cand).resolve()
+    return resolve_safe_workspace_path(raw_path, default_root)
 
 
 def _mcp_jit_context(args: dict[str, Any], default_root: Path) -> dict[str, Any]:

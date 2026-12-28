@@ -173,38 +173,46 @@ def handle_get_mcp_info(handler: Any, _qs: dict[str, list[str]]) -> None:
     })
 
 
+def _require_allowed_project(handler: Any, raw_proj: str | None, *, required: bool = True) -> str | None:
+    """Validate `raw_proj` against workspace/registered roots, sending 400/403 on failure."""
+    if not raw_proj:
+        if required:
+            handler.send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing or no active project"})
+        return None
+    if not _is_allowed_project_root(handler.state, raw_proj):
+        handler.send_json(HTTPStatus.FORBIDDEN, {"error": "Project path outside workspace is forbidden"})
+        return None
+    return raw_proj
+
+
 def handle_get_git_diff_scope(handler: Any, qs: dict[str, list[str]]) -> None:
     """Serve `GET /api/git/diff-scope` changed-line scopes for the target project."""
-    req_proj = _qs_first(qs, "project", handler.state.active_project)
-    base = _qs_first(qs, "base", "working") or "working"
+    req_proj = _require_allowed_project(handler, _qs_first(qs, "project", handler.state.active_project))
     if not req_proj:
-        handler.send_json(HTTPStatus.BAD_REQUEST, {"error": "No active project"})
         return
-    handler.send_json(HTTPStatus.OK, ops.get_git_diff_scope(req_proj, base=base))
+    handler.send_json(HTTPStatus.OK, ops.get_git_diff_scope(req_proj, base=_qs_first(qs, "base", "working") or "working"))
 
 
 def handle_get_history(handler: Any, qs: dict[str, list[str]]) -> None:
     """Serve `GET /api/history` longitudinal score history and rule feedback telemetry."""
-    req_proj = _qs_first(qs, "project", handler.state.active_project)
+    req_proj = _require_allowed_project(handler, _qs_first(qs, "project", handler.state.active_project))
     if not req_proj:
-        handler.send_json(HTTPStatus.BAD_REQUEST, {"error": "No active project"})
         return
     root = Path(req_proj).expanduser().resolve()
-    hist = _git_forensics.load_history(root)
-    fb = ops.load_rule_feedback_stats(root)
-    handler.send_json(HTTPStatus.OK, {"ok": True, "history": hist, "rule_feedback": fb})
+    handler.send_json(HTTPStatus.OK, {"ok": True, "history": _git_forensics.load_history(root), "rule_feedback": ops.load_rule_feedback_stats(root)})
 
 
 def handle_get_reachability(handler: Any, qs: dict[str, list[str]]) -> None:
     """Serve `GET /api/reachability` 4-hop CVE attack-path DAG."""
-    req_proj = _qs_first(qs, "project", handler.state.active_project)
-    cve = _qs_first(qs, "cve", "") or ""
-    if not req_proj or not cve:
+    raw_proj, cve = _qs_first(qs, "project", handler.state.active_project), _qs_first(qs, "cve", "") or ""
+    if not raw_proj or not cve:
         handler.send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing project or cve parameter"})
         return
+    if not _require_allowed_project(handler, raw_proj):
+        return
     try:
-        res = handler.state.get_or_analyze(req_proj)
-        dag = ops.build_reachability_dag(req_proj, res.get("sbom_summary") or {}, cve)
+        res = handler.state.get_or_analyze(raw_proj)
+        dag = ops.build_reachability_dag(raw_proj, res.get("sbom_summary") or {}, cve)
     except Exception as exc:
         handler.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         return
@@ -214,6 +222,8 @@ def handle_get_reachability(handler: Any, qs: dict[str, list[str]]) -> None:
 def handle_get_report(handler: Any, qs: dict[str, list[str]]) -> None:
     """Serve `GET /api/report` structured SPA analysis report."""
     req_proj = _qs_first(qs, "project")
+    if req_proj and not _require_allowed_project(handler, req_proj):
+        return
     try:
         res = handler.state.get_or_analyze(req_proj)
     except ValueError as exc:
@@ -227,7 +237,11 @@ def handle_get_report(handler: Any, qs: dict[str, list[str]]) -> None:
 
 def _is_allowed_project_root(state: Any, raw_proj: str) -> bool:
     """Return True if `raw_proj` is the active/registered project or lies inside `state.workspace`."""
+    from mcp_ext_tools import is_sensitive_host_path
+
     cand = Path(raw_proj).expanduser().resolve()
+    if is_sensitive_host_path(cand):
+        return False
     ws = Path(state.workspace).expanduser().resolve()
     if cand.is_relative_to(ws):
         return True
@@ -237,17 +251,12 @@ def _is_allowed_project_root(state: Any, raw_proj: str) -> bool:
 
 def handle_get_file(handler: Any, qs: dict[str, list[str]]) -> None:
     """Serve `GET /api/file` bounded source snippet strictly within an allowed project root."""
-    req_proj = _qs_first(qs, "project", handler.state.active_project)
-    rel_file = _qs_first(qs, "file", "") or ""
+    req_proj = _require_allowed_project(handler, _qs_first(qs, "project", handler.state.active_project))
     if not req_proj:
-        handler.send_json(HTTPStatus.BAD_REQUEST, {"error": "No active project"})
         return
-    if not _is_allowed_project_root(handler.state, req_proj):
-        handler.send_json(HTTPStatus.FORBIDDEN, {"error": "Project path outside workspace is forbidden"})
-        return
+    rel_file = _qs_first(qs, "file", "") or ""
     try:
-        line_num = int(_qs_first(qs, "line", "1") or "1")
-        radius = int(_qs_first(qs, "radius", "12") or "12")
+        line_num, radius = int(_qs_first(qs, "line", "1") or "1"), int(_qs_first(qs, "radius", "12") or "12")
     except ValueError:
         handler.send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid numeric line or radius parameter"})
         return
@@ -271,6 +280,8 @@ def handle_get_index(handler: Any, qs: dict[str, list[str]]) -> None:
         handler.send_bytes(HTTPStatus.OK, index_bytes, "text/html; charset=utf-8")
         return
     req_proj = _qs_first(qs, "project")
+    if req_proj and _require_allowed_project(handler, req_proj) is None:
+        return
     host_hdr = handler.headers.get("Host") or "127.0.0.1"
     try:
         html_doc = inject_auth_meta(
@@ -303,9 +314,8 @@ def handle_post_scans(handler: Any) -> None:
     body = handler.read_json_object()
     if body is None:
         return
-    raw_path = _body_str(body, "path", handler.state.active_project or "").strip()
+    raw_path = _require_allowed_project(handler, _body_str(body, "path", handler.state.active_project or "").strip())
     if not raw_path:
-        handler.send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing 'path' field"})
         return
     try:
         job = handler.state.start_async_scan(
@@ -328,9 +338,8 @@ def handle_post_analyze(handler: Any) -> None:
     body = handler.read_json_object()
     if body is None:
         return
-    raw_path = _body_str(body, "path").strip()
+    raw_path = _require_allowed_project(handler, _body_str(body, "path").strip())
     if not raw_path:
-        handler.send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing 'path' field"})
         return
     try:
         res = handler.state.analyze(
@@ -367,6 +376,8 @@ def handle_post_triage_action(handler: Any) -> None:
     if body is None:
         return
     proj = _body_str(body, "project", handler.state.active_project or "")
+    if _require_allowed_project(handler, proj) is None:
+        return
     try:
         res = ops.apply_triage_action(
             proj,
@@ -388,6 +399,8 @@ def handle_post_vex_statement(handler: Any) -> None:
     if body is None:
         return
     proj = _body_str(body, "project", handler.state.active_project or "")
+    if _require_allowed_project(handler, proj) is None:
+        return
     try:
         res = ops.write_vex_statement(
             proj,
@@ -417,6 +430,8 @@ def handle_post_autofix_preview(handler: Any) -> None:
     if not proj or not isinstance(finding, dict):
         handler.send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing project or finding"})
         return
+    if _require_allowed_project(handler, proj) is None:
+        return
     try:
         prev = ops.preview_autofix(proj, finding)
     except PermissionError as exc:
@@ -434,6 +449,8 @@ def handle_post_autofix_apply(handler: Any) -> None:
     if body is None:
         return
     proj = _body_str(body, "project", handler.state.active_project or "")
+    if _require_allowed_project(handler, proj) is None:
+        return
     try:
         applied = ops.apply_autofix(
             proj,
@@ -473,6 +490,8 @@ def handle_post_autofix_verify_tests(handler: Any) -> None:
     rel_file = _body_str(body, "file").strip()
     if not proj or not rel_file:
         handler.send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing project or file"})
+        return
+    if _require_allowed_project(handler, proj) is None:
         return
     try:
         res = ops.verify_autofix_tests(

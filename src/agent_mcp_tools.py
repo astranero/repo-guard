@@ -146,7 +146,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "new_text": {"type": "string", "description": "Full candidate file contents to verify."},
                 "finding": {"type": "object", "description": "Target finding dict that must be resolved."},
                 "commit": {"type": "boolean", "description": "Atomically write to disk if all enabled gates pass (default false)."},
+                "run_typecheck": {"type": "boolean", "description": "Run Gate 3 static typecheck (default false)."},
                 "run_tests": {"type": "boolean", "description": "Run Gate 4 local unit test proof (default true)."},
+                "reproducer_code": {"type": "string", "description": "Optional Gate 5 fail-before/pass-after reproducer proof script."},
+                "timeout": {"type": "integer", "description": "Optional per-gate timeout seconds (default 30)."},
             },
             "required": ["path", "file", "new_text"],
         },
@@ -183,13 +186,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
 
 
 def resolve_target_path(raw_path: Any, default_root: Path) -> Path:
-    """Resolve an absolute or default-root-relative path cleanly."""
-    if not raw_path:
-        return default_root.resolve()
-    cand = Path(str(raw_path)).expanduser()
-    if not cand.is_absolute():
-        cand = default_root / cand
-    return cand.resolve()
+    """Resolve a path strictly inside `default_root` (or allowed roots), denying credential paths."""
+    from mcp_ext_tools import resolve_safe_workspace_path
+    return resolve_safe_workspace_path(raw_path, default_root)
 
 
 def _run_path_analyzer(
@@ -211,17 +210,9 @@ def _run_path_analyzer(
 
 
 def _safe_output_path(raw_out: Any, target: Path, workspace_root: Path | None = None) -> str | None:
-    """Resolve an optional MCP output path strictly inside `target` or `workspace_root`."""
-    if not raw_out:
-        return None
-    bases = [target.resolve()]
-    if workspace_root is not None:
-        bases.append(workspace_root.resolve())
-    cand = Path(str(raw_out)).expanduser()
-    resolved = cand.resolve() if cand.is_absolute() else (bases[0] / cand).resolve()
-    if not any(resolved.is_relative_to(b) for b in bases):
-        raise PermissionError(f"Output path outside project/workspace root is forbidden: {raw_out}")
-    return str(resolved)
+    """Resolve an optional MCP output path strictly inside `workspace_root`/`target`."""
+    from mcp_ext_tools import resolve_safe_output_path
+    return resolve_safe_output_path(raw_out, target, workspace_root)
 
 
 def _mcp_analyze_project(args: dict[str, Any], default_root: Path) -> dict[str, Any]:
@@ -456,7 +447,11 @@ def _mcp_apply_and_verify(args: dict[str, Any], default_root: Path) -> dict[str,
     finding = args.get("finding") if isinstance(args.get("finding"), dict) else {}
     return structural_autofix.verify_patch_shadow(
         target, safe_rel, old_text, raw_new, finding,
-        commit=bool(args.get("commit", False)), run_tests=bool(args.get("run_tests", True)),
+        commit=bool(args.get("commit", False)),
+        run_typecheck=bool(args.get("run_typecheck", False)),
+        run_tests=bool(args.get("run_tests", True)),
+        timeout=max(5, min(int(args.get("timeout") or 30), 120)),
+        reproducer_code=args.get("reproducer_code") if isinstance(args.get("reproducer_code"), str) else None,
     )
 
 

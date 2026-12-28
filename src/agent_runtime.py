@@ -410,11 +410,13 @@ def install_mcp_config(
 
 
 def extract_code_snippet(root: Path | str, rel_file: str, line: int, radius: int = 3) -> list[dict[str, Any]]:
-    """Extract a minimal CodeReduce context snippet (`line +/- radius`) from disk."""
+    """Extract a minimal CodeReduce context snippet (`line +/- radius`) strictly inside `root`."""
     if not rel_file or line <= 0:
         return []
-    target = Path(root).resolve() / rel_file
-    if not target.is_file():
+    base = Path(root).resolve()
+    cand = Path(rel_file).expanduser()
+    target = cand.resolve() if cand.is_absolute() else (base / cand).resolve()
+    if not target.is_relative_to(base) or not target.is_file():
         return []
     try:
         lines = target.read_text(encoding="utf-8", errors="replace").splitlines()

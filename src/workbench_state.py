@@ -212,10 +212,12 @@ def _apply_triage_update(
     rule_feedback: dict[str, Any],
     saved_vex: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Mutate a cached scan entry in-place after triage/VEX write-back and serialize."""
-    kept, newly_bl, newly_sn = partition_triage_findings(hit["findings"], suppressed_map, bl_fps)
-    total_bl = int(hit.get("baselined") or 0) + newly_bl
-    total_sn = int((hit.get("metadata") or {}).get("snoozed_or_muted") or 0) + newly_sn
+    """Recompute triage counts from immutable raw findings so unmute restores findings cleanly."""
+    raw_findings = hit.setdefault("_raw_findings", copy.deepcopy(hit["findings"]))
+    base_bl = int(hit.setdefault("_base_baselined", int(hit.get("baselined") or 0)))
+    base_sn = int(hit.setdefault("_base_snoozed", int((hit.get("metadata") or {}).get("snoozed_or_muted") or 0)))
+    kept, newly_bl, newly_sn = partition_triage_findings(raw_findings, suppressed_map, bl_fps)
+    total_bl, total_sn = base_bl + newly_bl, base_sn + newly_sn
     passed, gate_info = recompute_cached_gate(hit, kept, total_bl)
     hit["findings"] = kept
     hit["total_findings"] = len(kept)
@@ -378,14 +380,17 @@ class WorkbenchState:
             progress_cb=options.get("progress_cb"),
         )
         key = str(resolved)
+        res["_raw_findings"] = copy.deepcopy(res.get("findings") or [])
+        res["_base_baselined"] = int(res.get("baselined") or 0)
+        res["_base_snoozed"] = int((res.get("metadata") or {}).get("snoozed_or_muted") or 0)
         with self.lock:
             self.cache[key] = res
             self.active_project = key
             self._last_scan_finished = time.monotonic()
             self._portfolio_cache = None
-            if resolved.parent != self.workspace and key not in self.custom_paths:
+            if resolved.is_relative_to(self.workspace) and resolved.parent != self.workspace and key not in self.custom_paths:
                 self.custom_paths.append(key)
-        return res
+            return copy.deepcopy(res)
 
     def start_async_scan(
         self,
@@ -434,7 +439,7 @@ class WorkbenchState:
             hit = self.cache.get(key)
             if not hit:
                 return None
-            prior_findings = list(hit["findings"])
+            prior_findings = list(hit.get("_raw_findings") or hit["findings"])
 
         suppressed_map = ops.active_suppressed_fingerprints(root)
         bl_fps = load_all_baselined_fingerprints(root)
@@ -455,7 +460,7 @@ class WorkbenchState:
             key = str(Path(project_path).expanduser().resolve()) if project_path else self.active_project
             if key and key in self.cache:
                 self.active_project = key
-                return self.cache[key]
+                return copy.deepcopy(self.cache[key])
         if not key:
             raise ValueError(f"No analyzable projects found in {self.workspace}")
         return self.analyze(key)
