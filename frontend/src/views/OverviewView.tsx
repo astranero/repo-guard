@@ -65,7 +65,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 }) => {
   const findings = report.findings || []
   const blocking = findings.filter(
-    (f) => f.severity === 'high' && f.category !== 'structure' && f.category !== 'architecture_violation'
+    (f) => (f.severity === 'critical' || f.severity === 'high') && f.category !== 'structure' && f.category !== 'architecture_violation'
   )
   const hotspots = computeFileHotspots(report)
   const controls = computeControls(report)

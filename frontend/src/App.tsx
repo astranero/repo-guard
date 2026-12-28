@@ -34,7 +34,7 @@ function computeCounts(report: SpaReport | null, portfolio: PortfolioSnapshot | 
     security: findings.filter((f) => SECURITY_CATEGORIES.has(f.category)).length,
     packages: report?.sbom?.components?.length || 0,
     repos: portfolio?.summary.total_repos ?? projects.filter((p) => p.has_code_markers).length,
-    blockers: findings.filter((f) => f.severity === 'high' && f.category !== 'structure').length,
+    blockers: findings.filter((f) => (f.severity === 'critical' || f.severity === 'high') && f.category !== 'structure').length,
   }
 }
 

@@ -69,7 +69,7 @@ function compareFindings(a: Finding, b: Finding, sortBy: IssueSortMode): number 
 }
 
 function countBySeverityAndCategory(items: Finding[]) {
-  const sev: Record<string, number> = { all: items.length, high: 0, medium: 0, low: 0, info: 0 }
+  const sev: Record<string, number> = { all: items.length, critical: 0, high: 0, medium: 0, low: 0, info: 0 }
   const cats = new Map<string, number>()
   for (const f of items) {
     sev[f.severity] = (sev[f.severity] || 0) + 1

@@ -29,7 +29,7 @@ function buildFileGroups(findings: Finding[]): FileGroup[] {
     const fp = f.file || '(project)'
     const grp = map.get(fp) || { file: fp, items: [], high: 0, medium: 0 }
     grp.items.push({ finding: f, index: idx })
-    if (f.severity === 'high') grp.high += 1
+    if (f.severity === 'critical' || f.severity === 'high') grp.high += 1
     else if (f.severity === 'medium') grp.medium += 1
     map.set(fp, grp)
   })

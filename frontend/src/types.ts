@@ -11,7 +11,7 @@ export type {
   ValueStreamReport,
 } from './valueStreamTypes'
 
-export type Severity = 'high' | 'medium' | 'low' | 'info'
+export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'info'
 
 export type ScopeMode = 'branch' | 'full'
 

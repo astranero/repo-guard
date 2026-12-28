@@ -417,6 +417,26 @@ class TestReassessmentV2Regressions(unittest.TestCase):
             self.assertFalse(pdiff["passed"])
             self.assertTrue(any(b["kind"] == "removed_field" and "customer" in b["symbol"] for b in pdiff["breaking_changes"]))
 
+    def test_p14_dashboard_and_spa_critical_severity_parity(self) -> None:
+        import dashboard_views_common as dvc
+
+        findings = [
+            {"file": "app.py", "line": 10, "severity": "critical", "category": "ai_appsec", "cwe": "CWE-89", "rule_id": "repo-guard/ai-appsec/sqli"},
+            {"file": "app.py", "line": 20, "severity": "high", "category": "malware", "rule_id": "repo-guard/malware/drop"},
+        ]
+        hotspots = dvc.compute_file_hotspots(findings)
+        self.assertEqual(hotspots[0]["critical"], 1)
+        self.assertEqual(hotspots[0]["high"], 1)
+        self.assertEqual(dvc.human_cat("ai_appsec"), "OWASP LLM / Agentic")
+        self.assertEqual(dvc.human_cat("iac"), "IaC & CI/CD")
+        self.assertEqual(dvc.human_cat("malware"), "Package Malware")
+        controls = dvc.control_posture_items(findings, {}, {"enabled": True}, {})
+        inj = next(c for c in controls if c["title"] == "Injection & Code Safety")
+        self.assertEqual(inj["cls"], "c-fail")
+
+        spa_types = (Path(__file__).resolve().parent.parent / "frontend" / "src" / "types.ts").read_text(encoding="utf-8")
+        self.assertIn("'critical'", spa_types)
+
 
 if __name__ == "__main__":
     unittest.main()

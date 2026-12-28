@@ -18,6 +18,7 @@ interface IssueRowProps {
 }
 
 const SEVERITY_META: Record<Finding['severity'], { Icon: typeof Info; color: string }> = {
+  critical: { Icon: AlertCircle, color: 'text-red-600 dark:text-red-400' },
   high: { Icon: AlertCircle, color: 'text-rose-500' },
   medium: { Icon: AlertTriangle, color: 'text-amber-500' },
   low: { Icon: Info, color: 'text-sky-500' },

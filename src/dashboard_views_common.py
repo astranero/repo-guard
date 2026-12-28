@@ -19,6 +19,9 @@ SECURITY_CATS = frozenset({"security", "ai_guard", "ai_appsec", "iac", "malware"
 CAT_LABELS = {
     "security": "Security",
     "ai_guard": "AI & Agent Guard",
+    "ai_appsec": "OWASP LLM / Agentic",
+    "iac": "IaC & CI/CD",
+    "malware": "Package Malware",
     "supply_chain": "Supply Chain",
     "dependency": "Dependency CVE",
     "license": "License Policy",
@@ -187,14 +190,14 @@ def compute_file_hotspots(findings: list[dict[str, Any]]) -> list[dict[str, Any]
         cat = str(item.get("category") or "general").lower()
         entry = by_file.setdefault(fp, {
             "file": fp, "risk": 0, "total": 0,
-            "high": 0, "medium": 0, "low": 0, "info": 0, "categories": set(),
+            "critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "categories": set(),
         })
         entry["total"] += 1
         entry["risk"] += RISK_POINTS.get(sev, 1)
-        if sev in ("high", "medium", "low", "info"):
+        if sev in ("critical", "high", "medium", "low", "info"):
             entry[sev] += 1
         entry["categories"].add(cat)
-    ranked = sorted(by_file.values(), key=lambda x: (-x["risk"], -x["high"], -x["total"], x["file"]))
+    ranked = sorted(by_file.values(), key=lambda x: (-x["risk"], -x["critical"], -x["high"], -x["total"], x["file"]))
     for entry in ranked:
         entry["categories"] = sorted(entry["categories"])
     return ranked
@@ -240,7 +243,7 @@ def control_posture_items(
     out: list[dict[str, Any]] = []
     for spec in CONTROL_SPECS:
         hits = [f for f in findings if finding_matches_control(f, spec)]
-        highs = sum(1 for f in hits if str_field(f, "severity").lower() == "high")
+        highs = sum(1 for f in hits if str_field(f, "severity").lower() in ("critical", "high"))
         skipped = skip_flags.get(spec.get("skip_key", ""), False)
         cls, lbl = control_status(len(hits), highs, skipped)
         sub = spec["sub"] or f"{pkg_count} packages checked via OSV & KEV"

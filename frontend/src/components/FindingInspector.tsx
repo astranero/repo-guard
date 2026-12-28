@@ -46,6 +46,7 @@ const FILE_CTX_CACHE_MAX = 40
 const fileCtxCache = new Map<string, FileContext | null>()
 
 const SEVERITY_BADGE_CLS: Record<Finding['severity'], string> = {
+  critical: 'bg-red-600/15 text-red-700 dark:text-red-300 border-red-600/35',
   high: 'bg-rose-500/12 text-rose-600 dark:text-rose-400 border-rose-500/30',
   medium: 'bg-amber-500/12 text-amber-700 dark:text-amber-400 border-amber-500/30',
   low: 'bg-sky-500/12 text-sky-700 dark:text-sky-400 border-sky-500/30',

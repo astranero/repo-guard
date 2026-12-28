@@ -61,7 +61,7 @@ export const PaletteFindingsAndFiles: React.FC<{
               className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs hover:bg-[var(--l2)] cursor-pointer"
             >
               <span className="inline-flex items-center gap-2 min-w-0">
-                <AlertCircle className={`h-3.5 w-3.5 shrink-0 ${f.severity === 'high' ? 'text-rose-500' : 'text-amber-500'}`} />
+                <AlertCircle className={`h-3.5 w-3.5 shrink-0 ${f.severity === 'critical' || f.severity === 'high' ? 'text-rose-500' : 'text-amber-500'}`} />
                 <span className="truncate ui-label text-[var(--ink-1)]">{parsed.title}</span>
               </span>
               <span className="font-mono text-[10.5px] text-[var(--ink-3)] shrink-0">{parsed.fileBase}</span>

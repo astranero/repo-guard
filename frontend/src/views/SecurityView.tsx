@@ -227,7 +227,7 @@ export const SecurityView: React.FC<SecurityViewProps> = ({ report, onFilterIssu
     return Array.from(map.entries()).sort((a, b) => b[1] - a[1])
   }, [secFindings])
 
-  const highs = secFindings.filter((f) => f.severity === 'high').length
+  const highs = secFindings.filter((f) => f.severity === 'critical' || f.severity === 'high').length
   const meds = secFindings.filter((f) => f.severity === 'medium').length
   const noisyRules = report.rule_feedback?.noisy_rules || []
 

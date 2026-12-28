@@ -53,7 +53,7 @@ function buildControlSpecs(report: SpaReport): ControlSpec[] {
 
 function evaluateControl(spec: ControlSpec, findings: Finding[]): ControlStatus {
   const hits = findings.filter(spec.pred)
-  const highs = hits.filter((h) => h.severity === 'high').length
+  const highs = hits.filter((h) => h.severity === 'critical' || h.severity === 'high').length
   if (spec.skipped) {
     return { ...spec, status: 'skipped', count: 0, highCount: 0, statusLabel: 'Skipped' }
   }
@@ -75,6 +75,7 @@ export interface FileHotspot {
   file: string
   risk: number
   total: number
+  critical: number
   high: number
   medium: number
   low: number
@@ -83,10 +84,10 @@ export interface FileHotspot {
   categories: string[]
 }
 
-const RISK_PTS: Record<Severity, number> = { high: 10, medium: 4, low: 1, info: 0 }
+const RISK_PTS: Record<Severity, number> = { critical: 20, high: 10, medium: 4, low: 1, info: 0 }
 
 function makeEmptyHotspot(file: string, commits: number): FileHotspot {
-  return { file, risk: 0, total: 0, high: 0, medium: 0, low: 0, info: 0, commits, categories: [] }
+  return { file, risk: 0, total: 0, critical: 0, high: 0, medium: 0, low: 0, info: 0, commits, categories: [] }
 }
 
 export function computeFileHotspots(report: SpaReport): FileHotspot[] {

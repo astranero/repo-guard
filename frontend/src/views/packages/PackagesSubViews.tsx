@@ -271,7 +271,7 @@ const VulnCard: React.FC<{
     <div className="rg-card rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
       <div className="min-w-0 flex-1 space-y-1">
         <div className="flex flex-wrap items-center gap-2">
-          <ShieldAlert className={`h-4 w-4 shrink-0 ${v.severity === 'high' ? 'text-rose-500' : 'text-amber-500'}`} />
+          <ShieldAlert className={`h-4 w-4 shrink-0 ${v.severity === 'critical' || v.severity === 'high' ? 'text-rose-500' : 'text-amber-500'}`} />
           <span className="font-mono text-[13.5px] ui-strong text-[var(--ink-1)]">{v.name}</span>
           <span className="font-mono text-xs text-[var(--ink-3)]">{v.version}</span>
           <span className={`rounded border px-1.5 py-0.5 text-[10.5px] font-semibold uppercase ${sevCls}`}>{v.severity}</span>

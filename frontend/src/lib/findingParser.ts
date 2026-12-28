@@ -1,6 +1,7 @@
 import type { Finding, ParsedFinding, Severity, SpaReport } from '../types'
 
 export const SEVERITY_RANK: Record<Severity, number> = {
+  critical: 5,
   high: 4,
   medium: 3,
   low: 2,

@@ -38,6 +38,7 @@ const SORT_OPTIONS: SelectOption[] = [
 
 function severityPillTone(sev: string, active: boolean): string {
   if (!active) return 'text-[var(--ink-3)] hover:bg-[var(--l2)] hover:text-[var(--ink-1)]'
+  if (sev === 'critical') return 'bg-red-600/20 text-red-700 dark:text-red-300 ring-1 ring-inset ring-red-600/40'
   if (sev === 'high') return 'bg-rose-500/18 text-rose-600 dark:text-rose-300 ring-1 ring-inset ring-rose-500/35'
   if (sev === 'medium') return 'bg-amber-500/18 text-amber-700 dark:text-amber-300 ring-1 ring-inset ring-amber-500/35'
   if (sev === 'low') return 'bg-sky-500/18 text-sky-700 dark:text-sky-300 ring-1 ring-inset ring-sky-500/35'
@@ -134,8 +135,14 @@ function buildCategoryOptions(totalScoped: number, categoryCounts: Array<[string
 
 export const IssuesFilterBar: React.FC<IssuesFilterBarProps> = (p) => {
   const categoryOptions = useMemo(() => buildCategoryOptions(p.totalScoped, p.categoryCounts), [p.totalScoped, p.categoryCounts])
-  const sevList: Array<'all' | Severity> =
-    (p.severityCounts.info || 0) > 0 ? ['all', 'high', 'medium', 'low', 'info'] : ['all', 'high', 'medium', 'low']
+  const sevList: Array<'all' | Severity> = [
+    'all',
+    ...((p.severityCounts.critical || 0) > 0 ? (['critical'] as const) : []),
+    'high',
+    'medium',
+    'low',
+    ...((p.severityCounts.info || 0) > 0 ? (['info'] as const) : []),
+  ]
 
   return (
     <div className="border-b rg-divider p-3 space-y-2.5 bg-[var(--l1)]">
