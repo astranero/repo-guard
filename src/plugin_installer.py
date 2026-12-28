@@ -243,13 +243,15 @@ def install_repo_hooks(
             if isinstance(hooks.get(legacy_key), list) and all(_is_rg_hook_entry(x) for x in hooks[legacy_key]):
                 hooks.pop(legacy_key, None)
     else:
+        pre_matcher = "shell_command|apply_patch|write_file|edit_file" if target == "codex" else "Bash|Write|Edit"
+        post_matcher = "apply_patch|write_file|edit_file" if target == "codex" else "Write|Edit"
         hooks["PreToolUse"] = _merge_rg_hook_list(
             hooks.get("PreToolUse"),
-            {"matcher": "Bash|Write|Edit", "hooks": [{"type": "command", "command": pre_cmd}]},
+            {"matcher": pre_matcher, "hooks": [{"type": "command", "command": pre_cmd}]},
         )
         hooks["PostToolUse"] = _merge_rg_hook_list(
             hooks.get("PostToolUse"),
-            {"matcher": "Write|Edit", "hooks": [{"type": "command", "command": post_cmd}]},
+            {"matcher": post_matcher, "hooks": [{"type": "command", "command": post_cmd}]},
         )
 
     rendered = (json.dumps(existing, indent=2) + "\n").encode("utf-8")

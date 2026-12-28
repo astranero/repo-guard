@@ -324,14 +324,35 @@ def _forward_client_message(
         _drain_until_response(reader, proxy, req_id, cfg)
 
 
+def _drain_client_chunk(
+    stdin_fd: int, client_reader: _ByteLineReader, proc: subprocess.Popen[bytes],
+    reader: _ByteLineReader, proxy: mcp_trust.McpProvenanceProxy, cfg: ProxyConfig,
+) -> bool:
+    """Read one chunk from client stdin and dispatch complete lines; return False on EOF."""
+    chunk = os.read(stdin_fd, 4096)
+    if not chunk:
+        return False
+    client_reader._buf.extend(chunk)
+    while (raw := client_reader.pop_buffered_line()) is not None:
+        if (msg := _parse_json_dict(raw)) is not None:
+            _forward_client_message(msg, proc, reader, proxy, cfg)
+    return True
+
+
+def _pump_non_posix(
+    proc: subprocess.Popen[bytes], reader: _ByteLineReader, proxy: mcp_trust.McpProvenanceProxy, cfg: ProxyConfig,
+) -> None:
+    while raw := sys.stdin.readline():
+        if (msg := _parse_json_dict(raw)) is not None:
+            _forward_client_message(msg, proc, reader, proxy, cfg)
+
+
 def _pump_bidirectional(
     proc: subprocess.Popen[bytes], reader: _ByteLineReader, proxy: mcp_trust.McpProvenanceProxy, cfg: ProxyConfig,
 ) -> None:
     """Multiplex client stdin and unsolicited upstream stdout notifications concurrently."""
     if os.name != "posix" or proc.stdout is None:
-        while raw := sys.stdin.readline():
-            if (msg := _parse_json_dict(raw)) is not None:
-                _forward_client_message(msg, proc, reader, proxy, cfg)
+        _pump_non_posix(proc, reader, proxy, cfg)
         return
     client_reader = _ByteLineReader(sys.stdin.buffer)
     stdin_fd, stdout_fd = sys.stdin.fileno(), proc.stdout.fileno()
@@ -339,15 +360,9 @@ def _pump_bidirectional(
         ready, _, _ = select.select([stdin_fd, stdout_fd], [], [], 0.25)
         if stdout_fd in ready:
             _drain_unsolicited_server_messages(reader, proxy, cfg)
-        if stdin_fd in ready:
-            chunk = os.read(stdin_fd, 4096)
-            if not chunk:
-                break
-            client_reader._buf.extend(chunk)
-            while (raw := client_reader.pop_buffered_line()) is not None:
-                if (msg := _parse_json_dict(raw)) is not None:
-                    _forward_client_message(msg, proc, reader, proxy, cfg)
-        elif proc.poll() is not None and not ready:
+        if stdin_fd in ready and not _drain_client_chunk(stdin_fd, client_reader, proc, reader, proxy, cfg):
+            break
+        if proc.poll() is not None and not ready:
             _drain_unsolicited_server_messages(reader, proxy, cfg)
             break
 

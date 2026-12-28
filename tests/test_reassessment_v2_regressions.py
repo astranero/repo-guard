@@ -2,7 +2,6 @@
 """Red-team regression tests closing all P0/P1 findings from the 25-agent + DeepInvestigator reassessment."""
 from __future__ import annotations
 
-import json
 import sys
 import tempfile
 import unittest
