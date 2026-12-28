@@ -29,8 +29,8 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install repo-guard
-        run: pip install repo-guard
+      - name: Install repo-guard from checked-out commit
+        run: pip install .
 
       # Optional but recommended: raises security recall 0.71 -> 0.86 (F1 0.92).
       # semgrep is a standalone TOOL, so pipx keeps it out of the app's env.

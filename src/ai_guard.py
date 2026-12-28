@@ -26,6 +26,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import fast_core
 import gitignore_filter
 import ts_engine
 
@@ -35,14 +36,6 @@ _EXCLUDE_DIRS = {
     "research", ".pytest_cache", ".mypy_cache",
 }
 _CODE_AND_DOC_EXTS = set(ts_engine.EXT_LANG) | {".py", ".md", ".yml", ".yaml", ".json", ".toml"}
-
-# Trojan Source Bidi controls (CVE-2021-42574) and invisible prompt-injection ranges.
-_BIDI_CHARS = frozenset({
-    "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",
-    "\u2066", "\u2067", "\u2068", "\u2069",
-    "\u200e", "\u200f", "\u061c",
-})
-_ZERO_WIDTH_CHARS = frozenset({"\u200b", "\u200c", "\u200d", "\ufeff"})
 
 _AI_RULE_NAMES = frozenset({
     "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".windsurfrules", ".clinerules",
@@ -104,18 +97,11 @@ _DOCKER_SECRET_ENV_RE = re.compile(
 )
 
 
-def _is_unicode_tag(ch: str) -> bool:
-    """Return True if `ch` is in the invisible Unicode Tags or Variation Selectors Supplement block."""
-    cp = ord(ch)
-    return (0xE0000 <= cp <= 0xE007F) or (0xE0100 <= cp <= 0xE01EF)
-
-
-def _scan_unicode_line(
-    line: str, line_no: int, rel_path: str,
-) -> tuple[list[dict[str, Any]], bool]:
-    """Scan one line for Bidi controls, invisible Unicode tags, and zero-width characters."""
+def _build_unicode_line_findings(
+    line_no: int, rel_path: str, bidi_found: list[str], tags_found: list[str],
+) -> list[dict[str, Any]]:
+    """Build Trojan Source Bidi and Unicode Tag smuggling findings for one line."""
     hits: list[dict[str, Any]] = []
-    bidi_found = [f"U+{ord(ch):04X}" for ch in line if ch in _BIDI_CHARS]
     if bidi_found:
         hits.append({
             "severity": "high",
@@ -129,7 +115,6 @@ def _scan_unicode_line(
             "confidence": 0.99,
             "remediation": "Remove all Bidi override/isolate control characters (CVE-2021-42574) and verify actual execution order.",
         })
-    tags_found = [f"U+{ord(ch):04X}" for ch in line if _is_unicode_tag(ch)]
     if tags_found:
         hits.append({
             "severity": "high",
@@ -143,22 +128,31 @@ def _scan_unicode_line(
             "confidence": 0.99,
             "remediation": "Strip invisible Unicode U+E0000-U+E01EF characters and inspect who introduced the hidden payload.",
         })
-    # Ignore BOM at byte 0 of line 1; flag mid-file BOM or stealth zero-width chars.
-    check_line = line[1:] if (line_no == 1 and line.startswith("\ufeff")) else line
-    has_zw = any(ch in _ZERO_WIDTH_CHARS for ch in check_line)
-    return hits, has_zw
+    return hits
 
 
 def scan_unicode_threats(text: str, rel_path: str, *, is_ai_rule: bool = False) -> list[dict[str, Any]]:
-    """Detect Trojan Source Bidi controls and invisible Unicode tag smuggling."""
-    findings: list[dict[str, Any]] = []
-    zw_lines: list[int] = []
-    for line_no, line in enumerate(text.splitlines(), 1):
-        line_hits, has_zw = _scan_unicode_line(line, line_no, rel_path)
-        findings.extend(line_hits)
-        if has_zw:
-            zw_lines.append(line_no)
+    """Detect Trojan Source Bidi controls and invisible Unicode tag smuggling via `fast_core`."""
+    # Ignore UTF-8 BOM at byte 0 of line 1; flag mid-file BOM or stealth zero-width chars.
+    scan_text = text[1:] if text.startswith("\ufeff") else text
+    raw_hits = fast_core.scan_unicode_hazards(scan_text)
+    if not raw_hits:
+        return []
 
+    by_line: dict[int, dict[str, list[str]]] = {}
+    zw_seen: set[int] = set()
+    for hit in raw_hits:
+        ln, kind = int(hit["line"]), str(hit["kind"])
+        if kind == "zero_width":
+            zw_seen.add(ln)
+        elif kind in ("trojan_bidi", "invisible_tag"):
+            by_line.setdefault(ln, {"trojan_bidi": [], "invisible_tag": []})[kind].append(str(hit["codepoint"]))
+
+    findings: list[dict[str, Any]] = []
+    for ln in sorted(by_line):
+        findings.extend(_build_unicode_line_findings(ln, rel_path, by_line[ln]["trojan_bidi"], by_line[ln]["invisible_tag"]))
+
+    zw_lines = sorted(zw_seen)
     if zw_lines and (is_ai_rule or len(zw_lines) >= 2):
         findings.append({
             "severity": "high" if is_ai_rule else "medium",

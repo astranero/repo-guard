@@ -10,6 +10,10 @@ inputs:
     description: "Repository directory to scan"
     required: false
     default: "."
+  repo_guard_ref:
+    description: "Pinned repo-guard git ref (tag or commit SHA) to install"
+    required: false
+    default: "v4.0.0"
   diff_base:
     description: "Optional git base ref for --diff scoped PR scanning"
     required: false
@@ -23,7 +27,7 @@ inputs:
     required: false
     default: "true"
   emit_cra_sbom:
-    description: "Generate BSI TR-03183-2 zero-vuln CycloneDX SBOM and separate OpenVEX"
+    description: "Generate BSI TR-03183-2 zero-vuln CycloneDX 1.6 SBOM and separate OpenVEX"
     required: false
     default: "false"
   python_version:
@@ -35,6 +39,12 @@ outputs:
   sarif_path:
     description: "Path to emitted SARIF 2.1.0 report"
     value: ${{ steps.scan.outputs.sarif_path }}
+  sbom_path:
+    description: "Path to emitted EU-CRA CycloneDX 1.6 SBOM when emit_cra_sbom is true"
+    value: ${{ steps.scan.outputs.sbom_path }}
+  vex_path:
+    description: "Path to emitted separate OpenVEX 0.2.0 file when emit_cra_sbom is true"
+    value: ${{ steps.scan.outputs.vex_path }}
 
 runs:
   using: "composite"
@@ -46,9 +56,11 @@ runs:
 
     - name: Install repo-guard
       shell: bash
+      env:
+        RG_REF: ${{ inputs.repo_guard_ref }}
       run: |
         python3 -m pip install --upgrade pip
-        python3 -m pip install "git+https://github.com/astranero/repo-guard.git@main"
+        python3 -m pip install "git+https://github.com/astranero/repo-guard.git@${RG_REF}"
 
     - name: Run repo-guard check & SARIF 2.1.0
       id: scan
@@ -63,13 +75,18 @@ runs:
         SARIF_OUT="${RUNNER_TEMP}/repo-guard.sarif"
         echo "sarif_path=${SARIF_OUT}" >> "$GITHUB_OUTPUT"
         ARGS=("check" "$RG_PATH" "--sarif" "$SARIF_OUT")
-        SPDX_ARGS=("spdx3" "$RG_PATH" "-o" "${RUNNER_TEMP}/sbom.spdx3.json" "--vex-output" "${RUNNER_TEMP}/vex.spdx3.json")
         if [ "$RG_NO_SCA" = "true" ]; then
           ARGS+=("--no-sca")
-          SPDX_ARGS+=("--no-sca")
         fi
         if [ -n "$RG_DIFF_BASE" ]; then
           ARGS+=("--diff" "$RG_DIFF_BASE")
+        fi
+        if [ "$RG_EMIT_CRA" = "true" ]; then
+          SBOM_OUT="${RUNNER_TEMP}/sbom.cdx.json"
+          VEX_OUT="${RUNNER_TEMP}/vex.openvex.json"
+          ARGS+=("--sbom" "$SBOM_OUT" "--sbom-format" "cyclonedx" "--sbom-profile" "eu-cra" "--vex" "$VEX_OUT")
+          echo "sbom_path=${SBOM_OUT}" >> "$GITHUB_OUTPUT"
+          echo "vex_path=${VEX_OUT}" >> "$GITHUB_OUTPUT"
         fi
         CHECK_RC=0
         repo-guard "${ARGS[@]}" || CHECK_RC=$?
@@ -77,9 +94,6 @@ runs:
           echo "sarif_exists=true" >> "$GITHUB_OUTPUT"
         else
           echo "sarif_exists=false" >> "$GITHUB_OUTPUT"
-        fi
-        if [ "$RG_EMIT_CRA" = "true" ]; then
-          repo-guard "${SPDX_ARGS[@]}"
         fi
         exit "$CHECK_RC"
 

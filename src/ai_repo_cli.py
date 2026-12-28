@@ -37,7 +37,7 @@ USAGE = """repo-guard v4.0 (alias: ai-repo) — Local-First AI-Native Code Quali
 
 Analysis, Architecture & Compliance:
   repo-guard check             [path] [--diff RANGE] [--threshold N] [--coverage] [--no-sca]
-                                      [--no-security] [--no-ai-guard] [--scan-history] [--record-history]
+                                      [--no-security] [--no-ai-guard] [--deep] [--scan-history] [--record-history]
                                       [--format text|json|sarif|agent-plan] [--sarif FILE] [--baseline-sarif FILE]
                                       [--html FILE] [--sbom FILE] [--sbom-format cyclonedx|spdx|spdx3]
                                       [--sbom-profile standard|eu-cra] [--vex FILE] [--csaf-vex FILE]
@@ -51,7 +51,7 @@ Incremental Daemon, IDE LSP, Fleet, Bench & MCP:
   repo-guard serve             [workspace] [--project PATH] [--port 18766]  Live Workbench UI + HTTP MCP
   repo-guard daemon            [PATH]               Warm Salsa incremental query daemon (HTTP/UDS hooks)
   repo-guard lsp               [PATH]               Unified stdio LSP 3.17 server (VS Code/Cursor/Zed/Neovim)
-  repo-guard mcp-serve         [workspace]          Native MCP JSON-RPC 2.0 stdio server (15 tools)
+  repo-guard mcp-serve         [workspace]          Native MCP JSON-RPC 2.0 stdio server (16 tools)
   repo-guard mcp-proxy         --server-id ID -- CMD  Inline stdio MCP rug-pull & taint security proxy
   repo-guard install-mcp|install-hooks|install-plugin|mcp-pin|hook|doctor
   repo-guard update            [--feeds-only|--tools|--all] [--check-only] [--force] [--schedule daily|weekly] [--json]
@@ -499,7 +499,7 @@ def _cmd_mcp_pin(rest: list[str]) -> int:
 
 def _cmd_mcp_serve(rest: list[str]) -> int:
     """Launch native MCP JSON-RPC 2.0 stdio server."""
-    p = argparse.ArgumentParser(prog="repo-guard mcp-serve", description="Start the native 15-tool MCP JSON-RPC 2.0 stdio server.")
+    p = argparse.ArgumentParser(prog="repo-guard mcp-serve", description="Start the native 16-tool MCP JSON-RPC 2.0 stdio server.")
     p.add_argument("workspace", nargs="?", default=".", help="Workspace root directory (default: .)")
     parsed, rc = cli_scaffolding.parse_args(p, rest)
     if rc is not None or parsed is None:
@@ -533,6 +533,7 @@ def _dispatch_extended(cmd: str, rest: list[str]) -> int | None:
 
 def main() -> int:
     """CLI entry point dispatching analysis, compliance, agent runtime, and scaffolding commands."""
+    sys.dont_write_bytecode = True
     argv = sys.argv[1:]
     if not argv or argv[0] in ("-h", "--help", "help"):
         sys.stdout.write(USAGE)

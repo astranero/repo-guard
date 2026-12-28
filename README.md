@@ -99,12 +99,22 @@ repo-guard update --schedule-status           # verify schedule and launchctl st
 
 | Area | Commands | Highlights |
 |---|---|---|
-| **Unified Gate & Exports** | `check`, `quality`, `drift`, `baseline`, `reflect` | 19 Tree-sitter AST languages (28 extensions, offline `tree-sitter-language-pack<=1.14.1`) + LibCST, SonarSource Cognitive Complexity (`<= 15`), Cyclomatic (`<= 12`), MI/TDR, Tricorder `<10%` effective-FP governance, SARIF 2.1.0, WCAG 2.2 HTML, Persona-3 `--format agent-plan` |
+| **Unified Gate & Exports** | `check`, `quality`, `drift`, `baseline`, `reflect` | 19 Tree-sitter AST languages (28 extensions, offline `tree-sitter-language-pack<=1.14.1`) + LibCST, SonarSource Cognitive Complexity (`<= 15`), Cyclomatic (`<= 12`), MI/TDR, `--deep` Datalog IR, Tricorder `<10%` effective-FP governance, SARIF 2.1.0, WCAG 2.2 HTML, Persona-3 `--format agent-plan` |
 | **AppSec, Datalog & AI Guard** | `ai-guard`, `ai-appsec`, `polyglot-taint`, `datalog`, `mcp-proxy`, `iac`, `audit-agent-env`, `malware`, `verify-secrets` | Opengrep-first LGPL-2.1 SAST bridge, 30-rule zero-compile Souffle-compatible Datalog IR (taint/alias/missing-auth), live `mcp-proxy` stdio rug-pull firewall, OWASP 2025 + LLM01–10 + Agentic ASI01–10, Trojan Source & Unicode Tag smuggling, slopsquatting cooldowns, GitHub Actions/Terraform/K8s/OCI IaC audit |
 | **Supply Chain, Runtime & CRA** | `sbom`, `spdx3`, `vex`, `csaf-vex`, `runtime-trace`, `verify-provenance` | CycloneDX 1.6 (EU CRA BSI TR-03183-2 zero-vuln split), SPDX 2.3 & SPDX 3.0.1 JSON-LD, OpenVEX 0.2.0, CSAF 2.0 VEX, NIST SP 800-218A + OWASP ASVS 5.0 map, conservative 4-verdict reachability, Tier-3 eBPF trace importer (Tetragon/Falco/Kubescape), TUF-aligned & Sigstore feed trust |
 | **Architecture, Contracts & DX4** | `arch`, `value-stream`, `contracts`, `symbols`, `jit-context`, `taste`, `rule` | LCOM4 cohesion, Robert Martin SDP, DORA 2025 + DX Core 4 oppositional Goodhart checks, cross-repo OpenAPI (`x-sunset`)/Protobuf/SCIP/`LINT.IfChange` contract guard, ARISE AST def-use slices & commit-gated RepoMem (`>=50` commits), proof-carrying autofix Gate 4 |
-| **IDE, MCP, Daemon & Distro** | `serve`, `mcp-serve`, `daemon`, `lsp`, `fleet`, `bench` | Native 15-tool MCP JSON-RPC 2.0 server (`rg_jit_context`, `rg_contract_impact`, etc.), sub-15ms incremental LSP 3.17 server (`editors/{vscode,zed,jetbrains}/`), optional PyO3 Rust hot-path crate (`crates/repo_guard_core/`), Homebrew formula (`packaging/homebrew/`), drop-in GitHub Action (`.github/actions/repo-guard-action/`) |
+| **IDE, MCP, Daemon & Distro** | `serve`, `mcp-serve`, `daemon`, `lsp`, `fleet`, `bench` | Native 16-tool MCP JSON-RPC 2.0 server (`rg_datalog_scan`, `rg_jit_context`, `rg_contract_impact`, etc.), incremental LSP 3.17 server (`editors/vscode/` + experimental `zed`/`jetbrains` templates), optional PyO3 Rust crate (`crates/repo_guard_core/`), pre-release Homebrew formula (`packaging/homebrew/`), drop-in GitHub Action (`.github/actions/repo-guard-action/`) |
 | **Setup, Updates & Health** | `update`, `doctor`, `install-mcp`, `install-plugin`, `install-hooks`, `init`, `migrate`, `ci`, `sync`, `health`, `new` | 8-point `doctor`, portable Antigravity plugin installer, non-destructive hook merging (`claude`, `codex`, Cursor v1), TUF/Sigstore-verified feed & scanner scheduler |
+
+---
+
+### Optional / Experimental Integrations
+
+`repo-guard` runs completely standalone in pure Python + offline Tree-sitter/LibCST. External accelerators and templates degrade gracefully when absent:
+
+- **Optional external binaries:** `opengrep` / `semgrep` (cross-function SAST), `souffle` (native Datalog solver — built-in Python fixed-point solver runs by default), `oasdiff` / `buf` (CLI contract diffing — built-in Python OpenAPI/Protobuf diff runs by default).
+- **Optional Rust hot-path accelerator:** `crates/repo_guard_core/` (`PyO3`/`Rayon` extension-module) is optional and experimental; `fast_core.py` automatically falls back to optimized Python when the compiled extension is not installed.
+- **Pre-release packaging & editor templates:** `editors/zed/` and `editors/jetbrains/` are starter LSP integration templates; `packaging/homebrew/repo-guard.rb` contains pre-tag SHA-256 placeholders populated on release tag creation. See [benchmark/SCORECARD.md](benchmark/SCORECARD.md) for full capability maturity status.
 
 ---
 

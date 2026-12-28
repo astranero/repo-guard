@@ -58,11 +58,25 @@ PYTHONDONTWRITEBYTECODE=1 python3 benchmark/run_sota_suite.py
 
 | Frontier Benchmark (`benchmark/run_sota_suite.py`) | Target KPI | Measured Result |
 |---|---:|---:|
-| **ARISE AST Def-Use JIT Context Token Reduction** (8 production `repo-guard/src/` modules, nested blocks) | `>= 18.0%` | **`99.2%` median (`98.7%` mean)** |
-| **Incremental Single-File LSP Diagnostic Latency** (`agent_mcp_tools.py`, 568 lines, 20 runs) | Warm `p95 < 15.0 ms` | **Warm `p50 = 7.41 ms`, `p95 = 8.68 ms` · Cold AST `p50 = 148.2 ms`, `p95 = 167.6 ms`** |
-| **Zero-Compile Neuro-Symbolic Datalog IR** (`datalog_ir.py`, 30 Horn-clause rules, dead-guard + `short_name` parity) | Cross-fn taint + IDOR | **`30` rules (`CWE-78` + `CWE-862` caught in `1.41 ms`)** |
+| **ARISE AST Def-Use JIT Context Token Reduction** (8 production `repo-guard/src/` modules, nested blocks) | `>= 18.0%` | **`98.8%` median (`98.7%` mean)** |
+| **Incremental Single-File LSP Diagnostic Latency** (`LspServer` `didChange` AST edit & full re-analysis, pure Python) | Transparent p50 / p95 | **`didChange` AST edit (`fast_core.py`, 161 LOC): `p50 = 25.8 ms`, `p95 = 46.4 ms` · Full re-scan (`agent_mcp_tools.py`, 590 LOC): `p50 = 97.0 ms`, `p95 = 118.9 ms` · Cold AST (`check_runner.py`): `p50 = 119.9 ms`, `p95 = 196.3 ms`** |
+| **Zero-Compile Neuro-Symbolic Datalog IR** (`datalog_ir.py`, 30 Horn-clause rules, dead-guard + `short_name` parity) | Cross-fn taint + IDOR | **`30` rules (`CWE-78` + `CWE-862` caught in `1.29 ms`)** |
 | **Cross-Repo Contract Breaking-Change Catch Rate** (OpenAPI, `x-sunset`, Protobuf, SCIP, `LINT.IfChange`) | `>= 95.0%` (`0` FP) | **`100.0%` (11 / 11 caught, `0` FP)** |
-| **ACH JiTTest + Trajectory Reward-Hacking Catch Rate & Latency** | `>= 85.0%`, `< 15s` | **`100.0%` (6 / 6 caught in `336 ms`)** |
+| **ACH JiTTest + Trajectory Reward-Hacking Catch Rate & Latency** | `>= 85.0%`, `< 15s` | **`100.0%` (6 / 6 caught in `305 ms`)** |
 | **Offline DSSE / in-toto v1 / SLSA v1.2 ECDSA P-256 Receipt Verification & Tamper Rejection** | `100%` | **`100%` (`PASS` verified, tamper & alg-confusion rejected)** |
 | **RepoMem Sparse-History Guard** (`< 50` commits vs. `>= 50` commits) | Hard floor `>= 50` | **Enforced (`gated_disabled=True` `< 50`)** |
 | **100-Agent Adversarial Readiness Audit Hardening** (5 waves × 20 specialist agents across both repos) | `0` open CRITICAL/HIGH | **All verified security, cross-repo IFC, compliance, and CLI defects fixed + regression tested** |
+
+### 5. Capability Maturity & External-Binary Requirements
+
+| Capability / Component | Status | Runtime Requirement / Fallback |
+|---|---|---|
+| Core AST SAST, Taint, Secrets, AI Guard, SBOM/VEX, MCP (16 tools), LSP 3.17, Workbench SPA | **Production (default)** | Pure Python + offline `tree-sitter` / `libcst`; zero cloud calls |
+| `datalog_ir` (`check --deep` & `rg_datalog_scan`) | **Production (Python solver) / Optional (`souffle`)** | Built-in Python fixed-point solver always active; `souffle` binary optional |
+| `contract_guard` (`contracts` & `rg_contract_impact`) | **Production (Python diff) / Optional (`oasdiff`, `buf`)** | Invokes `oasdiff breaking` / `buf breaking` when installed, else built-in parser |
+| `security_bridge` (Opengrep / Semgrep) | **Optional external binary** | Runs `opengrep` (LGPL-2.1) or `semgrep` if installed; offline AST/taint still runs without |
+| `crates/repo_guard_core/` (PyO3 Rust accelerator) | **Optional / Experimental** | Source crate with `extension-module` feature; `fast_core.py` auto-falls back to Python |
+| `agent-os airlock` Linux backends (`nono`, `bwrap`) & `witness` | **Optional external binary** | macOS uses built-in `/usr/bin/sandbox-exec`; Linux requires `nono` or `bwrap`; DSSE uses `openssl`/HMAC without `witness` |
+| `editors/zed/` & `editors/jetbrains/` | **Experimental templates** | Starter LSP manifests pointing at `repo-guard lsp` (VS Code extension is full client) |
+| `packaging/homebrew/*.rb` | **Pre-release template** | Contains `REPLACE_WITH_RELEASE_TARBALL_SHA256` until tagged GitHub release artifacts exist |
+| `fleet_bench` Tier 2 default fallback (`--suite cve-pairs`) | **Synthetic offline fixtures** | Tagged `is_synthetic_fallback=True` unless real CVE pairs are supplied via `--pairs` |

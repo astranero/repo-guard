@@ -437,6 +437,54 @@ class TestReassessmentV2Regressions(unittest.TestCase):
         spa_types = (Path(__file__).resolve().parent.parent / "frontend" / "src" / "types.ts").read_text(encoding="utf-8")
         self.assertIn("'critical'", spa_types)
 
+    def test_p21_fast_core_wiring_rust_cargo_ci_action_and_honest_bench(self) -> None:
+        import ai_guard
+        import ai_repo_cli
+        import fast_core
+        import fleet_bench
+        import security_rules
+
+        # 1. Cargo.toml enables pyo3 extension-module feature
+        cargo = (ROOT / "crates" / "repo_guard_core" / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertIn('extension-module', cargo)
+
+        # 2. security_rules.shannon_entropy and ai_guard.scan_unicode_threats delegate to fast_core
+        sample = "xK9#mP2!vL8$qR5^nJ3&cW7"
+        self.assertAlmostEqual(security_rules.shannon_entropy(sample), fast_core.shannon_entropy(sample), places=6)
+        bidi_hits = ai_guard.scan_unicode_threats("ok = 1\n# \u202e hidden\n", "app.py")
+        self.assertTrue(any(h["rule_id"] == "repo-guard/ai-guard/trojan-source-bidi" for h in bidi_hits))
+        bom_clean = ai_guard.scan_unicode_threats("\ufeffx = 1\n", "app.py", is_ai_rule=True)
+        self.assertEqual(bom_clean, [], "Leading UTF-8 BOM on line 1 col 0 must be allowed")
+
+        # 3. GitHub Action pins repo_guard_ref and emits EU-CRA CycloneDX + separate OpenVEX
+        action = (ROOT / ".github" / "actions" / "repo-guard-action" / "action.yml").read_text(encoding="utf-8")
+        self.assertIn("repo_guard_ref:", action)
+        self.assertNotIn("repo-guard.git@main", action)
+        self.assertIn("--sbom-profile", action)
+        self.assertIn("eu-cra", action)
+        self.assertIn("vex_path:", action)
+
+        # 4. fleet_bench Tier 2 explicitly tags built-in fallback as synthetic offline fixtures
+        t2 = fleet_bench.run_tier2_cve_pairs(cutoff_date="2024-01-01")
+        self.assertTrue(t2["is_synthetic_fallback"])
+        self.assertEqual(t2["dataset_kind"], "builtin_synthetic_cve_fixtures")
+
+        # 5. LICENSE has project handle, not personal full name
+        lic = (ROOT / "LICENSE").read_text(encoding="utf-8")
+        self.assertIn("astranero", lic)
+        self.assertNotIn("Kozheen", lic)
+
+        # 6. ai_repo_cli.main sets sys.dont_write_bytecode = True
+        prev_argv, prev_bc = sys.argv[:], sys.dont_write_bytecode
+        try:
+            sys.dont_write_bytecode = False
+            sys.argv = ["repo-guard", "--version"]
+            rc = ai_repo_cli.main()
+            self.assertEqual(rc, 0)
+            self.assertTrue(sys.dont_write_bytecode)
+        finally:
+            sys.argv, sys.dont_write_bytecode = prev_argv, prev_bc
+
 
 if __name__ == "__main__":
     unittest.main()

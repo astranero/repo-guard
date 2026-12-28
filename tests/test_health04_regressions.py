@@ -270,7 +270,7 @@ class TestCiWorkflowGeneration(unittest.TestCase):
     def test_repo_template_workflow_matches_package_and_safe_env(self):
         wf = REPO_ROOT / ".github" / "workflows" / "slop-check.yml"
         content = wf.read_text()
-        self.assertIn("pip install repo-guard", content)
+        self.assertIn("pip install .", content)
         self.assertIn("BASE_REF: ${{ github.base_ref }}", content)
         self.assertIn("repo-guard check .", content)
         self.assertNotIn("head_ref", content)

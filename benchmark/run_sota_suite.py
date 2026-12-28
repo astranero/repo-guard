@@ -53,8 +53,9 @@ def bench_jit_context_tokens() -> dict[str, Any]:
 
 
 def bench_lsp_latency() -> dict[str, Any]:
-    """Measure both warm structural-cache and cold AST single-file LSP diagnostic p50 / p95."""
+    """Measure warm cache, real `LspServer` `didChange` code-edit, and cold AST p50 / p95."""
     import fast_core
+    import lsp_server
     import query_engine
 
     warm = fast_core.benchmark_lsp_incremental_ms(RG_SRC, iterations=20)
@@ -69,8 +70,34 @@ def bench_lsp_latency() -> dict[str, Any]:
     cold_sorted = sorted(cold_samples)
     cold_p50 = round(cold_sorted[len(cold_sorted) // 2], 3)
     cold_p95 = round(cold_sorted[min(len(cold_sorted) - 1, int(len(cold_sorted) * 0.95))], 3)
+
+    # Real LspServer didOpen + didChange AST code edits (not comment-only cache hits)
+    srv = lsp_server.LspServer(RG_SRC)
+    uri = lsp_server.path_to_uri(RG_SRC / "fast_core.py")
+    base_src = (RG_SRC / "fast_core.py").read_text(encoding="utf-8", errors="replace")
+    srv.handle_message({
+        "jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": uri, "languageId": "python", "version": 1, "text": base_src}},
+    })
+    edit_samples: list[float] = []
+    for i in range(10):
+        ver = i + 2
+        t0 = time.perf_counter()
+        srv.handle_message({
+            "jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": uri, "version": ver},
+                "contentChanges": [{"text": base_src + f"\n_lsp_bench_v = {ver}\n"}],
+            },
+        })
+        edit_samples.append((time.perf_counter() - t0) * 1000.0)
+    edit_sorted = sorted(edit_samples)
+    edit_p50 = round(edit_sorted[len(edit_sorted) // 2], 3)
+    edit_p95 = round(edit_sorted[min(len(edit_sorted) - 1, int(len(edit_sorted) * 0.95))], 3)
     return {
         **warm,
+        "lsp_didchange_code_edit_p50_ms": edit_p50,
+        "lsp_didchange_code_edit_p95_ms": edit_p95,
         "cold_ast_p50_ms": cold_p50,
         "cold_ast_p95_ms": cold_p95,
     }

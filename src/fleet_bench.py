@@ -410,12 +410,29 @@ def _eval_one_cve_pair(pair: dict[str, Any]) -> dict[str, Any]:
     pre_hit, post_hit = any(_finding_hits_file(f, vfile) for f in _scan_workspace_security(pre_files)), any(_finding_hits_file(f, vfile) for f in _scan_workspace_security(post_files))
     return {"id": _first_str(pair, "id", default="UNKNOWN"), "cwe": _first_str(pair, "cwe"), "disclosed_date": _first_str(pair, "disclosed_date"), "vulnerable_file": vfile, "pre_fix_flagged": pre_hit, "post_fix_clean": not post_hit, "strict_tp": pre_hit and not post_hit}
 def run_tier2_cve_pairs(*, cutoff_date: str = DEFAULT_CUTOFF_DATE, pairs_path: Path | str | None = None, pairs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """Tier 2: De-leaked pre-fix/post-fix CVE pairs with strict temporal holdout filtering."""
+    """Tier 2: Pre-fix/post-fix CVE pairs with strict temporal holdout filtering.
+
+    When neither `pairs_path` nor `pairs` is provided, falls back to built-in
+    synthetic offline fixtures explicitly tagged `is_synthetic_fallback=True`.
+    """
+    is_synthetic = pairs is None and pairs_path is None
     raw_pairs = _load_cve_pairs(pairs_path, pairs)
     held_out = [p for p in raw_pairs if not cutoff_date or _first_str(p, "disclosed_date") >= cutoff_date]
     details = [_eval_one_cve_pair(p) for p in held_out]
     tp, fp = sum(int(d["strict_tp"]) for d in details), sum(int(not d["post_fix_clean"]) for d in details)
-    return {"tier": 2, "name": "real_world_cve_pairs", "cutoff_date": cutoff_date, "total_pairs": len(raw_pairs), "evaluated_pairs": len(held_out), "excluded_pre_cutoff_count": len(raw_pairs) - len(held_out), "strict_tp_count": tp, "metrics": compute_classification_metrics(tp, fp, len(details) - fp, len(details) - tp), "pairs": details}
+    return {
+        "tier": 2,
+        "name": "real_world_cve_pairs",
+        "dataset_kind": "builtin_synthetic_cve_fixtures" if is_synthetic else "external_cve_pairs",
+        "is_synthetic_fallback": is_synthetic,
+        "cutoff_date": cutoff_date,
+        "total_pairs": len(raw_pairs),
+        "evaluated_pairs": len(held_out),
+        "excluded_pre_cutoff_count": len(raw_pairs) - len(held_out),
+        "strict_tp_count": tp,
+        "metrics": compute_classification_metrics(tp, fp, len(details) - fp, len(details) - tp),
+        "pairs": details,
+    }
 
 _PRESERVED = frozenset({"self", "cls", "request", "req", "cursor", "db", "conn", "os", "sys", "subprocess", "hashlib", "tarfile", "yaml", "pickle", "jinja2", "requests", "open", "eval", "exec", "str", "int", "dict", "list", "len", "print"})
 
@@ -537,7 +554,7 @@ def run_bench_suite(suite: str = "all", *, cutoff_date: str = DEFAULT_CUTOFF_DAT
 
 def _format_bench_text(report: dict[str, Any]) -> str:
     lines, tiers = [f"=== repo-guard v4.0 benchmark ({report['suite']}, cutoff={report['cutoff_date']}) ==="], report.get("tiers") or {}
-    fmts = (("tier1_synthetic", lambda t: f"Tier 1 Synthetic Floor : F1={t['overall']['f1']:.3f}  FPR={t['overall']['fpr']:.3f}  YoudenJ={t['overall']['youdens_j']:.3f}"), ("tier2_cve_pairs", lambda t: f"Tier 2 CVE Pairs       : strict_tp={t['strict_tp_count']}/{t['evaluated_pairs']}  excluded={t['excluded_pre_cutoff_count']}"), ("tier3_mutations", lambda t: f"Tier 3 Mutations       : survival={t['mutation_survival_rate']:.3f} ({t['mutated_detected']}/{t['total_mutations']})"), ("tier4_secrets", lambda t: f"Tier 4 Secrets Corpus  : F1={t['metrics']['f1']:.3f}  FPR={t['metrics']['fpr']:.3f}"), ("tier5_latency", lambda t: f"Tier 5 Latency/Memory  : cold={t['cold_ms']}ms  warm_p95={t['warm_p95_ms']}ms  peak={t['peak_mb']}MB"))
+    fmts = (("tier1_synthetic", lambda t: f"Tier 1 Synthetic Floor : F1={t['overall']['f1']:.3f}  FPR={t['overall']['fpr']:.3f}  YoudenJ={t['overall']['youdens_j']:.3f}"), ("tier2_cve_pairs", lambda t: f"Tier 2 CVE Pairs       : strict_tp={t['strict_tp_count']}/{t['evaluated_pairs']}  excluded={t['excluded_pre_cutoff_count']}{' [synthetic offline fixtures]' if t.get('is_synthetic_fallback') else ''}"), ("tier3_mutations", lambda t: f"Tier 3 Mutations       : survival={t['mutation_survival_rate']:.3f} ({t['mutated_detected']}/{t['total_mutations']})"), ("tier4_secrets", lambda t: f"Tier 4 Secrets Corpus  : F1={t['metrics']['f1']:.3f}  FPR={t['metrics']['fpr']:.3f}"), ("tier5_latency", lambda t: f"Tier 5 Latency/Memory  : cold={t['cold_ms']}ms  warm_p95={t['warm_p95_ms']}ms  peak={t['peak_mb']}MB"))
     lines.extend(fn(tiers[key]) for key, fn in fmts if key in tiers)
     return "\n".join(lines)
 

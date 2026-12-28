@@ -16,11 +16,11 @@ Provides:
 from __future__ import annotations
 
 import ast
-import math
 import re
 from bisect import bisect_right
 from typing import Any
 
+import fast_core
 import security_feeds
 from security_rule_catalog import (
     CATEGORY_META as _CATEGORY_META,
@@ -53,14 +53,8 @@ __all__ = [
 
 
 def shannon_entropy(value: str) -> float:
-    """Compute Shannon entropy (bits/char) for secret-likelihood checks."""
-    if not value:
-        return 0.0
-    counts: dict[str, int] = {}
-    for ch in value:
-        counts[ch] = counts.get(ch, 0) + 1
-    length = len(value)
-    return -sum((c / length) * math.log2(c / length) for c in counts.values())
+    """Compute Shannon entropy (bits/byte) via `fast_core` (PyO3 Rust when compiled)."""
+    return fast_core.shannon_entropy(value)
 
 
 def is_placeholder_secret(value: str) -> bool:
