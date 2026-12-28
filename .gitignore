@@ -23,6 +23,11 @@ frontend/node_modules/
 # Magpie plugin data (flashcard decks etc.) — not part of this tool
 .magpie/
 
+# Local agent settings & ephemeral repo-guard runtime state
+.claude/settings.local.json
+.repo-guard/
+frontend/dist/
+
 # macOS
 .DS_Store
 .coverage
@@ -36,6 +41,3 @@ htmlcov/
 *.pem
 *.crx
 *.key
-
-# generated UI dist bundle (built in CI/packaging)
-src/repo_guard_ui/dist/

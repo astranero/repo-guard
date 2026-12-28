@@ -250,7 +250,7 @@ duplication this tool exists to detect, in the tool itself. Now `src/scoring.py`
 ### 4.4 A shipped CI template that could never run
 
 `.github/workflows/slop-check.yml` hardcoded an absolute path from a developer's
-laptop (`/Users/esta/...`) and installed only `libcst`, missing both tree-sitter
+laptop (`/Users/<developer>/...`) and installed only `libcst`, missing both tree-sitter
 dependencies.
 
 ---

@@ -1,138 +1,133 @@
+<p align="center">
+  <img src="docs/assets/hero-banner.jpg" alt="repo-guard — Local-First AI-Native DevSecOps, Architecture & Supply-Chain Workbench" width="100%" />
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License" />
+  <img src="https://img.shields.io/badge/languages-35%2B-06B6D4?style=flat-square" alt="35+ Languages" />
+  <img src="https://img.shields.io/badge/security-OWASP%202025%20%26%20ASI01--10-6366F1?style=flat-square" alt="OWASP 2025 & ASI01-10" />
+  <a href="https://github.com/astranero/agent-os"><img src="https://img.shields.io/badge/companion-Agent%20OS-8B5CF6?style=flat-square" alt="Companion: Agent OS" /></a>
+</p>
+
 # repo-guard
 
-**Repository quality, security, drift, and taste auditor** (CLI entry points: `repo-guard` and `ai-repo`).
+**Local-First AI-Native Code Quality, AppSec, Architecture, Agentic Guard & Supply-Chain Workbench** (CLI entry points: `repo-guard` and `ai-repo`).
 
-Inspect code quality, SonarSource cognitive complexity, structural drift, code clones, dependency vulnerabilities, and AI-agent readiness across 35+ languages — in pure Python with zero Bash dependency.
+Analyze **35+ languages** offline with real LibCST + Tree-sitter ASTs, catch cross-file taint and AI-agent supply-chain threats, generate EU CRA / CycloneDX 1.6 / SPDX 3.0.1 / CSAF 2.0 VEX artifacts, track DORA 2025 delivery flow, and keep threat-intel feeds and scanners automatically fresh — all in pure Python with zero cloud lock-in.
 
-```bash
-repo-guard check .                                    # all checks: quality + SAST + AI guard + drift + git forensics + SCA/KEV/EPSS + SBOM
-repo-guard check . --sarif report.sarif --html report.html --sbom bom.cdx.json --sbom-profile eu-cra --vex bom.openvex.json
-repo-guard check . --format agent-plan                # Persona-3 CodeReduce minimal-context fix plan JSON for AI agents
-repo-guard sbom . --format cyclonedx --profile eu-cra -o bom.cdx.json  # BSI TR-03183-2 EU CRA CycloneDX 1.6 or SPDX 2.3 SBOM
-repo-guard vex . -o .ai/vex.openvex.json              # CISA OpenVEX 0.2.0 Living VEX with 90d validity horizons
-repo-guard ai-guard .                                 # Trojan Source, AI rules, MCP ASI01-10, hooks, CI/CD & Docker audit
-repo-guard mcp-pin .                                  # SHA-256 pin MCP configs into .ai/mcp-lock.json (CVE-2025-54136)
-repo-guard serve ~/projects --project ~/projects/my-app --port 18768  # Live React 19 Workbench + Live Watch + Auth/CSRF + MCP (/mcp)
-repo-guard doctor .                                   # 7-point diagnostic: offline AST, Semgrep, SQLite cache, hooks & MCP locks
-repo-guard install-mcp --target antigravity --workspace ~/projects    # Register 8-tool MCP server in Antigravity, Claude, or Cursor
-repo-guard mcp-serve .                                # Start native zero-dependency MCP JSON-RPC 2.0 stdio server (8 tools)
-repo-guard install-hooks . --target claude            # Install PreToolUse/PostToolUse hooks (claude|cursor|codex)
-repo-guard quality --no-security src/scoring.py       # single-file scan (flags work before or after path)
-repo-guard quality . --format sarif                   # GitHub Code Scanning SARIF 2.1.0 on stdout
-repo-guard drift . --threshold 70                     # structural drift, cycles & multi-tier clone detection
-repo-guard taste .                                    # extract conventions → AGENTS.md, CLAUDE.md, .cursorrules, .ai/
-repo-guard baseline .                                 # accept existing debt; gate future runs on NEW debt only
-repo-guard reflect .                                  # condensed quality + drift loop for AI coding agents
-repo-guard init .                                     # add .ai/ context hub to an existing repo
-repo-guard ci . --threshold 75                        # generate safe GitHub Actions PR workflow
-repo-guard sync .                                     # validate AGENTS.md ↔ CLAUDE.md ↔ .cursorrules alignment
-repo-guard health .                                   # inspect AI readiness & quick Code Health score
-repo-guard new my-api --lang py                       # scaffold new project + .ai/ hub
-```
+---
 
-> Both `repo-guard` and `ai-repo` invoke the exact same pure-Python CLI (`src/ai_repo_cli.py`).
-
-## Commands
-
-| Command | Purpose |
-|---------|---------|
-| `serve` | Launch the local **React 19 + Tailwind v4 Engineering Workbench** (`127.0.0.1`, per-session 256-bit auth + CSRF guard) with multi-project Portfolio, Branch Diff scope, live SSE streaming scans, Live Watch auto-rescan, atomic Baseline/Snooze/Not-Useful/OpenVEX write-back, 22+ deterministic Autofix codemods + Local Test Proof runner, Attack-Path DAGs, Circle-Pack + HEB Coupling maps, and Streamable HTTP MCP (`/mcp`). |
-| `doctor` | Run a 7-point diagnostic verifying offline Tree-sitter/LibCST engines, Semgrep bridge, SQLite content-hash AST cache, React SPA bundle, agent lifecycle hooks, and MCP rug-pull lock integrity. |
-| `mcp-serve` | Run the native zero-dependency **MCP JSON-RPC 2.0 stdio server** exposing 8 tools (`rg_analyze_project`, `rg_list_projects`, `rg_check_diff`, `rg_verify_package`, `rg_hotspot_context`, `rg_audit_mcp`, `rg_generate_sbom`, `rg_fix_plan`). |
-| `install-mcp` | Register `repo-guard` automatically in Antigravity, Claude Code/Desktop, or Cursor MCP configuration (`--target antigravity|claude|cursor`). |
-| `check` | **Everything at once** — quality + offline OWASP/CWE SAST + Semgrep + AI Guard + drift + structure + MI/TDR + SCA + SBOM. Alias: `all`. |
-| `sbom` | Generate **CycloneDX 1.6 (ECMA-424)** or **SPDX 2.3** SBOMs across Python (`uv.lock`, `poetry.lock`, `Pipfile.lock`, `requirements*.txt`, `pyproject.toml`), JS/TS (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`), Rust, Go, Ruby, PHP, and GitHub Actions, with OSV vulnerability enrichment and NTIA quality scoring. |
-| `ai-guard` | Audit **Trojan Source** Bidi / invisible Unicode Tag smuggling (`U+E0000–U+E01EF`), AI rules-file poisoning (`AGENTS.md`, `.cursorrules`, `SKILL.md`), GitHub Actions CI injection/pinning, and Dockerfile hardening. |
-| `quality` | Code quality + Cognitive & Cyclomatic Complexity + offline OWASP/CWE SAST + Semgrep SAST. Aliases: `slop`, `lint`. |
-| `drift` | Structural drift: naming drift, pattern fragmentation, circular dependencies, layer rules, and 3-tier clone detection. |
-| `taste` | Extract 8+ convention categories → `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.ai/taste.md`. Alias: `scan`. |
-| `baseline` | Record current findings in `.ai/quality-baseline.json`; subsequent `check` runs gate on **new** debt only. |
-| `reflect` | Condensed `quality` + `drift` output shaped for an autonomous agent's fix loop. |
-| `init` | Add a `.ai/` context hub to an existing project (pure Python, cross-platform). |
-| `ci` | Generate a safe `.github/workflows/slop-check.yml` PR quality gate (no CWE-78 ref injection). |
-| `sync` | Validate `AGENTS.md` ↔ `CLAUDE.md` symlink ↔ `.cursorrules` alignment. |
-| `health` | Inspect `.ai/` context hub, rule files, tracked files, and quick Code Health score. |
-| `new` | Create a new Python, TypeScript, Rust, or Go project with `.ai/` hub. Alias: `create`. |
-
-**Structure** is reported as one of the three health scores inside `check` (alongside quality and drift), covering `AGENTS.md` token-budget size, `.ai/` hub, god-files (>600 lines), and test health.
-
-## Install
-
-Pure-Python install — provides **100% of analysis and scaffolding commands** on macOS, Linux, and Windows with zero Bash dependency:
+## Quickstart
 
 ```bash
-uv tool install repo-guard
+# Install from GitHub with uv (recommended) or pipx / pip
+uv tool install git+https://github.com/astranero/repo-guard.git
+
+# Run the full quality, security, architecture, AI-guard, SBOM & flow gate
+repo-guard check .
+
+# Launch the local interactive React 19 Workbench UI + Streamable HTTP MCP (/mcp)
+repo-guard serve ~/projects --project ~/projects/my-app --open
+
+# Keep threat-intel feeds (KEV, SPDX, top packages) & scanners automatically fresh
+repo-guard update --all --force
+repo-guard update --schedule daily
+
+# Verify all 8 local engines, caches, plugins, MCP locks & feed freshness
+repo-guard doctor .
 ```
 
-Alternatives:
+Optional Semgrep SAST bridge (raises security recall via cross-file rules):
 
 ```bash
-pipx install repo-guard
-pip install repo-guard
+uv tool install semgrep
 ```
 
-Optional SOTA SAST scanning (Semgrep bridge):
+---
+
+## Local Interactive Workbench (`repo-guard serve`)
+
+<p align="center">
+  <img src="docs/assets/workbench-preview.jpg" alt="repo-guard Interactive React 19 Workbench Preview" width="100%" />
+</p>
+
+`repo-guard serve` ships an **offline-bundled React 19 + Tailwind v4 SPA** (`127.0.0.1`, per-session 256-bit auth token + `Origin`/`Sec-Fetch-Site` CSRF guard):
+
+- **Overview & DORA 2025 Value-Stream:** Quality, Security, Drift, Structure, Architecture, SBOM, and Flow scores, 6 foundational AI-era capabilities, and automatic #1 bottleneck diagnosis.
+- **Closed-Loop Triage & Deterministic Autofix:** Git-diff ("Clean as You Code") scoping, SSE streaming scans, Live Watch auto-rescan, atomic Baseline/Snooze/Not-Useful/OpenVEX write-back, and **22+ SHA-256-guarded autofix codemods** with local test-proof verification and undo.
+- **Deep Security & Architecture Maps:** Reachability Attack-Path DAGs, `d3-hierarchy` Circle-Pack + HEB temporal change-coupling views, and live MCP tool telemetry.
+
+---
+
+## Automatic Periodic Security Updates (`repo-guard update`)
+
+Stay current without slowing down scans or mutating repositories:
+
+- **Daily data-only HTTPS feeds (`>= 24h`):** Atomically refreshes **CISA KEV** (1,867+ CVEs with stale-disk offline fallback), **Official SPDX License & Exception Lists** (745+ licenses / 86+ exceptions), **two-tier Popular PyPI/npm Package Lists** (high-value typosquat targets + 8,000-package known-legitimate allowlist), and optional **ReDoS-verified declarative JSON rule packs**.
+- **Weekly ownership-aware scanner upgrades (`>= 7d`):** Detects which package manager owns already-installed scanners (`uv tool`, `brew`, `pipx`, `cargo`, `go`) and upgrades them safely without installing duplicate shadow binaries.
+- **Zero-restart hot-reload:** `analysis_cache.py`, `query_engine.py`, and `security_rules.py` invalidate and reload automatically when feeds update on disk — active MCP, LSP, Daemon, and Workbench processes pick up new rules immediately.
+- **Background macOS scheduling:** `repo-guard update --schedule daily|weekly` installs a `launchd` LaunchAgent (`com.repo-guard.update`, automatically catching up after sleep) with advisory file locking and 1 MiB log rotation.
 
 ```bash
-uv tool install "repo-guard[security]"
+repo-guard update --all --force --json        # refresh feeds, upgrade installed tools, run self-SCA
+repo-guard update --feeds-only --check-only   # inspect staleness without writing disk
+repo-guard update --schedule daily --hour 9   # install daily macOS LaunchAgent (prints cron on Linux)
+repo-guard update --schedule-status           # verify schedule and launchctl state
 ```
 
-From a source checkout, `./ai-repo.sh` remains available as a thin wrapper around the pure-Python CLI:
+---
+
+## Works Seamlessly with [Agent OS](https://github.com/astranero/agent-os)
+
+<p align="center">
+  <img src="docs/assets/architecture.jpg" alt="Control Plane (Agent OS) + Analysis Engine (repo-guard) Architecture" width="100%" />
+</p>
+
+`repo-guard` works completely standalone **and** pairs natively with **[Agent OS](https://github.com/astranero/agent-os)** under a clean **Control Plane + Analysis Engine** boundary:
+
+- **Zero-overlap hooks (`engine` mode):** When `agent-os` hooks are active, `repo-guard` automatically runs in `engine` mode (slopsquatting package installs, 17+ auto-updated provider secrets, LibCST/Tree-sitter SAST, invisible Unicode smuggling, JIT coupling/layer hints, and 24h feed freshness notices) while yielding shell/git/SQL/role safety and the authoritative `Stop` gate to `agent-os`.
+- **Clean repo state boundary:** `.ai/` stays owned by `agent-os` governance (preserved cleanly by `repo-guard doctor`, `migrate`, and `init`); `.repo-guard/` holds ephemeral/tool analysis baselines, VEX attestations, and configs.
+- **1-command combined machine setup:** `agent-os setup --harness auto --with-repo-guard`.
+
+---
+
+## Core Capabilities & Commands
+
+| Area | Commands | Highlights |
+|---|---|---|
+| **Unified Gate & Exports** | `check`, `quality`, `drift`, `baseline`, `reflect` | 35+ language ASTs (offline `tree-sitter-language-pack<=1.14.1` + LibCST), SonarSource Cognitive Complexity (`<= 15`), Cyclomatic (`<= 12`), MI/TDR, SARIF 2.1.0, WCAG 2.2 HTML, Persona-3 `--format agent-plan` |
+| **AppSec, Taint & AI Guard** | `ai-guard`, `ai-appsec`, `polyglot-taint`, `iac`, `audit-agent-env`, `malware`, `verify-secrets` | Cross-file Python/TS/JS/Go/Rust taint, OWASP 2025 + LLM01–10 + Agentic ASI01–10, Trojan Source & Unicode Tag smuggling (`U+E0000–U+E01EF`), MCP rug-pull SHA-256 pinning (`mcp-pin`), slopsquatting cooldowns, GitHub Actions/Terraform/K8s/OCI IaC audit |
+| **Supply Chain & EU CRA** | `sbom`, `spdx3`, `vex`, `csaf-vex`, `verify-provenance` | CycloneDX 1.6 (EU CRA BSI TR-03183-2), SPDX 2.3 & SPDX 3.0.1 JSON-LD, OpenVEX 0.2.0, CSAF 2.0 VEX, Sigstore/SLSA provenance, OSV + CISA KEV + FIRST EPSS v4 + SSVC reachability |
+| **Architecture & DORA Flow** | `arch`, `value-stream`, `taste`, `rule` | LCOM4 cohesion, Robert Martin SDP, hidden temporal coupling, DORA 2025 batch/rework/test-integrity & primary bottleneck diagnosis, promotable project-local custom rules |
+| **IDE, MCP, Daemon & Fleet** | `serve`, `mcp-serve`, `daemon`, `lsp`, `fleet`, `bench` | Native 12-tool MCP JSON-RPC 2.0 server (stdio + HTTP), warm Salsa incremental daemon, zero-dep LSP 3.17 server, multi-repo fleet ingestion, adversarial benchmark runner |
+| **Setup, Updates & Health** | `update`, `doctor`, `install-mcp`, `install-plugin`, `install-hooks`, `init`, `migrate`, `ci`, `sync`, `health`, `new` | 8-point `doctor`, portable Antigravity plugin installer, non-destructive hook merging (`claude`, `codex`, Cursor v1), automated feed/scanner scheduler |
+
+---
+
+## Benchmarks & Verification
+
+[SPEC.md](SPEC.md) defines the ~35 rules enforced by `repo-guard check`. Run the bundled offline accuracy benchmarks anytime:
 
 ```bash
-ln -sf "$(pwd)/ai-repo.sh" ~/.local/bin/repo-guard
+python3 benchmark/run_benchmark.py                  # paired CWE security suite (7/7 CWEs, 1.00 F1)
+python3 benchmark/run_maintainability_benchmark.py  # 36-case maintainability suite (1.00 F1)
+python3 benchmark/run_external_benchmark.py         # 100-case multi-file taint + CredData secrets + OWASP/AI Guard (1.00 F1, 0.00 FPR)
 ```
 
-## Key Capabilities
+---
 
-### Cognitive Complexity & Multi-Language ASTs
-- Parses **35+ languages** with real Tree-sitter ASTs (`tree-sitter-language-pack`) and LibCST for Python.
-- Measures **SonarSource Cognitive Complexity** (default limit `15`, configurable via `.ai/config.json`) alongside McCabe Cyclomatic Complexity (`12`), function length (`60`), nesting depth (`5`), and parameter count (`6`).
-- Checks naming conventions deterministically per language (PEP 8 `snake_case`, Go `MixedCaps`, TS/JS `camelCase`, etc.).
+## Architecture Overview
 
-### `.gitignore` & Vendoring Awareness
-- Respects nested `.gitignore` files, negation (`!`) rules, directory rules, and `.gitattributes` (`linguist-vendored`, `linguist-generated`) across all detectors and metric walkers.
-- Explicit `--files` and single-file invocations (`repo-guard quality --no-security src/scoring.py`) always analyze the requested target directly.
+- **CLI & Orchestration:** `src/ai_repo_cli.py`, `src/v4_cli.py`, `src/check_runner.py`, `src/v4_pipeline.py`, `src/cli_scaffolding.py`, `src/state_paths.py`
+- **AST, Quality & Architecture Engines:** `src/slop_detector.py`, `src/cognitive_complexity.py`, `src/drift_detector.py`, `src/arch_health.py`, `src/value_stream.py`, `src/test_integrity.py`, `src/ts_engine.py`, `src/analysis_cache.py`, `src/query_engine.py`
+- **Security, Taint & Threat-Intel Feeds:** `src/security_rules.py`, `src/security_rule_catalog.py`, `src/security_feeds.py`, `src/security_updater.py`, `src/security_bridge.py`, `src/taint_engine.py`, `src/polyglot_taint.py`, `src/ai_guard.py`, `src/ai_appsec.py`, `src/iac_scanner.py`, `src/mcp_trust.py`, `src/package_malware.py`, `src/slopsquat_guard.py`
+- **SBOM, VEX & Compliance:** `src/sbom.py`, `src/sca.py`, `src/reachability.py`, `src/vex.py`, `src/compliance_v4.py`, `src/sarif_reporter.py`, `src/reporters.py`
+- **Workbench, MCP, LSP & Plugins:** `src/dashboard_server.py`, `src/workbench_*.py`, `src/agent_mcp_tools.py`, `src/agent_runtime.py`, `src/lsp_server.py`, `src/plugin_installer.py`, `src/repo_guard_plugin/`, `frontend/`
 
-### Local React 19 Workbench, MCP Server & Static HTML Export
-- **Live Interactive Workbench (`repo-guard serve <workspace>`):** Offline-bundled React 19 + Tailwind v4 SPA (`Obsidian Instrument` OKLCH dark/light theme, dual-viewport side-pane + desktop split-pane layout, `⌘K` universal command palette, WCAG 2.1.4 keyboard shortcuts). Supports on-demand project switching, Git-Diff ("Clean as You Code") scoping, SSE streaming scans, atomic write-back (Baseline, Snooze, Tricorder "Not Useful" telemetry, guided CISA OpenVEX 0.2.0 attestation), SHA-256-guarded Autofix diffs with undo, Reachability Attack-Path DAGs, `d3-hierarchy` Circle-Pack + HEB Change-Coupling maps, and live MCP tool telemetry.
-- **Native MCP Server (`repo-guard mcp-serve` & `POST /mcp`):** Exposes 8 tools (`rg_analyze_project`, `rg_list_projects`, `rg_check_diff`, `rg_verify_package`, `rg_hotspot_context`, `rg_audit_mcp`, `rg_generate_sbom`, `rg_fix_plan`) over both stdio JSON-RPC 2.0 and Streamable HTTP.
-- **SARIF 2.1.0 (`--format sarif` or `--sarif <path>`):** GitHub Code Scanning compliant output with deduplicated `driver.rules`, POSIX relative URIs, deterministic SHA-256 `partialFingerprints["primaryLocationLineHash"]`, and `relatedLocations` linking duplicate/similar code sites.
-- **Self-Contained WCAG 2.2 HTML Dashboard (`--html <path>`):** Zero external CDN dependencies, strict `html.escape()` XSS protection on all interpolated paths/messages/symbols, dark/light `prefers-color-scheme`, `prefers-reduced-motion`, `:focus-visible`, SVG gauges (Quality, Drift, Structure, MI, TDR), and progressive-enhancement severity/category/search filters.
+---
 
-### Security (Built-in AST + Semgrep SAST + SCA)
-- AST/Tree-sitter call-site detection catches `eval()`, `exec()`, `child_process.exec`/`execSync`, `subprocess(..., shell=True)`, and hardcoded secrets with zero false positives on declarations, comments, docstrings, `RegExp.exec()`, or empty placeholders.
-- Integrates [Semgrep](https://semgrep.dev) automatically when installed, with configurable `--security-timeout <sec>` (default `60s`), `--no-security` offline skip, and `.ai/security-baseline.json` suppression.
-- `check` runs optional OSV.dev dependency vulnerability scanning (`--no-sca` to skip).
+## Security & License
 
-### CLI Ergonomics
-- Proper `argparse` parsing across all subcommands: flags work identically before or after paths (`repo-guard quality --no-security src/scoring.py` and `repo-guard quality src/scoring.py --no-security`).
-- Single-file paths work directly on `quality`/`slop`/`lint` and `drift`.
-
-## SPEC Compliance & Benchmarks
-
-[SPEC.md](SPEC.md) defines the ~35 rules enforced by `repo-guard check`:
-
-```bash
-repo-guard check .                                    # all checks + MI/TDR + SCA
-repo-guard check . --coverage                         # + line coverage floor
-repo-guard check . --diff HEAD~1..HEAD                # gate only NEW violations in CI
-repo-guard baseline .                                 # record existing backlog once
-```
-
-Run the bundled benchmarks:
-
-```bash
-python3 benchmark/run_benchmark.py                    # paired CWE security suite (7/7 CWEs, 1.00 F1)
-python3 benchmark/run_maintainability_benchmark.py    # 36-case maintainability suite (1.00 F1)
-python3 benchmark/run_external_benchmark.py           # 100-case multi-file taint + CredData secrets + OWASP/AI Guard suite (1.00 F1, 0.00 FPR)
-```
-
-## Architecture
-
-- **`src/ai_repo_cli.py` + `src/cli_scaffolding.py`**: Pure-Python CLI dispatcher and cross-platform scaffolding (`init`, `ci`, `sync`, `health`, `new`).
-- **`src/reporters.py` + `src/sarif_reporter.py`**: SARIF 2.1.0 and zero-CDN WCAG 2.2 HTML dashboard reporters.
-- **`src/slop_detector.py`** (facade over `slop_models`, `slop_python`, `slop_universal`, `slop_security`): Python CST + universal Tree-sitter + Semgrep quality/security engine.
-- **`src/taste_extractor.py`** (facade over `taste_render`, `taste_python`, `taste_universal`): Confidence-weighted convention profiler and rule writer.
-- **`src/drift_detector.py` + `src/dep_graph.py` + `src/ts_engine.py`**: Multi-language clone, naming-drift, dead-code, and architecture cycle/layer engine.
-- **`src/cognitive_complexity.py` + `src/gitignore_filter.py` + `src/metrics.py` + `src/scoring.py` + `src/structure_detector.py` + `src/sca.py` + `src/vendoring.py`**: Complexity, gitignore filtering, MI/TDR, unified defect-density scoring, structure audit, SCA, and vendoring classification.
+- See [SECURITY.md](SECURITY.md) for vulnerability reporting and security design invariants.
+- Released under the [MIT License](LICENSE).

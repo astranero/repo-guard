@@ -1,34 +1,32 @@
-# AGENTS.md — ai-repo
+# AGENTS.md — repo-guard
 
-**Language:** python
-**Files analyzed:** 47
+- **Stack:** Python 3.11+ (LibCST + Tree-sitter), React 19 + TypeScript + Vite (`frontend/`)
+- **State & Config:** `.repo-guard/` (created lazily when needed; reads legacy `.ai/` fallback)
 
-## Project conventions
+## Verify & Test Commands
 
-This project follows these conventions (auto-extracted):
+Run after edits before finishing:
 
-- **Imports:** Prefer absolute imports over relative
-  - Evidence: 344 absolute vs 0 relative (confidence: 100%)
-- **Naming:** Use PascalCase for class names
-  - Evidence: 173 of 178 classes use PascalCase (confidence: 97%)
-- **Naming:** Use snake_case for function names
-  - Evidence: 790 of 830 functions use snake_case (confidence: 95%)
-- **Structure:** Use test_ prefix for test files
-  - Evidence: 27 files with test_ prefix vs 2 with _test suffix (confidence: 93%)
-- **Testing:** Use pytest with test_ prefix for test functions
-  - Evidence: 512 test functions found (confidence: 90%)
-- **Naming:** Use UPPER_SNAKE_CASE for constants
-  - Evidence: 133 constants found (confidence: 85%)
-- **Documentation:** Comment density baseline
-  - Evidence: 0 comment lines out of 12448 total lines (0.0%) (confidence: 85%)
-- **Testing:** Mock-to-assertion ratio: 0.00 (baseline)
-  - Evidence: 0 mock imports / 771 assertions (confidence: 80%)
-- **Structure:** Prefer functions over classes (functional style)
-  - Evidence: 178 classes / 830 functions = 0.21 ratio (confidence: 80%)
-- **Error_Handling:** Use custom exception types for domain errors
-  - Evidence: 34 custom exception types caught across 91 try blocks (confidence: 75%)
+```bash
+PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 pytest -p no:cacheprovider -q
+PYTHONDONTWRITEBYTECODE=1 repo-guard check . --no-sca --no-security
+PYTHONDONTWRITEBYTECODE=1 repo-guard value-stream . --json
+```
 
-## Before writing code
-1. Read this file
-2. Check .ai/rules/conventions.md for detailed rules
-3. Follow the patterns above
+Frontend SPA rebuilds MUST run outside Google Drive (copy `frontend/` to `/tmp/rg-ui-build`, run `npm ci && npm run build`, copy only `dist/` back to `src/repo_guard_ui/dist/` and `frontend/dist/`, then remove `/tmp/rg-ui-build`). Never leave `node_modules/` in the repo.
+
+## Repository Layout
+
+- `src/` — Core pure-Python analyzers, CLI (`ai_repo_cli.py`), state resolver (`state_paths.py`), context scaffolding (`context_scaffold.py`), MCP server, and workbench HTTP server
+- `src/repo_guard_ui/dist/` — Packaged React 19 Workbench SPA bundle
+- `frontend/` — React 19 + TypeScript + Tailwind v4 Workbench source
+- `tests/` — Unittest & regression suites (`test_packaging.py` enforces `pyproject.toml` completeness)
+- `benchmark/` — Offline security, maintainability, and external validation benchmarks
+
+## Critical Invariants & Engineering Guardrails
+
+- **Packaging invariant:** Register EVERY new Python module in `src/` under `[tool.setuptools] py-modules` in `pyproject.toml` (`tests/test_packaging.py` enforces this).
+- **Function & module budgets:** Keep functions `<= 60` lines (cyclomatic `<= 12`, cognitive `<= 15`) and source modules `<= 600` lines.
+- **Architecture & security:** Keep classes cohesive (`LCOM4 == 1`); avoid cross-module private imports, bare `except: pass`, `shell=True`, and hardcoded secrets.
+- **Test integrity:** Every test must contain real behavioral assertions (never tautological assertions like `assert True` or assertion-free smoke tests).
+- **Google Drive hygiene:** Always run Python with `PYTHONDONTWRITEBYTECODE=1` to avoid `__pycache__/` sync clutter.
