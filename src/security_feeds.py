@@ -407,30 +407,32 @@ def refresh_popular_packages(*, pypi_url: str = TOP_PYPI_URL, npm_url: str = TOP
     }
 
 
+def _verify_pack_trust_if_needed(raw: Any, target_url: str, allow_unsigned: bool) -> str | None:
+    import feed_trust
+    has_envelope = isinstance(raw, dict) and any(k in raw for k in ("sigstore_bundle", "payload_sha256", "expires_at"))
+    if not (target_url or has_envelope):
+        return None
+    trust = feed_trust.verify_rule_pack_envelope(raw, allow_unsigned=allow_unsigned, commit_watermark=False)
+    return None if trust["ok"] else "; ".join(trust["errors"])
+
+
 def refresh_rule_pack(*, url: str = "", allow_unsigned: bool = False) -> dict[str, Any]:
     """Refresh declarative `feeds/rule-pack.json` with TUF/Sigstore trust checks for remote URLs."""
     import feed_trust
     import security_rule_catalog
 
     target_url = (url or os.environ.get("REPO_GUARD_RULE_PACK_URL", "")).strip()
-    pack_path = feeds_dir() / "rule-pack.json"
-    now_iso = utc_now_iso()
+    pack_path, now_iso = feeds_dir() / "rule-pack.json", utc_now_iso()
     builtin_count = len(security_rule_catalog.PROVIDER_SECRET_PATTERNS) + len(security_rule_catalog.UNIVERSAL_SECURITY_PATTERNS)
     raw = https_get_json(target_url) if target_url else read_json_file(pack_path)
-    has_envelope = isinstance(raw, dict) and any(k in raw for k in ("sigstore_bundle", "payload_sha256", "expires_at"))
-    if target_url or has_envelope:
-        trust = feed_trust.verify_rule_pack_envelope(raw, allow_unsigned=allow_unsigned, commit_watermark=False)
-        if not trust["ok"]:
-            return {"status": "error", "error": "; ".join(trust["errors"])}
+    if err := _verify_pack_trust_if_needed(raw, target_url, allow_unsigned):
+        return {"status": "error", "error": err}
     validated = validate_rule_pack(raw) if raw is not None else {"valid": not target_url, "provider_secrets": [], "universal_patterns": [], "rejected": []}
     if target_url and not validated["valid"]:
         return {"status": "error", "error": f"Invalid rule pack from {target_url}"}
     doc = {
-        "schema_version": 1,
-        "source": target_url or "builtin",
-        "updated_at": now_iso,
-        "provider_secrets": validated["provider_secrets"],
-        "universal_patterns": validated["universal_patterns"],
+        "schema_version": 1, "source": target_url or "builtin", "updated_at": now_iso,
+        "provider_secrets": validated["provider_secrets"], "universal_patterns": validated["universal_patterns"],
     }
     digest = atomic_write_json(pack_path, doc)
     if target_url:

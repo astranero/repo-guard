@@ -341,6 +341,82 @@ class TestReassessmentV2Regressions(unittest.TestCase):
             self.assertEqual(c1["rules"]["style/x"]["total_seen"], 4)
             self.assertEqual(c2["rules"]["style/x"]["total_seen"], 8)
 
+    def test_p13_datalog_scoping_repomem_cache_and_proto_nested_braces(self) -> None:
+        import os
+        from unittest import mock
+        import contract_guard
+        import datalog_ir
+        import jit_context
+        import mcp_ext_tools
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Datalog IR: lexical class scoping + self/cls offset + forward-only alias + TS assigned call
+            (root / "svc.py").write_text(
+                "import os\n"
+                "class A:\n"
+                "    def run(self, x):\n"
+                "        os.system(x)\n"
+                "class B:\n"
+                "    def run(self, x):\n"
+                "        return x\n"
+                "def caller():\n"
+                "    a = 'clean'\n"
+                "    b = a\n"
+                "    b = input()\n"
+                "    os.system(a)\n",
+                encoding="utf-8",
+            )
+            (root / "app.ts").write_text(
+                "function handler(req) {\n"
+                "  const q = req.query;\n"
+                "  const out = execSync(q);\n"
+                "  return out;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            facts = datalog_ir.extract_datalog_facts(root)
+            fn_ids = {row[0] for row in facts.func_def}
+            self.assertIn("svc.py::A.run", fn_ids)
+            self.assertIn("svc.py::B.run", fn_ids)
+            self.assertIn(("svc.py::A.run", 0, "x"), facts.param_var)
+            res = datalog_ir.analyze_datalog_ir(root, use_souffle="python")
+            # Forward-only alias: `a` must NOT be retroactively tainted by `b = input()`
+            self.assertFalse(any(f["file"] == "svc.py" and "`a`" in f["message"] for f in res["findings"]), res["findings"])
+            # TS assigned call `const out = execSync(q)` MUST be caught!
+            self.assertTrue(any(f["file"] == "app.ts" and f["cwe"] == "CWE-78" for f in res["findings"]), res["findings"])
+            # MCP rg_datalog_scan wired
+            mcp_res = mcp_ext_tools.EXT_MCP_HANDLERS["rg_datalog_scan"]({"path": str(root)}, root)
+            self.assertIn("findings", mcp_res)
+
+            # 2. jit_context stores repomem.sqlite in cache_root, NOT inside target repo .repo-guard/
+            with mock.patch.dict(os.environ, {"REPO_GUARD_CACHE_DIR": str(root / "rg-cache")}, clear=False):
+                db_p = jit_context._repomem_db_path(root / "proj")
+                self.assertIn("rg-cache", str(db_p))
+                self.assertNotIn(".repo-guard", str(db_p))
+
+            # 3. contract_guard parses Protobuf messages with nested enum/message blocks without truncating outer fields
+            old_proto = (
+                "syntax = \"proto3\";\n"
+                "package demo;\n"
+                "message Order {\n"
+                "  enum Status { UNKNOWN = 0; PAID = 1; }\n"
+                "  string id = 1;\n"
+                "  string customer = 2;\n"
+                "}\n"
+            )
+            new_proto = (
+                "syntax = \"proto3\";\n"
+                "package demo;\n"
+                "message Order {\n"
+                "  enum Status { UNKNOWN = 0; PAID = 1; }\n"
+                "  string id = 1;\n"
+                "}\n"
+            )
+            pdiff = contract_guard.diff_proto_schemas(old_proto, new_proto)
+            self.assertFalse(pdiff["passed"])
+            self.assertTrue(any(b["kind"] == "removed_field" and "customer" in b["symbol"] for b in pdiff["breaking_changes"]))
+
 
 if __name__ == "__main__":
     unittest.main()

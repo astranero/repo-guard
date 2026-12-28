@@ -13,13 +13,15 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import subprocess
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 _HTTP_METHODS = frozenset({"get", "post", "put", "delete", "patch", "head", "options"})
 _PROTO_PKG_RE = re.compile(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", re.M)
-_PROTO_MSG_RE = re.compile(r"\bmessage\s+([A-Za-z_]\w*)\s*\{([^}]*)\}", re.S)
+_PROTO_MSG_HDR_RE = re.compile(r"\bmessage\s+([A-Za-z_]\w*)\s*\{")
 _PROTO_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
 _PROTO_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
 _PROTO_FIELD_RE = re.compile(
@@ -108,6 +110,38 @@ def _diff_openapi_path(path_key: str, old_item: Any, new_item: Any) -> list[dict
     return breaks
 
 
+def _run_oasdiff_breaking(old_spec: dict[str, Any], new_spec: dict[str, Any]) -> tuple[bool, list[dict[str, Any]]]:
+    binary = shutil.which("oasdiff")
+    if not binary:
+        return False, []
+    with tempfile.TemporaryDirectory(prefix="rg-oasdiff-") as tmp:
+        old_p, new_p = Path(tmp) / "old.json", Path(tmp) / "new.json"
+        old_p.write_text(json.dumps(old_spec), encoding="utf-8")
+        new_p.write_text(json.dumps(new_spec), encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                [binary, "breaking", str(old_p), str(new_p), "--format", "json"],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False, []
+    try:
+        items = json.loads(proc.stdout or "[]")
+    except ValueError:
+        return True, []
+    out: list[dict[str, Any]] = []
+    if isinstance(items, list):
+        for it in items:
+            if isinstance(it, dict):
+                out.append({
+                    "kind": str(it.get("id") or "oasdiff_breaking"),
+                    "path": str(it.get("path") or "*"),
+                    "method": str(it.get("operation") or "*").lower(),
+                    "detail": str(it.get("text") or "Breaking OpenAPI change detected by oasdiff."),
+                })
+    return True, out
+
+
 def diff_openapi_specs(
     old_spec: dict[str, Any], new_spec: dict[str, Any], *, now_iso: str = "",
 ) -> dict[str, Any]:
@@ -121,25 +155,56 @@ def diff_openapi_specs(
             breaks.append({"kind": "removed_path", "path": path_key, "method": "*", "detail": f"Removed endpoint `{path_key}`."})
         else:
             breaks.extend(_diff_openapi_path(path_key, old_item, new_paths.get(path_key)))
+    oasdiff_used, extra = _run_oasdiff_breaking(old_spec, new_spec)
+    if extra and not breaks:
+        breaks.extend(extra)
     return {
         "passed": len(breaks) == 0,
         "oasdiff_available": bool(shutil.which("oasdiff")),
+        "oasdiff_used": oasdiff_used,
         "breaking_changes": breaks,
         "expired_sunsets": _check_sunset_expiry(new_paths, today),
     }
+
+
+def _strip_nested_braces(body: str) -> str:
+    """Return top-level statements of a Protobuf message body with nested `{...}` blocks removed."""
+    out: list[str] = []
+    depth = 0
+    for ch in body:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def _iter_proto_messages(cleaned: str) -> list[tuple[str, str]]:
+    """Extract `(message_name, full_brace_body)` using balanced-brace scanning."""
+    out: list[tuple[str, str]] = []
+    for m in _PROTO_MSG_HDR_RE.finditer(cleaned):
+        depth, start, end = 1, m.end(), m.end()
+        while end < len(cleaned) and depth > 0:
+            ch = cleaned[end]
+            depth += (ch == "{") - (ch == "}")
+            end += 1
+        out.append((m.group(1), cleaned[start : max(start, end - 1)]))
+    return out
 
 
 def _parse_proto(text: str) -> dict[str, Any]:
     cleaned = _PROTO_LINE_COMMENT_RE.sub("", _PROTO_BLOCK_COMMENT_RE.sub("", text))
     pkg_m = _PROTO_PKG_RE.search(cleaned)
     messages: dict[str, dict[int, tuple[str, str]]] = {}
-    for m in _PROTO_MSG_RE.finditer(cleaned):
+    for mname, raw_body in _iter_proto_messages(cleaned):
         fields: dict[int, tuple[str, str]] = {}
-        for stmt in m.group(2).split(";"):
+        for stmt in _strip_nested_braces(raw_body).split(";"):
             fm = _PROTO_FIELD_RE.match(" ".join(stmt.split()))
             if fm:
                 fields[int(fm.group(3))] = (re.sub(r"\s+", "", fm.group(1)), fm.group(2))
-        messages[m.group(1)] = fields
+        messages[mname] = fields
     rpcs = {m.group(1): (m.group(2), m.group(3)) for m in _PROTO_RPC_RE.finditer(cleaned)}
     return {"package": pkg_m.group(1) if pkg_m else "", "messages": messages, "rpcs": rpcs}
 
@@ -159,6 +224,33 @@ def _diff_proto_messages(old_msgs: dict[str, dict[int, tuple[str, str]]], new_ms
     return breaks
 
 
+def _run_buf_breaking(old_text: str, new_text: str) -> tuple[bool, list[dict[str, Any]]]:
+    binary = shutil.which("buf")
+    if not binary:
+        return False, []
+    with tempfile.TemporaryDirectory(prefix="rg-buf-") as tmp:
+        old_d, new_d = Path(tmp) / "old", Path(tmp) / "new"
+        old_d.mkdir(); new_d.mkdir()
+        (old_d / "schema.proto").write_text(old_text, encoding="utf-8")
+        (new_d / "schema.proto").write_text(new_text, encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                [binary, "breaking", str(new_d), "--against", str(old_d), "--error-format", "json"],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False, []
+    out: list[dict[str, Any]] = []
+    for raw in (proc.stdout or "").splitlines():
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("message"):
+            out.append({"kind": str(ev.get("type") or "buf_breaking"), "symbol": str(ev.get("path") or "schema.proto"), "detail": str(ev["message"])})
+    return True, out
+
+
 def diff_proto_schemas(old_text: str, new_text: str) -> dict[str, Any]:
     """Compare two Protobuf/gRPC `.proto` definitions for wire-breaking schema changes."""
     old_p, new_p = _parse_proto(old_text), _parse_proto(new_text)
@@ -171,7 +263,10 @@ def diff_proto_schemas(old_text: str, new_text: str) -> dict[str, Any]:
             breaks.append({"kind": "removed_rpc", "symbol": rname, "detail": f"Removed RPC `{rname}`."})
         elif new_p["rpcs"][rname] != sig:
             breaks.append({"kind": "rpc_signature_changed", "symbol": rname, "detail": f"Changed RPC `{rname}` signature."})
-    return {"passed": len(breaks) == 0, "buf_available": bool(shutil.which("buf")), "breaking_changes": breaks}
+    buf_used, extra = _run_buf_breaking(old_text, new_text)
+    if extra and not breaks:
+        breaks.extend(extra)
+    return {"passed": len(breaks) == 0, "buf_available": bool(shutil.which("buf")), "buf_used": buf_used, "breaking_changes": breaks}
 
 
 def _extract_then_targets(source: str) -> list[str]:

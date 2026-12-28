@@ -168,9 +168,33 @@ EXT_MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["path"],
         },
     },
+    {
+        "name": "rg_datalog_scan",
+        "description": (
+            "Run zero-compile neuro-symbolic Datalog IR analysis (30 Horn-clause rules for "
+            "aliasing, inter-procedural taint, and missing-auth mutations) on a workspace."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Repository root path."},
+                "use_souffle": {"type": "string", "enum": ["auto", "python"], "default": "auto"},
+            },
+            "required": ["path"],
+        },
+    },
 ]
+
+
+def _mcp_datalog_scan(args: dict[str, Any], default_root: Path) -> dict[str, Any]:
+    import datalog_ir
+    root = _resolve_root(args, default_root)
+    mode = str(args.get("use_souffle") or "auto")
+    return datalog_ir.analyze_datalog_ir(root, use_souffle=mode)
+
 
 EXT_MCP_HANDLERS: dict[str, Callable[[dict[str, Any], Path], dict[str, Any]]] = {
     "rg_jit_context": _mcp_jit_context,
     "rg_contract_impact": _mcp_contract_impact,
+    "rg_datalog_scan": _mcp_datalog_scan,
 }

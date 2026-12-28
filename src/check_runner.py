@@ -42,6 +42,7 @@ def parse_check_args(args: Sequence[str]) -> tuple[argparse.Namespace | None, in
     parser.add_argument("--no-sca", action="store_true", help="Skip dependency vulnerability scan")
     parser.add_argument("--no-security", action="store_true", help="Skip Semgrep SAST pass")
     parser.add_argument("--no-ai-guard", action="store_true", help="Skip AI-guard, CI/CD & Dockerfile checks")
+    parser.add_argument("--deep", action="store_true", help="Enable zero-compile Datalog IR deep inter-procedural taint scan")
     parser.add_argument("--scan-history", action="store_true", help="Scan git commit history for leaked secrets")
     parser.add_argument("--record-history", action="store_true", help="Append metrics snapshot to .repo-guard/metrics-history.jsonl")
     parser.add_argument("--security-timeout", type=int, default=60, help="Semgrep timeout in seconds")
@@ -534,6 +535,10 @@ def assemble_check_context(
         "forensics": forensics, "findings": findings, "sca_vulns": sca_vulns, "cfg": cfg,
     }
     arch_health_summary, value_stream_summary = _run_enrichment_if_full(parsed, tpath, enrich_state)
+    if getattr(parsed, "deep", False):
+        import datalog_ir as _datalog_ir
+        dl_rep = _datalog_ir.analyze_datalog_ir(tpath)
+        findings.extend({**f, "_from": "datalog_ir"} for f in (dl_rep.get("findings") or ()))
     findings, baselined = _finalize_findings(tpath, parsed, findings)
 
     agg, mi_fail, tdr_fail = (

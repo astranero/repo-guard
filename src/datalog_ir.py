@@ -83,9 +83,8 @@ SOUFFLE_RULES_DL = """// repo-guard Neuro-Symbolic Souffle Datalog IR (30 Horn-c
 .decl vuln_taint(fn:symbol, var:symbol, kind:symbol, cwe:symbol, line:number)
 .decl route_missing_auth(fn:symbol, target:symbol, line:number)
 
-// Rules 1-6: Alias closure & directional copy/field propagation
+// Rules 1-6: Forward alias closure & directional copy/field propagation
 may_alias(f, a, b) :- alias_edge(f, a, b, _).
-may_alias(f, b, a) :- may_alias(f, a, b).
 may_alias(f, a, c) :- may_alias(f, a, b), may_alias(f, b, c).
 sanitized(f, dst, k) :- sanitizer_call(f, dst, k, _).
 
@@ -122,6 +121,7 @@ vuln_taint(f, v, k, cwe, line) :- sink_call(f, v, k, cwe, line), taint_flow(f, v
 .decl vuln_path(fn:symbol, var:symbol, line:number)
 .decl vuln_eval(fn:symbol, var:symbol, line:number)
 .decl vuln_deser(fn:symbol, var:symbol, line:number)
+.decl vuln_xxe(fn:symbol, var:symbol, line:number)
 vuln_sqli(f, v, l) :- vuln_taint(f, v, "sqli", _, l).
 vuln_cmdi(f, v, l) :- vuln_taint(f, v, "cmdi", _, l).
 vuln_xss(f, v, l) :- vuln_taint(f, v, "xss", _, l).
@@ -129,6 +129,7 @@ vuln_ssrf(f, v, l) :- vuln_taint(f, v, "ssrf", _, l).
 vuln_path(f, v, l) :- vuln_taint(f, v, "path", _, l).
 vuln_eval(f, v, l) :- vuln_taint(f, v, "eval", _, l).
 vuln_deser(f, v, l) :- vuln_taint(f, v, "deser", _, l).
+vuln_xxe(f, v, l) :- vuln_taint(f, v, "xxe", _, l).
 
 .output vuln_taint
 .output route_missing_auth
@@ -271,22 +272,47 @@ def _record_dead_guards(fn_id: str, fn_node: ast.AST, facts: DatalogFactBase) ->
         if isinstance(node, ast.If) and _is_const_false_test(node.test):
             facts.dead_guard.extend((fn_id, int(ln)) for stmt in node.body for sub in ast.walk(stmt) if (ln := getattr(sub, "lineno", 0)))
 
+def _walk_own_stmts(body: list[ast.stmt], fn_id: str, facts: DatalogFactBase) -> None:
+    """Walk statements belonging directly to `fn_id`, skipping nested classes/functions."""
+    for stmt in body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        _visit_py_stmt(fn_id, stmt, facts)
+        for attr in ("body", "orelse", "finalbody"):
+            sub = getattr(stmt, attr, None)
+            if isinstance(sub, list):
+                _walk_own_stmts(sub, fn_id, facts)
+        for handler in getattr(stmt, "handlers", ()) or ():
+            _walk_own_stmts(handler.body, fn_id, facts)
+
+
+def _index_py_scope(body: list[ast.stmt], rel: str, prefix: tuple[str, ...], in_class: bool, facts: DatalogFactBase) -> None:
+    for node in body:
+        if isinstance(node, ast.ClassDef):
+            _index_py_scope(node.body, rel, (*prefix, node.name), True, facts)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            qname = ".".join((*prefix, node.name))
+            fn_id = f"{rel}::{qname}"
+            facts.func_def.append((fn_id, rel, int(node.lineno), "python", int(_is_route_fn(node))))
+            facts.func_meta[fn_id] = (rel, int(node.lineno), "python")
+            facts.short_name_map.setdefault(node.name, []).append(fn_id)
+            if prefix:
+                facts.short_name_map.setdefault(qname, []).append(fn_id)
+            args = list(node.args.args)
+            if in_class and args and args[0].arg in ("self", "cls"):
+                args = args[1:]
+            facts.param_var.extend((fn_id, idx, arg.arg) for idx, arg in enumerate(args))
+            _record_dead_guards(fn_id, node, facts)
+            _walk_own_stmts(node.body, fn_id, facts)
+            _index_py_scope(node.body, rel, (*prefix, node.name), False, facts)
+
+
 def _extract_python_facts(rel: str, source: str, facts: DatalogFactBase) -> None:
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        fn_id = f"{rel}::{node.name}"
-        facts.func_def.append((fn_id, rel, int(node.lineno), "python", int(_is_route_fn(node))))
-        facts.func_meta[fn_id] = (rel, int(node.lineno), "python")
-        facts.short_name_map.setdefault(node.name, []).append(fn_id)
-        facts.param_var.extend((fn_id, idx, arg.arg) for idx, arg in enumerate(node.args.args))
-        _record_dead_guards(fn_id, node, facts)
-        for stmt in ast.walk(node):
-            _visit_py_stmt(fn_id, stmt, facts)
+    _index_py_scope(tree.body, rel, (), False, facts)
 
 def _visit_py_stmt(fn_id: str, stmt: ast.AST, facts: DatalogFactBase) -> None:
     if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
@@ -362,6 +388,11 @@ def _record_ts_line(fn_id: str, stripped: str, ln_no: int, facts: DatalogFactBas
         elif _IDENT_RE.match(rhs):
             facts.assign_flow.append((fn_id, dst, rhs, ln_no))
             facts.alias_edge.append((fn_id, dst, rhs, ln_no))
+        else:
+            for cm in _TS_CALL_RE.finditer(rhs):
+                leaf = cm.group(1).split(".")[-1]
+                facts.call_result.append((fn_id, leaf, dst, ln_no))
+                _record_ts_call(fn_id, cm.group(1), cm.group(2), ln_no, facts)
         return
     for cm in _TS_CALL_RE.finditer(stripped):
         _record_ts_call(fn_id, cm.group(1), cm.group(2), ln_no, facts)
@@ -422,8 +453,7 @@ def _resolve_callees(name: str, facts: DatalogFactBase) -> list[str]:
 
 def _build_alias_pairs(facts: DatalogFactBase) -> set[tuple[str, str, str]]:
     aliases = {(f, d, s) for f, d, s, _ in facts.assign_flow} | {(f, d, b) for f, d, b, _ in facts.field_flow}
-    for f, a, b, _ in facts.alias_edge:
-        aliases.update(((f, a, b), (f, b, a)))
+    aliases.update((f, a, b) for f, a, b, _ in facts.alias_edge)
     return aliases
 
 def _step_sanitized(facts: DatalogFactBase, sanitized: set[tuple[str, str, str]]) -> set[tuple[str, str, str]]:
@@ -487,70 +517,45 @@ def _taint_from_returns(
 
 
 def _step_taint_relations(
-    facts: DatalogFactBase,
-    taint: set[tuple[str, str, str]],
-    sanitized: set[tuple[str, str, str]],
-    aliases: set[tuple[str, str, str]],
-    param_map: dict[tuple[str, int], str],
+    facts: DatalogFactBase, taint: set[tuple[str, str, str]], sanitized: set[tuple[str, str, str]],
+    aliases: set[tuple[str, str, str]], param_map: dict[tuple[str, int], str],
 ) -> set[tuple[str, str, str]]:
-    via_alias = {
-        (f, dst, k) for f, dst, src in aliases for k in _ALL_KINDS
-        if (f, src, k) in taint and (f, dst, k) not in sanitized
-    }
+    via_alias = {(f, dst, k) for f, dst, src in aliases for k in _ALL_KINDS if (f, src, k) in taint and (f, dst, k) not in sanitized}
     return via_alias | _taint_from_calls(facts, taint, sanitized, param_map) | _taint_from_returns(facts, taint, sanitized)
 
-
 def _mk_finding(rule: str, cwe: str, loc: tuple[str, int], msg: str, rem: str, engine: str = "datalog_ir") -> dict[str, Any]:
-    return {
-        "severity": "high", "category": "security", "rule_id": rule, "cwe": cwe,
-        "file": loc[0], "line": loc[1], "message": msg, "remediation": rem, "engine": engine,
-    }
+    return {"severity": "high", "category": "security", "rule_id": rule, "cwe": cwe, "file": loc[0], "line": loc[1], "message": msg, "remediation": rem, "engine": engine}
 
-
-def _collect_taint_findings(
-    facts: DatalogFactBase, taint: set[tuple[str, str, str]], sanitized: set[tuple[str, str, str]], dead: set[tuple[str, int]],
-) -> list[dict[str, Any]]:
+def _collect_taint_findings(facts: DatalogFactBase, taint: set[tuple[str, str, str]], sanitized: set[tuple[str, str, str]], dead: set[tuple[str, int]]) -> list[dict[str, Any]]:
     findings, seen = [], set()
     for fn_id, var, kind, cwe, line in facts.sink_call:
-        if (fn_id, line) in dead or (fn_id, var, kind) not in taint or (fn_id, var, kind) in sanitized:
-            continue
+        if (fn_id, line) in dead or (fn_id, var, kind) not in taint or (fn_id, var, kind) in sanitized: continue
         rel = facts.func_meta.get(fn_id, (fn_id.split("::")[0], line, ""))[0]
-        if (rel, line, cwe) in seen:
-            continue
-        seen.add((rel, line, cwe))
-        meta = _SINK_META[kind]
+        if (rel, line, cwe) in seen: continue
+        seen.add((rel, line, cwe)); meta = _SINK_META[kind]
         findings.append(_mk_finding(f"repo-guard/datalog/{kind}", cwe, (rel, line), f"Datalog IR: {meta[1]} via `{var}` in `{fn_id.split('::')[-1]}`.", meta[2]))
     return findings
 
-
 def _collect_auth_findings(facts: DatalogFactBase, has_auth: set[str], dead: set[tuple[str, int]]) -> list[dict[str, Any]]:
-    route_fns = {fn_id for fn_id, _, _, _, is_r in facts.func_def if is_r == 1}
-    findings, seen = [], set()
+    route_fns, findings, seen = {fn_id for fn_id, _, _, _, is_r in facts.func_def if is_r == 1}, [], set()
     for fn_id, target, line in facts.state_mutation:
-        if fn_id not in route_fns or fn_id in has_auth or (fn_id, line) in dead:
-            continue
+        if fn_id not in route_fns or fn_id in has_auth or (fn_id, line) in dead: continue
         rel = facts.func_meta.get(fn_id, (fn_id.split("::")[0], line, ""))[0]
-        if (rel, line) in seen:
-            continue
+        if (rel, line) in seen: continue
         seen.add((rel, line))
         findings.append(_mk_finding("repo-guard/datalog/missing-auth-mutation", "CWE-862", (rel, line), f"Datalog IR: Route `{fn_id.split('::')[-1]}` mutates state via `{target}` without an auth check.", "Enforce an authorization/session guard before mutating persistent state."))
     return findings
 
-
 def _solve_python_fixpoint(facts: DatalogFactBase) -> list[dict[str, Any]]:
-    taint, sanitized, has_auth = _propagate_fixpoint(facts)
-    dead = set(facts.dead_guard)
+    taint, sanitized, has_auth = _propagate_fixpoint(facts); dead = set(facts.dead_guard)
     return _collect_taint_findings(facts, taint, sanitized, dead) + _collect_auth_findings(facts, has_auth, dead)
-
 
 def _run_souffle_binary(souffle_bin: str, facts: DatalogFactBase) -> list[dict[str, Any]] | None:
     with tempfile.TemporaryDirectory(prefix="rg-souffle-") as tmp:
-        fdir, odir = Path(tmp) / "facts", Path(tmp) / "out"
-        odir.mkdir()
+        fdir, odir = Path(tmp) / "facts", Path(tmp) / "out"; odir.mkdir()
         exp = export_souffle_program(facts, fdir)
         proc = subprocess.run([souffle_bin, "-F", str(fdir), "-D", str(odir), exp["program_path"]], capture_output=True, text=True, timeout=30, check=False)
         return _parse_souffle_outputs(odir, facts) if proc.returncode == 0 else None
-
 
 def _parse_souffle_outputs(odir: Path, facts: DatalogFactBase) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
@@ -558,8 +563,7 @@ def _parse_souffle_outputs(odir: Path, facts: DatalogFactBase) -> list[dict[str,
         for ln in vt.read_text(encoding="utf-8").splitlines():
             p = ln.split("\t")
             if len(p) >= 5:
-                rel = facts.func_meta.get(p[0], (p[0].split("::")[0], int(p[4]), ""))[0]
-                meta = _SINK_META.get(p[2], (p[3], "Tainted sink", "Sanitize untrusted input."))
+                rel, meta = facts.func_meta.get(p[0], (p[0].split("::")[0], int(p[4]), ""))[0], _SINK_META.get(p[2], (p[3], "Tainted sink", "Sanitize untrusted input."))
                 findings.append(_mk_finding(f"repo-guard/datalog/{p[2]}", p[3], (rel, int(p[4])), f"Souffle IR: {meta[1]} via `{p[1]}` in `{p[0].split('::')[-1]}`.", meta[2], "souffle"))
     if (ma := odir / "route_missing_auth.csv").is_file():
         for ln in ma.read_text(encoding="utf-8").splitlines():
@@ -569,24 +573,15 @@ def _parse_souffle_outputs(odir: Path, facts: DatalogFactBase) -> list[dict[str,
                 findings.append(_mk_finding("repo-guard/datalog/missing-auth-mutation", "CWE-862", (rel, int(p[2])), f"Souffle IR: Route `{p[0].split('::')[-1]}` mutates state via `{p[1]}` without auth.", "Enforce an authorization/session guard before mutating persistent state.", "souffle"))
     return findings
 
-
 def analyze_datalog_ir(root: Path | str, *, use_souffle: str = "auto") -> dict[str, Any]:
     """Run zero-compile Datalog IR analysis using native `souffle` when present or Python fixpoint."""
     facts = extract_datalog_facts(root)
     souffle_bin = shutil.which("souffle") if use_souffle != "python" else None
-    solver = "python_fixpoint"
-    findings: list[dict[str, Any]] | None = None
-    if souffle_bin:
-        findings = _run_souffle_binary(souffle_bin, facts)
-        if findings is not None:
-            solver = "souffle"
-    if findings is None:
-        findings = _solve_python_fixpoint(facts)
+    findings = _run_souffle_binary(souffle_bin, facts) if souffle_bin else None
+    solver = "souffle" if findings is not None else "python_fixpoint"
+    if findings is None: findings = _solve_python_fixpoint(facts)
     return {
-        "solver": solver,
-        "souffle_available": bool(shutil.which("souffle")),
-        "rule_count": RULE_COUNT,
-        "functions_indexed": len(facts.func_def),
-        "facts_extracted": len(facts.assign_flow) + len(facts.taint_source) + len(facts.sink_call) + len(facts.call_edge),
+        "solver": solver, "souffle_available": bool(shutil.which("souffle")), "rule_count": RULE_COUNT,
+        "functions_indexed": len(facts.func_def), "facts_extracted": len(facts.assign_flow) + len(facts.taint_source) + len(facts.sink_call) + len(facts.call_edge),
         "findings": findings,
     }

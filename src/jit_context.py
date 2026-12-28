@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import hashlib
 import math
 import re
 import sqlite3
@@ -260,8 +261,14 @@ def _parse_git_episodes(root: Path, max_commits: int = 300) -> list[tuple[str, s
     return episodes
 
 
+def _repomem_db_path(root: Path) -> Path:
+    import security_feeds
+    repo_hash = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:16]
+    return security_feeds.cache_root() / "repomem" / f"{repo_hash}.sqlite"
+
+
 def _ensure_repomem_db(root: Path, head_sha: str, max_commits: int = 300) -> Path:
-    db_path = root / ".repo-guard" / "repomem.sqlite"
+    db_path = _repomem_db_path(root)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
