@@ -75,6 +75,7 @@ py-modules = [
     "iac_scanner",
     "lsp_server",
     "mcp_guard",
+    "mcp_proxy_cli",
     "mcp_trust",
     "metrics",
     "nist_ssdf_map",

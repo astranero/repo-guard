@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""mcp_proxy_cli — Live Inline MCP Security Proxy (`repo-guard mcp-proxy`).
+
+Wraps any upstream MCP stdio server command with `McpProvenanceProxy`:
+  - Verifies live `tools/list` SHA-256 pins against `.repo-guard/mcp-lock.json`
+  - Resets verified tools immediately on `notifications/tools/list_changed`
+  - Blocks poisoned tool schemas, undisclosed tools, and tainted-to-privileged calls
+  - Synchronizes untrusted-input taint labels into the shared Session IFC SQLite DB
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import select
+import sqlite3
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import mcp_trust
+
+SECURITY_DENY_CODE = -32003
+_IFC_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    workspace_hash TEXT NOT NULL,
+    has_private_data INTEGER NOT NULL DEFAULT 0,
+    has_untrusted_input INTEGER NOT NULL DEFAULT 0,
+    has_external_egress INTEGER NOT NULL DEFAULT 0,
+    private_sources TEXT NOT NULL DEFAULT '[]',
+    untrusted_sources TEXT NOT NULL DEFAULT '[]',
+    egress_events TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _workspace_hash(root: Path) -> str:
+    return hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:16]
+
+
+def _record_ifc_untrusted(db_path: Path | None, session_id: str, root: Path, sources: list[str]) -> None:
+    """Persist untrusted-input taint leg into the shared Session IFC SQLite database."""
+    if db_path is None or not session_id:
+        return
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    ws_hash, now = _workspace_hash(root), _utc_now()
+    with sqlite3.connect(str(db_path), timeout=2.0) as conn:
+        conn.executescript(_IFC_SCHEMA_SQL)
+        row = conn.execute(
+            "SELECT untrusted_sources FROM sessions WHERE session_id = ?", (session_id,),
+        ).fetchone()
+        existing = json.loads(row[0]) if row and row[0] else []
+        merged = sorted(set(existing) | set(sources))
+        if row is None:
+            conn.execute(
+                "INSERT INTO sessions (session_id, workspace_hash, has_untrusted_input, untrusted_sources, updated_at) "
+                "VALUES (?, ?, 1, ?, ?)",
+                (session_id, ws_hash, json.dumps(merged), now),
+            )
+        else:
+            conn.execute(
+                "UPDATE sessions SET has_untrusted_input = 1, untrusted_sources = ?, updated_at = ? "
+                "WHERE session_id = ?",
+                (json.dumps(merged), now, session_id),
+            )
+
+
+def _jsonrpc_deny(req_id: Any, reason: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": SECURITY_DENY_CODE, "message": reason}}
+
+
+def _emit_stdout(obj: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+class _ByteLineReader:
+    """Non-buffering POSIX-select-safe line reader for subprocess stdout pipes."""
+
+    def __init__(self, pipe: Any) -> None:
+        self._pipe = pipe
+        self._buf = bytearray()
+
+    def readline(self, deadline: float) -> str | None:
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._buf[: nl + 1])
+                del self._buf[: nl + 1]
+                return line.decode("utf-8", errors="replace")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            if os.name == "posix":
+                ready, _, _ = select.select([self._pipe], [], [], remaining)
+                if not ready:
+                    return None
+            chunk = os.read(self._pipe.fileno(), 4096)
+            if not chunk:
+                if self._buf:
+                    rest = bytes(self._buf)
+                    self._buf.clear()
+                    return rest.decode("utf-8", errors="replace")
+                return None
+            self._buf.extend(chunk)
+
+
+@dataclass(frozen=True)
+class ProxyConfig:
+    """Runtime options for one inline stdio MCP proxy session."""
+
+    root: Path
+    server_id: str
+    strict_pinning: bool = True
+    ifc_db: Path | None = None
+    session_id: str = ""
+    timeout: float = 15.0
+
+
+def _parse_json_dict(raw: str) -> dict[str, Any] | None:
+    line = raw.strip()
+    if not line:
+        return None
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return msg if isinstance(msg, dict) else None
+
+
+def _dispatch_server_msg(
+    msg: dict[str, Any],
+    proxy: mcp_trust.McpProvenanceProxy,
+    cfg: ProxyConfig,
+) -> None:
+    decision = proxy.handle_server_message(msg)
+    if decision["tainted"]:
+        _record_ifc_untrusted(cfg.ifc_db, cfg.session_id, cfg.root, proxy.taint_sources)
+    if decision["allowed"] and decision["message"] is not None:
+        _emit_stdout(decision["message"])
+    elif msg.get("id") is not None:
+        _emit_stdout(_jsonrpc_deny(msg.get("id"), decision["blocked_reason"]))
+
+
+def _drain_until_response(
+    reader: _ByteLineReader,
+    proxy: mcp_trust.McpProvenanceProxy,
+    expected_id: Any,
+    cfg: ProxyConfig,
+) -> None:
+    """Read upstream stdout notifications/responses until `expected_id` arrives."""
+    deadline = time.monotonic() + cfg.timeout
+    while True:
+        raw = reader.readline(deadline)
+        if raw is None:
+            _emit_stdout(_jsonrpc_deny(expected_id, "Upstream MCP server timed out or closed stdout"))
+            return
+        msg = _parse_json_dict(raw)
+        if msg is None:
+            continue
+        _dispatch_server_msg(msg, proxy, cfg)
+        if msg.get("id") == expected_id:
+            return
+
+
+def _forward_client_message(
+    msg: dict[str, Any],
+    proc: subprocess.Popen[bytes],
+    reader: _ByteLineReader,
+    proxy: mcp_trust.McpProvenanceProxy,
+    cfg: ProxyConfig,
+) -> None:
+    decision = proxy.handle_client_request(msg)
+    req_id = msg.get("id")
+    if not decision["allowed"] or decision["message"] is None:
+        if req_id is not None:
+            _emit_stdout(_jsonrpc_deny(req_id, decision["blocked_reason"]))
+        return
+    if proc.stdin is None:
+        return
+    proc.stdin.write((json.dumps(decision["message"]) + "\n").encode("utf-8"))
+    proc.stdin.flush()
+    if req_id is not None:
+        _drain_until_response(reader, proxy, req_id, cfg)
+
+
+def run_mcp_proxy(upstream_cmd: list[str], cfg: ProxyConfig) -> int:
+    """Run the inline stdio MCP security proxy wrapping `upstream_cmd`."""
+    if not upstream_cmd:
+        sys.stderr.write("Error: missing upstream MCP server command after `--`\n")
+        return 2
+    proxy = mcp_trust.McpProvenanceProxy(cfg.root, cfg.server_id, strict_pinning=cfg.strict_pinning)
+    proc = subprocess.Popen(
+        upstream_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, bufsize=0,
+    )
+    reader = _ByteLineReader(proc.stdout)
+    try:
+        while raw := sys.stdin.readline():
+            msg = _parse_json_dict(raw)
+            if msg is not None:
+                _forward_client_message(msg, proc, reader, proxy, cfg)
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()
+        proc.terminate()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=1.0)
+    return 0
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="repo-guard mcp-proxy", description="Inline MCP JSON-RPC 2.0 security proxy.")
+    p.add_argument("--server-id", required=True, help="Logical server ID matching `.repo-guard/mcp-lock.json`")
+    p.add_argument("--root", type=Path, default=Path("."), help="Workspace root containing MCP lockfile")
+    p.add_argument("--ifc-db", type=Path, default=None, help="Optional shared Session IFC SQLite DB path")
+    p.add_argument("--session-id", default="", help="Session ID for shared IFC taint tracking")
+    p.add_argument("--allow-unpinned", action="store_true", help="Allow servers without lockfile pins (still blocks poisoning/taint)")
+    p.add_argument("--timeout", type=float, default=15.0, help="Per-request upstream timeout in seconds")
+    p.add_argument("upstream", nargs=argparse.REMAINDER, help="Upstream MCP server command after `--`")
+    return p
+
+
+def cmd_mcp_proxy(argv: list[str] | None = None) -> int:
+    """CLI handler for `repo-guard mcp-proxy`."""
+    args = _build_parser().parse_args(argv)
+    cmd = list(args.upstream or [])
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    ifc_env = os.environ.get("AGENT_OS_IFC_DB", "").strip()
+    sess_env = os.environ.get("AGENT_OS_AIRLOCK_SESSION", "").strip()
+    ifc_db = args.ifc_db or (Path(ifc_env) if ifc_env else None)
+    session_id = args.session_id or sess_env
+    return run_mcp_proxy(
+        cmd,
+        ProxyConfig(
+            root=args.root.resolve(),
+            server_id=args.server_id,
+            strict_pinning=not args.allow_unpinned,
+            ifc_db=ifc_db,
+            session_id=session_id,
+            timeout=args.timeout,
+        ),
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(cmd_mcp_proxy())

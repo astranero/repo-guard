@@ -41,3 +41,12 @@ PYTHONDONTWRITEBYTECODE=1 repo-guard bench --suite synthetic --json
 | `agent-os hook pre-tool` | `60.9 ms / 69.4 ms` | **`32.3 ms / 37.3 ms`** | **No** (0 imports) |
 | `venv -m agent_os.hook_runtime` | `31.2 ms / 32.2 ms` | **`31.2 ms / 32.6 ms`** | **No** (0 imports) |
 | Installed plugin `run_hook.py` | `124.0 ms / 186.6 ms` | **`70.8 ms / 93.0 ms`** (single-hop `os.execv`) | **No** (0 imports) |
+
+### 3. Phase 2 Containment, Live MCP Proxy & Session IFC Red-Team Results (2026-12-28)
+
+| Metric / Red-Team Suite | Target | Measured Result |
+|---|---:|---:|
+| Live macOS Seatbelt host-escape suite (`$IFS`, `{cat,...}`, `printf`, `base64 \| sh`, Python open, env dump, outside writes) | `0%` secret leak | **`0%` (0 / 9 leaked)** |
+| Live inline `repo-guard mcp-proxy` rug-pull (`list_changed`) & forged `_meta.hitl_approved` interception | `100%` | **`100%` (code `-32003`)** |
+| Localhost 256-bit Credential Broker exfiltration block & echo scrubbing | `100%` | **`100%` (`401` / `403` / `[REDACTED]`)** |
+| Deterministic APPA Prospective Rule-of-Two IFC Gate (200 evaluations) | `p50 < 2ms`, `p95 < 15ms` | **`p50 = 0.52 ms`, `p95 = 0.68 ms`** |

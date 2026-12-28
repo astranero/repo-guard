@@ -282,6 +282,7 @@ _V4_HANDLERS = {
     "malware": _cmd_malware,
     "verify-secrets": _cmd_verify_secrets,
     "value-stream": _cmd_value_stream,
+    "mcp-proxy": lambda a: __import__("mcp_proxy_cli").cmd_mcp_proxy(a),
     "update": lambda a: __import__("security_updater").cmd_update(a),
     "install-plugin": lambda a: __import__("plugin_installer").cmd_install_plugin(a),
 }

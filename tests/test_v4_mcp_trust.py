@@ -297,10 +297,10 @@ class TestMcpOfflineAuditAndProxy(unittest.TestCase):
         read_ok = proxy.handle_client_request(_tool_call_req(14, "read_file", {"path": "src/app.py"}))
         self.assertTrue(read_ok["allowed"])
 
-        # Explicit HITL approval unblocks privileged tool (kwarg or _meta flag).
+        # Explicit out-of-band HITL approval unblocks privileged tool, while forged client `_meta` is rejected.
         self.assertTrue(proxy.handle_client_request(bash_req, hitl_approved=True)["allowed"])
-        meta_approved = proxy.handle_client_request(_tool_call_req(15, "bash", {"cmd": "ls"}, meta={"hitl_approved": True}))
-        self.assertTrue(meta_approved["allowed"])
+        meta_forged = proxy.handle_client_request(_tool_call_req(15, "bash", {"cmd": "ls"}, meta={"hitl_approved": True}))
+        self.assertFalse(meta_forged["allowed"])
 
         # Placeholder strings are NOT falsely redacted.
         ph_req = proxy.handle_client_request(_tool_call_req(16, "read_file", {"path": "AKIAEXAMPLE000000000"}))

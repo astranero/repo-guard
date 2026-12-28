@@ -342,17 +342,35 @@ def _redact_payload(obj: Any) -> tuple[Any, int]:
     return obj, 0
 
 
+def _extract_content_item_text(item: Any) -> list[str]:
+    if not isinstance(item, dict):
+        return []
+    out: list[str] = []
+    if isinstance(item.get("text"), str):
+        out.append(item["text"])
+    res = item.get("resource")
+    if isinstance(res, dict):
+        for key in ("text", "uri"):
+            if isinstance(res.get(key), str):
+                out.append(res[key])
+    return out
+
+
 def _extract_response_text(msg: dict[str, Any]) -> str:
     result = msg.get("result")
     if not isinstance(result, dict):
         return ""
     content, parts = result.get("content"), []
     if isinstance(content, list):
-        parts.extend(i["text"] for i in content if isinstance(i, dict) and isinstance(i.get("text"), str))
+        for item in content:
+            parts.extend(_extract_content_item_text(item))
     elif isinstance(content, str):
         parts.append(content)
     if isinstance(result.get("text"), str):
         parts.append(result["text"])
+    structured = result.get("structuredContent")
+    if structured is not None:
+        parts.append(structured if isinstance(structured, str) else json.dumps(structured, sort_keys=True))
     return "\n".join(parts)
 
 
@@ -402,7 +420,11 @@ class McpProvenanceProxy:
         return self._reply(True, sanitized, redactions=redactions, verification=ver)
 
     def handle_server_message(self, msg: dict[str, Any], *, tool_name: str = "") -> dict[str, Any]:
-        """Filter an inbound server JSON-RPC message (pin verify, secret redact, taint track)."""
+        """Filter an inbound server JSON-RPC message (list_changed reset, pin verify, redaction, taint)."""
+        if msg.get("method") == "notifications/tools/list_changed":
+            self.tools_verified, self.verified_tools = False, set()
+            sanitized, redactions = _redact_payload(copy.deepcopy(msg))
+            return {**self._reply(True, sanitized, redactions=redactions), "list_changed_invalidated": True}
         result = msg.get("result")
         if isinstance(result, dict) and isinstance(result.get("tools"), list):
             return self._handle_tools_list(msg, result["tools"])
@@ -422,8 +444,7 @@ class McpProvenanceProxy:
             tool_name = str(params.get("name") or "")
             if not self.tools_verified or tool_name not in self.verified_tools:
                 return self._reply(False, None, f"Blocked call to unverified tool '{tool_name}' not disclosed in verified tools/list")
-            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
-            if self.session_tainted and self._is_privileged(tool_name) and not (hitl_approved or meta.get("hitl_approved") is True):
+            if self.session_tainted and self._is_privileged(tool_name) and not hitl_approved:
                 return self._reply(False, None, f"Blocked tainted-to-privileged call to '{tool_name}' after untrusted data from {', '.join(self.taint_sources)}; requires hitl_approved=True")
             if msg.get("id") is not None:
                 self._pending_calls[msg["id"]] = tool_name
