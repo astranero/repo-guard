@@ -68,11 +68,11 @@ def _vex_disposition(vuln: dict[str, Any]) -> tuple[str, str, str, str]:
     name, ver = _first(vuln, ("name",), "component"), _first(vuln, ("version",), "0")
     if status == "fixed":
         return "fixed", "", "", ""
-    if status in ("not_affected", "known_not_affected") or verdict == reachability_verdicts.VERDICT_UNREACHABLE:
-        return _not_affected_tuple(vuln, name, ver)
     if status in ("affected", "known_affected") or verdict == reachability_verdicts.VERDICT_REACHABLE:
         fix = str(vuln.get("fixed_version", ""))
         return "affected", "", "", _first(vuln, ("action_statement",), f"Upgrade {name} to {fix} or later." if fix else f"Mitigate vulnerability in {name}@{ver}.")
+    if status in ("not_affected", "known_not_affected") or verdict == reachability_verdicts.VERDICT_UNREACHABLE:
+        return _not_affected_tuple(vuln, name, ver)
     return "under_investigation", "", "", ""
 def _primary_vid(vuln: dict[str, Any]) -> tuple[str, list[str]]:
     explicit = _first(vuln, ("id", "cve"))
@@ -291,13 +291,15 @@ def _try_sigstore(bundle_dict: dict[str, Any], identity: str, issuer: str, *, re
     if not (identity and issuer):
         return _SigstoreCheck(False, "missing_sigstore_identity_or_issuer_policy: cert_identity and cert_oidc_issuer are required when require_crypto=True.")
     try:
+        from sigstore.errors import Error as _SigstoreError  # type: ignore[import-not-found]
         from sigstore.models import Bundle  # type: ignore[import-not-found]
         from sigstore.verify import Verifier, policy  # type: ignore[import-not-found]
-        Verifier.production().verify_dsse(Bundle.from_json(json.dumps(bundle_dict)), policy.Identity(identity=identity, issuer=issuer))
-        return _SigstoreCheck(True, "Cryptographic ECDSA/Fulcio/Rekor verification succeeded via sigstore.")
     except ImportError:
         return _SigstoreCheck(False, f"sigstore not installed{' (cosign binary present)' if shutil.which('cosign') else ''}; ran offline SLSA/in-toto policy verification only.")
-    except (ValueError, RuntimeError, TypeError, AttributeError) as exc:
+    try:
+        Verifier.production().verify_dsse(Bundle.from_json(json.dumps(bundle_dict)), policy.Identity(identity=identity, issuer=issuer))
+        return _SigstoreCheck(True, "Cryptographic ECDSA/Fulcio/Rekor verification succeeded via sigstore.")
+    except (_SigstoreError, OSError, ValueError, RuntimeError, TypeError, AttributeError) as exc:
         return _SigstoreCheck(False, f"sigstore cryptographic verification failed: {exc}")
 def _parse_bundle_envelope(doc: dict[str, Any]) -> tuple[dict[str, Any], bool, list[str]]:
     env = doc.get("dsseEnvelope") or {}

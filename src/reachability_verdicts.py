@@ -60,6 +60,9 @@ def _unknown_blocker_reason(entry: dict[str, Any]) -> str | None:
     tier = str(entry.get("tier") or "")
     checks = (
         (entry.get("source_files_seen") == 0, "no_supported_source_files_scanned"),
+        (entry.get("ecosystem_supported") is False, "unsupported_ecosystem"),
+        (entry.get("dag_incomplete") is True, "incomplete_or_flat_dependency_graph"),
+        (bool(entry.get("target_uninspected")), "target_package_source_uninspected"),
         (bool(entry.get("dynamic_blockers")) or int(entry.get("dynamic_blocker_count") or 0) > 0, "dynamic_dispatch_blocker"),
         (tier in _DYNAMIC_TIERS or bool(entry.get("uninspected_packages")), "dynamic_or_uninspected_package"),
         (entry.get("has_symbols") is False and bool(entry.get("candidate_packages")), "missing_vulnerable_symbols_in_prod_subgraph"),

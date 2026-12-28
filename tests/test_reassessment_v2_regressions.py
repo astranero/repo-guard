@@ -157,6 +157,63 @@ class TestReassessmentV2Regressions(unittest.TestCase):
         self.assertEqual(dx["oppositional_pairs"][0]["velocity_signal"]["commits_analyzed"], 2)
         self.assertEqual(dx["oppositional_pairs"][1]["oppositional_counterweight"]["oversized_gt400_pct"], 50.0)
 
+    def test_p06_fail_closed_reachability_vex_sigstore_and_autofix_sandbox(self) -> None:
+        import os
+        from unittest import mock
+        import autofix_codemods
+        import autofix_proofs
+        import compliance_v4
+        import transitive_reachability as tr
+
+        # 1. Flat requirements.txt (zero DAG edges) & unsupported ecosystem MUST fail closed to unknown
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "requirements.txt").write_text("requests==2.32.3\nurllib3==2.0.0\n", encoding="utf-8")
+            (root / "app.py").write_text("import requests\nrequests.get('https://example.com', timeout=5)\n", encoding="utf-8")
+            res = tr.analyze_transitive_reachability(
+                root,
+                [
+                    {"package": "urllib3", "id": "CVE-2026-0001", "ecosystem": "PyPI", "symbols": ["urlopen"]},
+                    {"package": "gin", "id": "CVE-2026-0002", "ecosystem": "Go", "symbols": ["Run"]},
+                ],
+            )
+            by_pkg = {r["package"]: r for r in res["results"]}
+            self.assertEqual(by_pkg["urllib3"]["verdict"], "unknown")
+            self.assertFalse(by_pkg["urllib3"]["auto_vex_not_affected"])
+            self.assertEqual(by_pkg["gin"]["verdict"], "unknown")
+            self.assertFalse(by_pkg["gin"]["auto_vex_not_affected"])
+
+            # 2. VEX disposition evaluates VERDICT_REACHABLE before explicit_attestation
+            status, _, _, _ = compliance_v4._vex_disposition({
+                "name": "liba", "version": "1.0.0", "status": "not_affected",
+                "explicit_attestation": True, "transitive_reachable": True,
+            })
+            self.assertEqual(status, "affected")
+
+            # 3. Autofix reproducer strips host secrets from subprocess env
+            (root / "calc.py").write_text("def val():\n    return 1\n", encoding="utf-8")
+            repro = "import os\nassert 'AWS_SECRET_ACCESS_KEY' not in os.environ\nimport calc\nassert calc.val() == 2\n"
+            with mock.patch.dict(os.environ, {"AWS_SECRET_ACCESS_KEY": "secret-val-do-not-leak"}, clear=False):
+                proof = autofix_proofs.verify_reproducer_proof(
+                    root, "calc.py", "def val():\n    return 1\n", "def val():\n    return 2\n", repro,
+                )
+            self.assertTrue(proof["passed"], proof)
+
+            # 4. Purity check blocks aliasing, subscript calls, and dunders
+            self.assertFalse(autofix_proofs.classify_function_purity("def f(x):\n    fn = open\n    return fn(x)\n", "f")["pure"])
+            self.assertFalse(autofix_proofs.classify_function_purity("def f(x):\n    return __builtins__['open'](x)\n", "f")["pure"])
+            self.assertFalse(autofix_proofs.classify_function_purity("def f(x):\n    return x.__class__.__subclasses__()\n", "f")["pure"])
+
+            # 5. AST requests timeout codemod handles nested calls cleanly without SyntaxError
+            src = "import requests\nresp = requests.get(build_url(a, b))\n"
+            net_file = root / "net.py"
+            net_file.write_text(src, encoding="utf-8")
+            prop = autofix_codemods.compute_codemod_preview(
+                root, net_file, "net.py", {"file": "net.py", "line": 2, "message": "Missing timeout"}, lambda s: "sha",
+            )
+            self.assertTrue(prop["available"], prop)
+            self.assertIn("requests.get(build_url(a, b), timeout=30)", prop["new_text"])
+
 
 if __name__ == "__main__":
     unittest.main()

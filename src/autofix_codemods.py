@@ -9,6 +9,7 @@ Three-Proof Review Gate and supports automatic revert on test failure.
 """
 from __future__ import annotations
 
+import ast
 import difflib
 import re
 import shutil
@@ -92,13 +93,6 @@ _LINE_CODEMODS: tuple[tuple[str, re.Pattern[str], str, str, tuple[str, ...] | No
         re.compile(r"""(['"]verify_signature['"]\s*:\s*)False\b"""),
         r"\1True",
         "Restores cryptographic JWT signature verification (CWE-347).",
-        (".py",),
-    ),
-    (
-        "Replace requests call missing timeout= with timeout=30",
-        re.compile(r"(\brequests\.(?:get|post|put|delete|patch|head)\s*\([^)\n]*?)(?<!timeout=\d)\s*\)"),
-        r"\1, timeout=30)",
-        "Adds explicit HTTP timeout to prevent indefinite socket hangs (CWE-400).",
         (".py",),
     ),
     (
@@ -241,21 +235,73 @@ def _try_dockerfile_user_codemod(
     return updated, "Add non-root USER nonroot directive", "Ensures container drops root privileges by default."
 
 
+_REQUESTS_HTTP_METHODS = frozenset({"get", "post", "put", "delete", "patch", "head", "request"})
+
+
+def _find_requests_call_without_timeout(tree: ast.AST, target_lines: set[int]) -> ast.Call | None:
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or node.lineno not in target_lines:
+            continue
+        if not (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)):
+            continue
+        if node.func.value.id == "requests" and node.func.attr in _REQUESTS_HTTP_METHODS:
+            if not any(kw.arg == "timeout" for kw in node.keywords):
+                return node
+    return None
+
+
+def _splice_timeout_arg(lines: list[str], call: ast.Call) -> list[str] | None:
+    if call.end_lineno is None or call.end_col_offset is None:
+        return None
+    end_idx, close_col = call.end_lineno - 1, call.end_col_offset - 1
+    end_line = lines[end_idx]
+    if not (0 <= close_col < len(end_line)) or end_line[close_col] != ")":
+        return None
+    has_args = bool(call.args or call.keywords)
+    sep = "" if (not has_args or end_line[:close_col].rstrip().endswith(",")) else ", "
+    updated = list(lines)
+    updated[end_idx] = end_line[:close_col] + f"{sep}timeout=30" + end_line[close_col:]
+    try:
+        ast.parse("".join(updated))
+    except SyntaxError:
+        return None
+    return updated
+
+
+def _try_requests_timeout_codemod(
+    rel_file: str, lines: list[str], search_indices: list[int],
+) -> tuple[list[str], str, str] | None:
+    """AST-based `timeout=30` insertion for `requests.<method>(...)` safe on nested calls."""
+    if not rel_file.endswith(".py"):
+        return None
+    try:
+        tree = ast.parse("".join(lines))
+    except SyntaxError:
+        return None
+    call = _find_requests_call_without_timeout(tree, {i + 1 for i in search_indices})
+    updated = _splice_timeout_arg(lines, call) if call is not None else None
+    if updated is None:
+        return None
+    return updated, "Replace requests call missing timeout= with timeout=30", "Adds explicit HTTP timeout via AST call boundary (CWE-400)."
+
+
 def _try_special_codemods(
     rel_file: str,
     lines: list[str],
     search_indices: list[int],
     finding: dict[str, Any],
 ) -> tuple[list[str], str, str] | None:
-    """Handle structural codemods (unused import removal, GH Action SHA pin, Dockerfile USER)."""
+    """Handle structural codemods (unused import removal, requests timeout, GH Action SHA pin, Dockerfile USER)."""
     msg = str(finding.get("message") or "")
-    res = _try_unused_import_codemod(rel_file, lines, search_indices, msg)
-    if res is not None:
-        return res
-    res = _try_gh_action_pin_codemod(rel_file, lines, search_indices)
-    if res is not None:
-        return res
-    return _try_dockerfile_user_codemod(rel_file, lines, msg)
+    for candidate in (
+        _try_unused_import_codemod(rel_file, lines, search_indices, msg),
+        _try_requests_timeout_codemod(rel_file, lines, search_indices),
+        _try_gh_action_pin_codemod(rel_file, lines, search_indices),
+        _try_dockerfile_user_codemod(rel_file, lines, msg),
+    ):
+        if candidate is not None:
+            return candidate
+    return None
 
 
 def _try_dependency_bump(

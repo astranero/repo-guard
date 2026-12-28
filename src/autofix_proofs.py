@@ -58,7 +58,10 @@ def _target_mutates_external(targets: list[ast.AST]) -> bool:
     return any(isinstance(t, (ast.Attribute, ast.Subscript)) for t in targets)
 
 
-def _call_side_effect(node: ast.AST) -> str | None:
+_SAFE_REPRODUCER_ENV_KEYS: tuple[str, ...] = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR")
+
+
+def _non_call_side_effect(node: ast.AST) -> str | None:
     if isinstance(node, (ast.Global, ast.Nonlocal, ast.Import, ast.ImportFrom)):
         return f"scope_or_import:{type(node).__name__.lower()}"
     if isinstance(node, ast.Assign) and _target_mutates_external(node.targets):
@@ -67,13 +70,28 @@ def _call_side_effect(node: ast.AST) -> str | None:
         return "external_mutation:aug_or_ann_assign"
     if isinstance(node, ast.Delete) and _target_mutates_external(node.targets):
         return "external_mutation:delete"
+    return None
+
+
+def _ref_side_effect(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        if node.id in _IMPURE_CALL_PREFIXES or (node.id.startswith("__") and node.id.endswith("__")):
+            return f"impure_reference:{node.id}"
+    if isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
+        return f"dunder_attr:{node.attr}"
+    return None
+
+
+def _call_side_effect(node: ast.AST) -> str | None:
+    if hit := (_non_call_side_effect(node) or _ref_side_effect(node)):
+        return hit
     if not isinstance(node, ast.Call):
         return None
+    if isinstance(node.func, ast.Subscript):
+        return "dynamic_subscript_call"
     dotted = ast.unparse(node.func)
     root_sym, leaf_sym = dotted.split(".", 1)[0], dotted.rsplit(".", 1)[-1]
-    if root_sym in _IMPURE_CALL_PREFIXES or leaf_sym in _IMPURE_METHODS:
-        return f"io_or_reflection:{dotted or leaf_sym}"
-    return None
+    return f"io_or_reflection:{dotted or leaf_sym}" if (root_sym in _IMPURE_CALL_PREFIXES or leaf_sym in _IMPURE_METHODS) else None
 
 
 def classify_function_purity(source: str, func_name: str) -> dict[str, Any]:
@@ -119,9 +137,11 @@ def _run_reproducer_once(src_root: Path, rel_file: str, file_text: str, reproduc
         target.write_text(file_text, encoding="utf-8")
         script_path = shadow / "_rg_reproducer_check.py"
         script_path.write_text(reproducer_code, encoding="utf-8")
-        env = dict(os.environ)
+        env = {k: os.environ[k] for k in _SAFE_REPRODUCER_ENV_KEYS if k in os.environ}
+        env["HOME"] = str(tmp)
+        env["TMPDIR"] = str(tmp)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env["PYTHONPATH"] = str(shadow) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env["PYTHONPATH"] = str(shadow)
         try:
             proc = subprocess.run(
                 [sys.executable, str(script_path)],

@@ -18,7 +18,16 @@ _BLOCKED_VEX_TIERS = frozenset({TIER_3_TRANSITIVE, TIER_3_DYNAMIC, TIER_4_NATIVE
 _EXCLUDE_DIRS = frozenset({".git", "__pycache__", ".venv", "venv", "env", "node_modules", "dist", "build", ".eggs", "site-packages", ".tox", "target", "vendor"})
 _TEST_DIRS = frozenset({"tests", "test", "__tests__", "spec", "specs", "benchmark", "bench"})
 _JS_EXTS = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"})
-_PY_IMPORT_TO_DIST = {"pil": "pillow", "yaml": "pyyaml", "cv2": "opencv-python", "bs4": "beautifulsoup4", "sklearn": "scikit-learn", "jwt": "pyjwt", "crypto": "pycryptodome", "dotenv": "python-dotenv", "dateutil": "python-dateutil", "attr": "attrs", "lxml": "lxml", "fitz": "pymupdf", "ruamel": "ruamel-yaml"}
+_PY_IMPORT_TO_DIST = {
+    "pil": "pillow", "yaml": "pyyaml", "cv2": "opencv-python", "bs4": "beautifulsoup4",
+    "sklearn": "scikit-learn", "jwt": "pyjwt", "crypto": "pycryptodome",
+    "dotenv": "python-dotenv", "dateutil": "python-dateutil", "attr": "attrs",
+    "pkg_resources": "setuptools", "gi": "pygobject", "magic": "python-magic",
+    "serial": "pyserial", "usb": "pyusb", "wx": "wxpython", "jose": "python-jose",
+    "multipart": "python-multipart", "dns": "dnspython", "docx": "python-docx",
+    "fitz": "pymupdf", "lxml": "lxml", "psycopg2": "psycopg2-binary",
+    "google": "google-api-python-client", "ruamel": "ruamel-yaml",
+}
 _PY_DIST_TO_IMPORT = {d: {k for k, v in _PY_IMPORT_TO_DIST.items() if v == d} for d in set(_PY_IMPORT_TO_DIST.values())}
 _DYNAMIC_PY_CALLS = frozenset({"getattr", "eval", "exec", "__import__", "import_module"})
 _JS_DEF_RE = re.compile(r"(?:import\s+([A-Za-z_$]\w*)\s+from\s+|(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=\s*require\(\s*)['\"]([^./'\"][^'\"]*)['\"]")
@@ -452,6 +461,37 @@ def _collect_vuln_signals(target_pkg: str, candidates: set[str], summaries: dict
     dyn = [h for c in sorted(candidates) for h in summaries[c].dynamic_hits]
     uninsp = [c for c in sorted(candidates) if c != target_pkg and summaries[c].source_kind == "missing"]
     return dyn, uninsp, [h for h in native_findings if h["tier"] == TIER_4_NATIVE and h["wrapper_package"] in (candidates | {target_pkg})]
+_SUPPORTED_TRANSITIVE_ECOSYSTEMS = frozenset({"PyPI", "npm"})
+
+
+def _is_ecosystem_supported(vuln: dict[str, Any], meta: dict[str, Any]) -> bool:
+    eco = str(vuln.get("ecosystem") or meta.get("ecosystem") or "").strip()
+    if not eco:
+        purl = str(vuln.get("purl") or meta.get("purl") or "").strip().lower()
+        if purl.startswith("pkg:"):
+            eco_tok = purl[4:].split("/", 1)[0]
+            return eco_tok in ("pypi", "npm")
+        return True
+    return eco in _SUPPORTED_TRANSITIVE_ECOSYSTEMS
+
+
+def _target_source_uninspected(target_pkg: str, candidates: set[str], summaries: dict[str, PkgCallSummary]) -> bool:
+    if target_pkg not in summaries or summaries[target_pkg].source_kind != "missing":
+        return False
+    prefix = f"{target_pkg}."
+    return any(
+        ref.startswith(prefix)
+        for pkg, summ in summaries.items()
+        if pkg != target_pkg
+        for callees in summ.exports.values()
+        for ref in callees
+    )
+
+
+def _dag_incomplete(target_pkg: str, candidates: set[str], prod_imports: set[str], dag: dict[str, set[str]]) -> bool:
+    return (not candidates) and (target_pkg not in prod_imports) and bool(prod_imports) and (not any(dag.values()))
+
+
 def _evaluate_vuln_target(vuln: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     raw_name = str(vuln.get("package", vuln.get("name", "")))
     target_pkg, vuln_syms = _norm_pkg(raw_name), [str(s) for s in vuln.get("symbols", vuln.get("vulnerable_symbols", ())) if s]
@@ -463,12 +503,20 @@ def _evaluate_vuln_target(vuln: dict[str, Any], ctx: dict[str, Any]) -> dict[str
     dyn, uninsp, nhits = _collect_vuln_signals(target_pkg, candidates, summaries, ctx["native"]["findings"])
     tier, reachable = _classify_vuln_tier(paths, dyn, nhits, target_pkg in prod_imports, bool(vuln_syms))
     import reachability_verdicts
-
-    entry = {"package": raw_name or target_pkg, "purl": str(vuln.get("purl", ctx["meta"].get(target_pkg, {}).get("purl", f"pkg:pypi/{target_pkg}"))), "id": str(vuln.get("id", "")), "tier": tier, "reachable": reachable, "has_symbols": bool(vuln_syms), "source_files_seen": int(ctx["first_party"].get("source_files_seen", 0)), "paths": paths[:10], "hop_chains": [" -> ".join(p) for p in paths[:10]], "candidate_packages": sorted(candidates), "dynamic_blockers": dyn[:10], "dynamic_blocker_count": len(dyn), "native_hits": nhits[:10], "uninspected_packages": uninsp, "test_roots_excluded": True}
-    verdict_info = reachability_verdicts.classify_verdict(entry)
-    entry["verdict"] = verdict_info["verdict"]
-    entry["verdict_reason"] = verdict_info["reason"]
-    entry["auto_vex_not_affected"] = verdict_info["auto_vex_not_affected"]
+    tmeta = ctx["meta"].get(target_pkg, {})
+    entry = {
+        "package": raw_name or target_pkg, "purl": str(vuln.get("purl", tmeta.get("purl", f"pkg:pypi/{target_pkg}"))),
+        "id": str(vuln.get("id", "")), "tier": tier, "reachable": reachable, "has_symbols": bool(vuln_syms),
+        "source_files_seen": int(ctx["first_party"].get("source_files_seen", 0)),
+        "ecosystem_supported": _is_ecosystem_supported(vuln, tmeta),
+        "dag_incomplete": _dag_incomplete(target_pkg, candidates, prod_imports, ctx["dag"]),
+        "target_uninspected": _target_source_uninspected(target_pkg, candidates, summaries),
+        "paths": paths[:10], "hop_chains": [" -> ".join(p) for p in paths[:10]],
+        "candidate_packages": sorted(candidates), "dynamic_blockers": dyn[:10], "dynamic_blocker_count": len(dyn),
+        "native_hits": nhits[:10], "uninspected_packages": uninsp, "test_roots_excluded": True,
+    }
+    vi = reachability_verdicts.classify_verdict(entry)
+    entry.update({"verdict": vi["verdict"], "verdict_reason": vi["reason"], "auto_vex_not_affected": vi["auto_vex_not_affected"]})
     return entry
 
 def analyze_transitive_reachability(

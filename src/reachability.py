@@ -201,11 +201,12 @@ def analyze_imports(root: Path) -> dict[str, Any]:
     exts = {".py", ".go", ".rs", *_JS_EXTENSIONS}
     files = gitignore_filter.walk_files(root, extensions=exts, exclude_dirs=_EXCLUDE_DIRS, respect_gitignore=True)
     py_files = [f for f in files if f.suffix == ".py"]
-    buckets: dict[str, set[str]] = {
+    buckets: dict[str, Any] = {
         "local_py": _collect_local_py_modules(root, py_files),
         "prod_py": set(), "test_py": set(), "prod_syms": set(),
         "prod_npm": set(), "test_npm": set(),
         "prod_other": set(), "test_other": set(),
+        "source_files_seen": len(files),
     }
     for path in files:
         rel = path.relative_to(root).as_posix()
@@ -266,6 +267,8 @@ def _classify_single_component(comp: dict[str, Any], import_info: dict[str, Any]
     keys = _ECOSYSTEM_IMPORT_KEYS.get(eco)
     if not keys:
         return "Reachable by Inclusion"
+    if import_info.get("source_files_seen") == 0:
+        return "Potentially Reachable"
     prod_set, test_set = import_info[keys[0]], import_info[keys[1]]
     if _module_matches_component(eco, name, prod_set):
         return "Reachable Dependency"
@@ -558,31 +561,26 @@ def _enrich_single_vuln(
 
 
 def enrich_sbom_and_vulns(
-    root: Path | str,
-    sbom_summary: dict[str, Any],
-    *,
-    exposure: str = "internal",
-    allow_network: bool = False,
+    root: Path | str, sbom_summary: dict[str, Any], *, exposure: str = "internal", allow_network: bool = False,
 ) -> dict[str, Any]:
     """Attach Tier-1/2 reachability labels, KEV/EPSS v4 scores, and SSVC tiers to SBOM data."""
     root_path = Path(root).resolve()
-    comps = sbom_summary.get("components") or []
-    vulns = sbom_summary.get("vulnerabilities") or []
+    comps, vulns = sbom_summary.get("components") or [], sbom_summary.get("vulnerabilities") or []
     import_info = analyze_imports(root_path)
     reach_by_purl, phantoms = classify_component_reachability(comps, import_info)
-
     for comp in comps:
-        comp["reachability"] = reach_by_purl.get(comp.get("purl") or "", "Unreachable Dependency")
-
+        comp["reachability"] = reach_by_purl.get(comp.get("purl") or "", "Potentially Reachable")
     all_cves = [cve for v in vulns for cve in _extract_vuln_cves(v)]
     context = {
         "kev_set": fetch_kev_set(allow_network=allow_network) if vulns else set(),
         "epss_map": fetch_epss_scores(all_cves, allow_network=allow_network) if all_cves else {},
         "exposure": exposure,
     }
+    no_src = import_info.get("source_files_seen") == 0
     for vuln in vulns:
         _enrich_single_vuln(vuln, reach_by_purl, import_info["prod_syms"], context)
-
+        if no_src:
+            vuln["verdict"], vuln["auto_vex_not_affected"] = "unknown", False
     sbom_summary["phantom_imports"] = phantoms
     sbom_summary["reachability_counts"] = _count_labels(comps)
     return sbom_summary
