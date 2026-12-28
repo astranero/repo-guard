@@ -27,7 +27,7 @@ FEED_INTERVAL_SECONDS = 24 * 3600
 TOOL_INTERVAL_SECONDS = 7 * 24 * 3600
 STALE_WARNING_SECONDS = 7 * 24 * 3600
 MANAGED_TOOLS: tuple[str, ...] = (
-    "semgrep", "zizmor", "guarddog", "osv-scanner", "cargo-audit", "govulncheck",
+    "opengrep", "semgrep", "zizmor", "guarddog", "osv-scanner", "cargo-audit", "govulncheck",
 )
 
 _LAUNCHD_WRAPPER = (
@@ -49,6 +49,7 @@ class UpdateOptions:
     force: bool = False
     check_only: bool = False
     rule_pack_url: str = ""
+    allow_unsigned: bool = False
     now: float | None = None
 
 
@@ -119,6 +120,15 @@ def _configured_rule_pack_url(explicit_url: str = "") -> str:
     return str(upd.get("rule_pack_url") or "").strip() if isinstance(upd, dict) else ""
 
 
+def _record_public_feed_watermark(name: str, res: dict[str, Any]) -> None:
+    """Record SHA-256 and item-count watermark for public upstream feeds."""
+    if name != "rule_pack" and res.get("sha256"):
+        import feed_trust
+        feed_trust.record_feed_watermark(
+            name, sha256=str(res["sha256"]), count=int(res.get("count") or res.get("pypi") or 0),
+        )
+
+
 def _refresh_one_feed(name: str, prev: dict[str, Any], cache_file: Path, opts: UpdateOptions, ts_now: float) -> dict[str, Any]:
     """Evaluate TTL and refresh a single threat-intel feed safely without clobbering good data."""
     prev_ts = str(prev.get("updated_at") or "")
@@ -132,10 +142,14 @@ def _refresh_one_feed(name: str, prev: dict[str, Any], cache_file: Path, opts: U
         "cisa_kev": security_feeds.refresh_cisa_kev,
         "spdx_licenses": security_feeds.refresh_spdx_licenses,
         "popular_packages": security_feeds.refresh_popular_packages,
-        "rule_pack": lambda: security_feeds.refresh_rule_pack(url=_configured_rule_pack_url(opts.rule_pack_url)),
+        "rule_pack": lambda: security_feeds.refresh_rule_pack(
+            url=_configured_rule_pack_url(opts.rule_pack_url),
+            allow_unsigned=opts.allow_unsigned,
+        ),
     }
     res = refreshers[name]()
     if res.get("status") == "ok":
+        _record_public_feed_watermark(name, res)
         return res
     return {**prev, "status": "error", "last_error": str(res.get("error") or "refresh failed"), "last_attempt_at": security_feeds.utc_now_iso()}
 
@@ -497,6 +511,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--check-only", action="store_true", help="Report feed/tool staleness without modifying disk")
     p.add_argument("--force", action="store_true", help="Ignore 24h feed and 7d tool update intervals")
     p.add_argument("--rule-pack-url", default="", help="Optional HTTPS URL for a declarative JSON rule pack")
+    p.add_argument("--allow-unsigned", action="store_true", help="Allow unsigned third-party rule packs (dev/testing only)")
     p.add_argument("--schedule", choices=("daily", "weekly"), default=None, help="Install macOS launchd periodic update schedule")
     p.add_argument("--hour", type=int, default=9, help="Local hour (0-23) for scheduled updates (default: 9)")
     p.add_argument("--unschedule", action="store_true", help="Unload and remove the periodic update schedule")
@@ -549,6 +564,7 @@ def cmd_update(argv: list[str]) -> int:
         force=args.force,
         check_only=args.check_only,
         rule_pack_url=args.rule_pack_url,
+        allow_unsigned=args.allow_unsigned,
     )
     rep = run_update(opts)
     print(json.dumps(rep, indent=2)) if args.as_json else _print_update_text(rep)

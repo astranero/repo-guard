@@ -20,7 +20,7 @@ import state_paths
 
 _LOGGER = logging.getLogger(__name__)
 
-SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
+SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 NON_BLOCKING_HIGH_CATEGORIES = frozenset({"structure"})
 ADVISORY_HIGH_RULE_PREFIXES = ("repo-guard/arch/",)
 SECURITY_CATEGORIES = frozenset({
@@ -59,8 +59,8 @@ def parse_check_args(args: Sequence[str]) -> tuple[argparse.Namespace | None, in
 
 
 def is_blocking_high_finding(finding: dict[str, Any]) -> bool:
-    """Return True if a high-severity finding blocks the gate (SPEC §2.3 & §5)."""
-    if finding.get("severity") != "high":
+    """Return True if a critical/high-severity finding blocks the gate (SPEC §2.3 & §5)."""
+    if finding.get("severity") not in ("critical", "high"):
         return False
     if finding.get("category") in NON_BLOCKING_HIGH_CATEGORIES:
         return False
@@ -218,7 +218,7 @@ def compute_security_score(findings: list[dict[str, Any]], code_lines: int) -> f
     ]
     if not sec_items:
         return 100.0
-    points = {"high": 12, "medium": 5, "low": 2, "info": 0}
+    points = {"critical": 20, "high": 12, "medium": 5, "low": 2, "info": 0}
     return round(_scoring.health_score(sec_items, code_lines, points), 1)
 
 
@@ -497,6 +497,22 @@ def _compute_check_scores(
     return scores, q_num, d_num
 
 
+def _finalize_findings(
+    tpath: Path, parsed: argparse.Namespace, findings: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Enrich, baseline, apply Tricorder FP governance, and attach HTML snippets."""
+    import rule_governance as _rgov
+    import security_rules as _sec_rules
+
+    findings, baselined = apply_baseline_and_sort(tpath, [_sec_rules.enrich_finding(f) for f in findings])
+    findings, gov_meta = _rgov.apply_governance(tpath, findings)
+    if gov_meta["demoted_count"]:
+        findings.sort(key=lambda f: (SEVERITY_ORDER.get(f.get("severity"), 9), f.get("category", "")))
+    if parsed.html_path:
+        attach_snippets(tpath, findings)
+    return findings, baselined
+
+
 def assemble_check_context(
     parsed: argparse.Namespace,
     tpath: Path,
@@ -504,8 +520,6 @@ def assemble_check_context(
     cfg: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Aggregate findings, SBOM/AI-guard/reachability telemetry, forensics, scores, and gate verdict."""
-    import security_rules as _sec_rules
-
     findings = collect_detector_findings(reports)
     inventory, extra_findings, ai_guard_meta, sca_findings, sca_note, sca_vulns = _collect_sbom_and_sca(tpath, cfg, parsed)
     findings.extend(extra_findings)
@@ -518,9 +532,7 @@ def assemble_check_context(
         "forensics": forensics, "findings": findings, "sca_vulns": sca_vulns, "cfg": cfg,
     }
     arch_health_summary, value_stream_summary = _run_enrichment_if_full(parsed, tpath, enrich_state)
-    findings, baselined = apply_baseline_and_sort(tpath, [_sec_rules.enrich_finding(f) for f in findings])
-    if parsed.html_path:
-        attach_snippets(tpath, findings)
+    findings, baselined = _finalize_findings(tpath, parsed, findings)
 
     agg, mi_fail, tdr_fail = (
         finalize_maintainability(pre_metrics, findings, cfg)

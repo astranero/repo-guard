@@ -58,10 +58,10 @@ def clear_summary_cache() -> None:
     _SUMMARY_MEM_CACHE.clear()
 
 def can_auto_emit_vex_not_affected(result: dict[str, Any]) -> bool:
-    """Return True ONLY when static proof finds zero paths, no blockers, and test roots excluded."""
-    if not isinstance(result, dict): return False
-    blockers = (result.get("reachable", True), result.get("paths"), result.get("dynamic_blockers"), result.get("native_hits"), result.get("uninspected_packages"), result.get("tier") in _BLOCKED_VEX_TIERS)
-    return (not any(blockers)) and bool(result.get("test_roots_excluded", False))
+    """Return True ONLY when the conservative 4-verdict classifier proves `unreachable`."""
+    import reachability_verdicts
+
+    return bool(reachability_verdicts.classify_verdict(result)["auto_vex_not_affected"])
 
 def _norm_pkg(name: str) -> str:
     c = name.strip().lower()
@@ -462,8 +462,13 @@ def _evaluate_vuln_target(vuln: dict[str, Any], ctx: dict[str, Any]) -> dict[str
     paths = _backward_bfs_chains(target_pkg, vuln_syms, summaries, ctx["first_party"]["prod_calls"], disp) if (candidates and vuln_syms) else []
     dyn, uninsp, nhits = _collect_vuln_signals(target_pkg, candidates, summaries, ctx["native"]["findings"])
     tier, reachable = _classify_vuln_tier(paths, dyn, nhits, target_pkg in prod_imports, bool(vuln_syms))
-    entry = {"package": raw_name or target_pkg, "purl": str(vuln.get("purl", ctx["meta"].get(target_pkg, {}).get("purl", f"pkg:pypi/{target_pkg}"))), "id": str(vuln.get("id", "")), "tier": tier, "reachable": reachable, "paths": paths[:10], "hop_chains": [" -> ".join(p) for p in paths[:10]], "candidate_packages": sorted(candidates), "dynamic_blockers": dyn[:10], "dynamic_blocker_count": len(dyn), "native_hits": nhits[:10], "uninspected_packages": uninsp, "test_roots_excluded": True}
-    entry["auto_vex_not_affected"] = can_auto_emit_vex_not_affected(entry)
+    import reachability_verdicts
+
+    entry = {"package": raw_name or target_pkg, "purl": str(vuln.get("purl", ctx["meta"].get(target_pkg, {}).get("purl", f"pkg:pypi/{target_pkg}"))), "id": str(vuln.get("id", "")), "tier": tier, "reachable": reachable, "has_symbols": bool(vuln_syms), "paths": paths[:10], "hop_chains": [" -> ".join(p) for p in paths[:10]], "candidate_packages": sorted(candidates), "dynamic_blockers": dyn[:10], "dynamic_blocker_count": len(dyn), "native_hits": nhits[:10], "uninspected_packages": uninsp, "test_roots_excluded": True}
+    verdict_info = reachability_verdicts.classify_verdict(entry)
+    entry["verdict"] = verdict_info["verdict"]
+    entry["verdict_reason"] = verdict_info["reason"]
+    entry["auto_vex_not_affected"] = verdict_info["auto_vex_not_affected"]
     return entry
 
 def analyze_transitive_reachability(

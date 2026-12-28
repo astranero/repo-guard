@@ -102,6 +102,9 @@ def _run_supply_chain_v4_stage(
     spdx3_doc = compliance_v4.build_spdx3_jsonld(inventory)
     has_sec_txt = (tpath / ".well-known" / "security.txt").is_file() or (tpath / "security.txt").is_file()
     frameworks = compliance_v4.evaluate_compliance_frameworks(spdx3_doc, security_txt_present=has_sec_txt)
+    import nist_ssdf_map
+
+    nist_map = nist_ssdf_map.summarize_project_nist_800_218a(tpath, frameworks)
     lic_policy = compliance_v4.evaluate_license_policy([c.to_dict() for c in inventory.components])
     return {
         "transitive": trans_rep,
@@ -113,6 +116,7 @@ def _run_supply_chain_v4_stage(
             "max_score": float(dep_mal.get("max_score", 0.0)),
         },
         "frameworks": frameworks,
+        "nist_sp_800_218a": nist_map,
         "license_policy": lic_policy,
     }
 
@@ -188,6 +192,7 @@ def _annotate_vuln_reachability(vuln: dict[str, Any], match: dict[str, Any]) -> 
     blockers = match.get("dynamic_blockers", [])
     vuln["transitive_tier"] = match.get("tier")
     vuln["transitive_reachable"] = bool(match.get("reachable"))
+    vuln["verdict"] = match.get("verdict")
     vuln["hop_chains"] = list(match.get("hop_chains", []))[:5]
     vuln["dynamic_blocker_count"] = int(match.get("dynamic_blocker_count", len(blockers)))
     vuln["auto_vex_not_affected"] = bool(match.get("auto_vex_not_affected"))
@@ -233,7 +238,7 @@ def _attach_supply_chain_telemetry(sbom_summary: dict[str, Any], sc_data: dict[s
         "auto_vex_eligible": auto_vex_cnt,
         "dag_package_count": len(trans_rep.get("dag_edges", {})),
         "test_files_excluded": int(trans_rep.get("test_files_excluded", 0)),
-        "native_binaries_scanned": int(native_audit.get("binaries_scanned", 0)),
+        "native_binaries_scanned": int(native_audit.get("scanned_binaries", native_audit.get("binaries_scanned", 0))),
         "native_hits_count": len(native_audit.get("findings", [])),
     }
     sbom_summary["malware"] = sc_data["malware_meta"]
@@ -243,6 +248,7 @@ def _attach_supply_chain_telemetry(sbom_summary: dict[str, Any], sc_data: dict[s
         "eu_cra_floor": fw.get("eu_cra_floor", {}),
         "bsi_tr_03183_2_v21": fw.get("bsi_tr_03183_2_v21", {}),
         "cisa_2026_minimum_elements": fw.get("cisa_2026_minimum_elements", {}),
+        "nist_sp_800_218a": sc_data.get("nist_sp_800_218a", {}),
         "license_policy": _build_license_summary(sc_data["license_policy"]),
     }
 

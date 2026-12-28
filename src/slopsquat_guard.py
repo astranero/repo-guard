@@ -378,14 +378,20 @@ def _doctor_check_ast_engines() -> dict[str, Any]:
 
 
 def _doctor_check_semgrep() -> dict[str, Any]:
-    """Check whether the optional Semgrep SAST bridge is installed."""
+    """Check whether the optional Opengrep (preferred) or Semgrep SAST bridge is installed."""
     import security_bridge
 
-    sg_ok = security_bridge.available()
+    engine, exe = security_bridge.resolve_sast_engine()
+    if engine == "opengrep":
+        detail = f"Opengrep (LGPL-2.1, intra-file taint) active ({exe})"
+    elif engine == "semgrep":
+        detail = f"Semgrep active ({exe}); consider installing Opengrep for LGPL-2.1 intra-file taint"
+    else:
+        detail = "Not installed (optional: install `opengrep` or `uv tool install semgrep`)"
     return {
-        "name": "Semgrep SAST Bridge",
-        "status": "ok" if sg_ok else "warn",
-        "detail": "Installed & active for cross-file/deep rules" if sg_ok else "Not installed (optional: `uv tool install semgrep`)",
+        "name": "SAST Bridge (Opengrep / Semgrep)",
+        "status": "ok" if engine else "warn",
+        "detail": detail,
     }
 
 

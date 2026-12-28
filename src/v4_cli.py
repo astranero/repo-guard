@@ -107,7 +107,8 @@ def _cmd_audit_agent_env(argv: list[str]) -> int:
     root = Path(args.path).resolve()
     if args.pin:
         pinned = mcp_trust.pin_agent_env(root)
-        _emit_json_or_summary(pinned, args.as_json, f"Pinned {len(pinned.get('entries') or {})} agent env file(s)")
+        count = pinned.get("files_pinned", len(pinned.get("hashes") or pinned.get("entries") or {}))
+        _emit_json_or_summary(pinned, args.as_json, f"Pinned {count} agent env file(s)")
         return 0
     env_rep = mcp_trust.audit_agent_env(root)
     planted = mcp_trust.detect_workspace_binary_planting(root)
@@ -128,19 +129,22 @@ def _cmd_verify_provenance(argv: list[str]) -> int:
     p.add_argument("--commit", dest="expected_commit", default=None)
     p.add_argument("--identity", dest="cert_identity", default=None)
     p.add_argument("--issuer", dest="cert_oidc_issuer", default=None)
+    p.add_argument("--offline-policy-only", action="store_true", help="Allow offline policy verification without Sigstore crypto check")
     p.add_argument("--json", dest="as_json", action="store_true")
     args = p.parse_args(argv)
     res = compliance_v4.verify_provenance_bundle(
         Path(args.bundle),
-        artifact_sha256=args.artifact_sha256,
-        expected_source_repo=args.expected_source_repo,
-        expected_commit=args.expected_commit,
-        cert_identity=args.cert_identity,
-        cert_oidc_issuer=args.cert_oidc_issuer,
+        artifact_sha256=args.artifact_sha256 or "",
+        expected_source_repo=args.expected_source_repo or "",
+        expected_commit=args.expected_commit or "",
+        cert_identity=args.cert_identity or "",
+        cert_oidc_issuer=args.cert_oidc_issuer or "",
+        require_crypto=not args.offline_policy_only,
     )
-    status = "VERIFIED" if res.get("passed") else "FAILED"
+    ok = bool(res.get("verified"))
+    status = "VERIFIED" if ok else "FAILED"
     _emit_json_or_summary(res, args.as_json, f"Provenance policy: {status} (crypto_verified={res.get('crypto_verified')})")
-    return 0 if res.get("passed") else 1
+    return 0 if ok else 1
 
 
 def _cmd_spdx_jsonld(argv: list[str]) -> int:
@@ -153,6 +157,7 @@ def _cmd_spdx_jsonld(argv: list[str]) -> int:
     p.add_argument("path", nargs="?", default=".")
     p.add_argument("-o", "--output", default=None, help="Write SPDX 3.0.1 JSON-LD file")
     p.add_argument("--vex-output", default=None, help="Write separate SPDX 3.0.1 Security VEX file")
+    p.add_argument("--no-sca", action="store_true", help="Skip live OSV/KEV/EPSS lookup when writing VEX")
     p.add_argument("--json", dest="as_json", action="store_true")
     args = p.parse_args(argv)
     root = Path(args.path).resolve()
@@ -163,7 +168,14 @@ def _cmd_spdx_jsonld(argv: list[str]) -> int:
     if args.output:
         reporters.write_report_file(args.output, json.dumps(doc, indent=2) + "\n")
     if args.vex_output:
-        vdoc = compliance_v4.build_spdx3_security_vex(inv.project_name, [])
+        import reachability
+        import sca
+
+        vulns = [] if args.no_sca else (sca.scan(root).get("vulnerable") or [])
+        summary = inv.to_summary_dict(vulns)
+        if vulns:
+            reachability.enrich_sbom_and_vulns(root, summary, allow_network=not args.no_sca)
+        vdoc = compliance_v4.build_spdx3_security_vex(inv.project_name, summary.get("vulnerabilities") or [])
         reporters.write_report_file(args.vex_output, json.dumps(vdoc, indent=2) + "\n")
     payload = {"spdx3": doc, "compliance_verdicts": verdicts}
     _emit_json_or_summary(

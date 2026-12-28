@@ -298,20 +298,37 @@ def _check_policy_claims(subjects: list[Any], repos: list[str], commits: list[st
     shas = {str((s.get("digest") or {}).get("sha256", "")).lower() for s in subjects if isinstance(s, dict)}
     rules = ((exp["sha256"], exp["sha256"].strip().lower() in shas, f"artifact_sha256_mismatch: expected {exp['sha256']}"), (exp["repo"], any(_norm_repo(r) == _norm_repo(exp["repo"]) for r in repos), f"source_repo_mismatch: expected {exp['repo']}"), (exp["commit"], any(c.lower() == exp["commit"].strip().lower() for c in commits), f"commit_mismatch: expected {exp['commit']}"), (exp["ident"], actual[0] == exp["ident"].strip(), f"cert_identity_mismatch: got '{actual[0] or 'missing'}'"), (exp["issuer"], actual[1].rstrip("/") == exp["issuer"].strip().rstrip("/"), f"cert_oidc_issuer_mismatch: got '{actual[1] or 'missing'}'"))
     return [msg for want, ok, msg in rules if want and not ok]
-def verify_provenance_bundle(bundle: dict[str, Any] | Path | str, *, artifact_sha256: str = "", expected_source_repo: str = "", expected_commit: str = "", cert_identity: str = "", cert_oidc_issuer: str = "") -> dict[str, Any]:
-    """Verify a .sigstore / in-toto / SLSA v1.0 bundle against admission policies offline."""
-    try:
-        doc = bundle if isinstance(bundle, dict) else json.loads(bundle if (isinstance(bundle, str) and bundle.lstrip().startswith("{")) else Path(bundle).read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError) as exc:
-        return {"verified": False, "policy_passed": False, "crypto_verified": False, "verification_mode": "offline_policy_only", "predicate_type": "", "subjects": [], "source_repos": [], "commits": [], "cert_identity": "", "cert_oidc_issuer": "", "has_rekor_or_timestamp": False, "failures": [f"invalid_bundle_json: {exc}"], "notes": []}
+def _invalid_provenance_result(reason: str) -> dict[str, Any]:
+    return {"verified": False, "passed": False, "policy_passed": False, "crypto_verified": False, "verification_mode": "offline_policy_only", "predicate_type": "", "subjects": [], "source_repos": [], "commits": [], "cert_identity": "", "cert_oidc_issuer": "", "has_rekor_or_timestamp": False, "failures": [reason], "notes": []}
+def _load_bundle_doc(bundle: dict[str, Any] | Path | str) -> dict[str, Any]:
+    if isinstance(bundle, dict):
+        return bundle
+    text = bundle if (isinstance(bundle, str) and bundle.lstrip().startswith("{")) else Path(bundle).read_text(encoding="utf-8")
+    loaded = json.loads(text)
+    if not isinstance(loaded, dict):
+        raise ValueError("bundle JSON root must be an object")
+    return loaded
+def verify_provenance_dict(doc: dict[str, Any], **options: Any) -> dict[str, Any]:
+    """Verify an already-parsed `.sigstore` bundle dict (zero filesystem I/O)."""
+    if not isinstance(doc, dict):
+        return _invalid_provenance_result("invalid_bundle_json: expected dict")
+    exp = {k: str(options.get(src) or "") for k, src in (("sha256", "artifact_sha256"), ("repo", "expected_source_repo"), ("commit", "expected_commit"), ("ident", "cert_identity"), ("issuer", "cert_oidc_issuer"))}
+    require_crypto = bool(options.get("require_crypto", False))
     stmt, has_ts, failures = _parse_bundle_envelope(doc)
     subjects, (repos, commits), (ident, issuer) = list(stmt.get("subject") or ()), _slsa_coords(stmt.get("predicate") or {}), _cert_claims(doc.get("verificationMaterial") or {})
-    failures.extend(_check_policy_claims(subjects, repos, commits, (ident, issuer), {"sha256": artifact_sha256, "repo": expected_source_repo, "commit": expected_commit, "ident": cert_identity, "issuer": cert_oidc_issuer}))
-    sig_res = _try_sigstore(doc, cert_identity, cert_oidc_issuer)
-    crypto_ok, note = sig_res.ok, sig_res.note
-    if not crypto_ok and "not installed" not in note:
-        failures.append(note)
-    return {"verified": not failures, "policy_passed": not failures, "crypto_verified": crypto_ok, "verification_mode": "cryptographic" if crypto_ok else "offline_policy_only", "predicate_type": str(stmt.get("predicateType", "")), "subjects": subjects, "source_repos": repos, "commits": commits, "cert_identity": ident, "cert_oidc_issuer": issuer, "has_rekor_or_timestamp": has_ts, "failures": failures, "notes": [note]}
+    failures.extend(_check_policy_claims(subjects, repos, commits, (ident, issuer), exp))
+    sig_res = _try_sigstore(doc, exp["ident"], exp["issuer"])
+    if not sig_res.ok and (require_crypto or "not installed" not in sig_res.note):
+        failures.append(sig_res.note)
+    ok = not failures
+    return {"verified": ok, "passed": ok, "policy_passed": ok, "crypto_verified": sig_res.ok, "verification_mode": "cryptographic" if sig_res.ok else "offline_policy_only", "predicate_type": str(stmt.get("predicateType", "")), "subjects": subjects, "source_repos": repos, "commits": commits, "cert_identity": ident, "cert_oidc_issuer": issuer, "has_rekor_or_timestamp": has_ts, "failures": failures, "notes": [sig_res.note]}
+def verify_provenance_bundle(bundle: dict[str, Any] | Path | str, **options: Any) -> dict[str, Any]:
+    """Verify a .sigstore / in-toto / SLSA v1.0 bundle against admission policies (fail-closed when `require_crypto=True`)."""
+    try:
+        doc = _load_bundle_doc(bundle)
+    except (OSError, ValueError, TypeError) as exc:
+        return _invalid_provenance_result(f"invalid_bundle_json: {exc}")
+    return verify_provenance_dict(doc, **options)
 
 # --- Pillar 5: Deterministic SPDX License-Expression Evaluator & Copyleft DAG ---
 def _is_known_spdx(lic_id: str) -> bool:

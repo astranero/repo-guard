@@ -111,6 +111,20 @@ def _cdx_license_entries(licenses: list[str]) -> list[dict[str, Any]]:
     return out
 
 
+_ECO_ARCHIVE_EXT: dict[str, str] = {
+    "pypi": ".whl", "npm": ".tgz", "crates.io": ".crate",
+    "maven": ".jar", "go": ".zip", "rubygems": ".gem", "nuget": ".nupkg",
+}
+
+
+def _bsi_component_filename(comp: SbomComponent) -> str:
+    """Derive a BSI TR-03183-2 artifact filename preserving explicit extensions."""
+    if Path(comp.name).suffix:
+        return comp.name
+    ext = _ECO_ARCHIVE_EXT.get(comp.ecosystem.lower(), "")
+    return f"{comp.name}-{comp.version}{ext}"
+
+
 def _cdx_component(comp: SbomComponent, *, eu_cra: bool = False) -> dict[str, Any]:
     """Serialize one `SbomComponent` into a CycloneDX 1.6 component object."""
     props = [
@@ -120,11 +134,15 @@ def _cdx_component(comp: SbomComponent, *, eu_cra: bool = False) -> dict[str, An
         {"name": "repo-guard:pinned", "value": str(comp.pinned).lower()},
     ]
     if eu_cra:
+        import compliance_v4
+
+        fname = _bsi_component_filename(comp)
+        flags = compliance_v4.classify_bsi_artifact_flags(fname)
         props.extend([
-            {"name": "bsi:component:filename", "value": f"{comp.name}-{comp.version}"},
-            {"name": "bsi:component:executable", "value": "false"},
-            {"name": "bsi:component:archive", "value": "true"},
-            {"name": "bsi:component:structured", "value": "true"},
+            {"name": "bsi:component:filename", "value": fname},
+            {"name": "bsi:component:executable", "value": str(flags["executable"]).lower()},
+            {"name": "bsi:component:archive", "value": str(flags["archive"]).lower()},
+            {"name": "bsi:component:structured", "value": str(flags["structured"]).lower()},
         ])
     entry: dict[str, Any] = {
         "type": "library",

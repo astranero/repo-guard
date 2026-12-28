@@ -42,6 +42,7 @@ class SecurityFinding:
     severity: str          # high | medium | low
     message: str
     cwe: list = field(default_factory=list)
+    engine: str = "semgrep"
 
     def fingerprint(self) -> str:
         """Stable id for baseline matching (line-independent-ish, path+rule+msg)."""
@@ -52,17 +53,46 @@ class SecurityFinding:
         return {
             "check_id": self.check_id, "path": self.path, "line": self.line,
             "severity": self.severity, "message": self.message,
-            "cwe": self.cwe, "fingerprint": self.fingerprint(),
+            "cwe": self.cwe, "engine": self.engine, "fingerprint": self.fingerprint(),
         }
 
 
+def resolve_sast_engine(prefer: str | None = None) -> tuple[str | None, str | None]:
+    """Resolve the preferred SAST engine binary (`opengrep` first, `semgrep` fallback)."""
+    choice = (prefer or os.environ.get("REPO_GUARD_SAST_ENGINE") or "auto").strip().lower()
+    order = ("opengrep",) if choice == "opengrep" else (("semgrep",) if choice == "semgrep" else ("opengrep", "semgrep"))
+    for name in order:
+        exe = shutil.which(name)
+        if exe:
+            return name, exe
+    return None, None
+
+
+def active_engine(prefer: str | None = None) -> str | None:
+    """Return the active SAST engine name (`opengrep` or `semgrep`), or None."""
+    return resolve_sast_engine(prefer)[0]
+
+
 def available() -> bool:
-    """True if the semgrep CLI is on PATH."""
-    return shutil.which("semgrep") is not None
+    """True if Opengrep or Semgrep CLI is on PATH."""
+    return resolve_sast_engine()[0] is not None
 
 
-def parse_semgrep_json(data: dict) -> list:
-    """Pure: map a semgrep --json payload into SecurityFinding objects.
+def default_sast_config(config: str | None = None) -> str:
+    """Resolve SAST config: explicit arg -> env var -> cached offline rules dir -> `auto`."""
+    if config and config != "auto":
+        return config
+    env_cfg = os.environ.get("REPO_GUARD_SAST_CONFIG", "").strip()
+    if env_cfg:
+        return env_cfg
+    local_dir = security_feeds.cache_root() / "feeds" / "sast-rules"
+    if local_dir.is_dir() and any(local_dir.glob("*.y*ml")):
+        return str(local_dir)
+    return config or "auto"
+
+
+def parse_semgrep_json(data: dict, *, engine: str = "semgrep") -> list:
+    """Pure: map an opengrep/semgrep --json payload into SecurityFinding objects.
 
     Tolerant of missing keys; never raises on well-formed-ish input.
     """
@@ -74,12 +104,13 @@ def parse_semgrep_json(data: dict) -> list:
         if isinstance(cwe, str):
             cwe = [cwe]
         findings.append(SecurityFinding(
-            check_id=r.get("check_id", "semgrep.rule"),
+            check_id=r.get("check_id", f"{engine}.rule"),
             path=r.get("path", "?"),
             line=int((r.get("start", {}) or {}).get("line", 0) or 0),
             severity=_SEV_MAP.get(str(extra.get("severity", "INFO")).upper(), "low"),
             message=extra.get("message", "").strip() or r.get("check_id", "issue"),
             cwe=list(cwe),
+            engine=engine,
         ))
     return findings
 
@@ -230,49 +261,86 @@ def update_semgrep(root: Path, max_age_hours: float = 24, force: bool = False) -
     return True
 
 
-def run_semgrep(paths, config: str = "auto", timeout: int = DEFAULT_TIMEOUT,
-                auto_update: bool = False, root: Path = None) -> list:
-    """Run semgrep over `paths` and return SecurityFinding list.
+def _build_sast_cmd(
+    engine: str,
+    exe: str,
+    cfg: str,
+    paths: list[str],
+    *,
+    intrafile: bool = True,
+) -> list[str]:
+    """Construct list-form argv for Opengrep or Semgrep without shell interpolation."""
+    if engine == "opengrep":
+        cmd = [exe, "scan", "--config", cfg, "--json", "--quiet", "--no-git-ignore", "--timeout", "0"]
+        if intrafile:
+            cmd.append("--taint-intrafile")
+        return [*cmd, *paths]
+    return [exe, "--config", cfg, "--json", "--quiet", "--no-git-ignore", "--timeout", "0", *paths]
 
-    No-op (returns []) when semgrep is not installed. Streams stdout to avoid
-    the OOM failure mode of buffering huge JSON in memory for big monorepos.
-    Times out gracefully after `timeout` seconds (default 60s) with a clear
-    stderr notice instead of hanging indefinitely.
 
-    `auto_update` is OFF by default: upgrading the binary (`pip install -U`) can
-    take minutes and must never block a scan. Rules are still current on every
-    run because `--config auto` pulls the latest registry ruleset. Pass
-    auto_update=True (or call update_semgrep explicitly) to refresh the binary.
-    """
-    if not available():
-        return []
-    if auto_update:
-        update_semgrep(root if root is not None else Path(paths[0] if paths else "."))
-    paths = [str(p) for p in (paths or ["."])]
-    cmd = ["semgrep", "--config", config, "--json", "--quiet",
-           "--no-git-ignore", "--timeout", "0", *paths]
+def _exec_sast_json(cmd: list[str], engine: str, timeout: int) -> tuple[str, int]:
+    """Run one SAST invocation and return `(stdout, returncode)` with timeout safety."""
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         sys.stderr.write(
-            f"  (semgrep timed out after {timeout}s — skipping SAST; "
+            f"  ({engine} timed out after {timeout}s — skipping SAST; "
             f"increase with --security-timeout or pass --no-security)\n"
         )
-        return []
+        return "", -1
     except OSError:
-        return []
-    if not proc.stdout.strip():
+        return "", -1
+    return proc.stdout, int(proc.returncode)
+
+
+def _should_use_intrafile(engine: str) -> bool:
+    """Return True when Opengrep intra-file cross-function taint should be enabled."""
+    return engine == "opengrep" and os.environ.get("REPO_GUARD_OPENGREP_INTRAFILE", "1") != "0"
+
+
+def _parse_sast_stdout(stdout: str, engine: str) -> list:
+    """Parse JSON stdout emitted by Opengrep/Semgrep safely."""
+    if not stdout.strip():
         return []
     try:
-        data = json.loads(proc.stdout)
+        data = json.loads(stdout)
     except json.JSONDecodeError:
         return []
-    return parse_semgrep_json(data)
+    return parse_semgrep_json(data, engine=engine)
+
+
+def run_sast_engine(
+    paths,
+    config: str = "auto",
+    timeout: int = DEFAULT_TIMEOUT,
+    auto_update: bool = False,
+    root: Path | None = None,
+    prefer: str | None = None,
+) -> list:
+    """Run Opengrep (preferred, LGPL-2.1) or Semgrep over `paths` and return SecurityFinding list."""
+    engine, exe = resolve_sast_engine(prefer)
+    if not engine or not exe:
+        return []
+    if auto_update and engine == "semgrep":
+        update_semgrep(root if root is not None else Path(paths[0] if paths else "."))
+    target_paths = [str(p) for p in (paths or ["."])]
+    cfg = default_sast_config(config)
+    use_intra = _should_use_intrafile(engine)
+    stdout, rc = _exec_sast_json(_build_sast_cmd(engine, exe, cfg, target_paths, intrafile=use_intra), engine, timeout)
+    if use_intra and rc not in (0, 1) and not stdout.strip():
+        stdout, _ = _exec_sast_json(_build_sast_cmd(engine, exe, cfg, target_paths, intrafile=False), engine, timeout)
+    return _parse_sast_stdout(stdout, engine)
+
+
+def run_semgrep(paths, config: str = "auto", timeout: int = DEFAULT_TIMEOUT,
+                auto_update: bool = False, root: Path = None) -> list:
+    """Backwards-compatible alias delegating to Opengrep-first `run_sast_engine`."""
+    return run_sast_engine(paths, config=config, timeout=timeout, auto_update=auto_update, root=root)
 
 
 def scan(root: Path, paths=None, config: str = "auto", use_baseline: bool = True,
          auto_update: bool = False, timeout: int = DEFAULT_TIMEOUT) -> list:
-    """High-level: run semgrep (with configurable timeout), apply baseline suppression."""
+    """High-level: run Opengrep/Semgrep (with configurable timeout), apply baseline suppression."""
     findings = run_semgrep(paths or [root], config=config, timeout=timeout,
                            auto_update=auto_update, root=root)
     if use_baseline:

@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "description": "Curated multi-language real-world OSS corpus for repo-guard false-positive density and scan-speed auditing.",
+  "repos": [
+    {"name": "requests", "lang": "python", "url": "https://github.com/psf/requests.git"},
+    {"name": "click", "lang": "python", "url": "https://github.com/pallets/click.git"},
+    {"name": "httpx", "lang": "python", "url": "https://github.com/encode/httpx.git"},
+    {"name": "packaging", "lang": "python", "url": "https://github.com/pypa/packaging.git"},
+    {"name": "zod", "lang": "typescript", "url": "https://github.com/colinhacks/zod.git"},
+    {"name": "hono", "lang": "typescript", "url": "https://github.com/honojs/hono.git"},
+    {"name": "express", "lang": "javascript", "url": "https://github.com/expressjs/express.git"},
+    {"name": "cobra", "lang": "go", "url": "https://github.com/spf13/cobra.git"},
+    {"name": "gin", "lang": "go", "url": "https://github.com/gin-gonic/gin.git"},
+    {"name": "serde", "lang": "rust", "url": "https://github.com/serde-rs/serde.git"},
+    {"name": "ripgrep", "lang": "rust", "url": "https://github.com/BurntSushi/ripgrep.git"},
+    {"name": "agent-os", "lang": "python", "url": "https://github.com/astranero/agent-os.git"}
+  ]
+}

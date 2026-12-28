@@ -404,8 +404,9 @@ def refresh_popular_packages(*, pypi_url: str = TOP_PYPI_URL, npm_url: str = TOP
     }
 
 
-def refresh_rule_pack(*, url: str = "") -> dict[str, Any]:
-    """Refresh declarative `feeds/rule-pack.json` from an optional HTTPS URL or built-in baseline."""
+def refresh_rule_pack(*, url: str = "", allow_unsigned: bool = False) -> dict[str, Any]:
+    """Refresh declarative `feeds/rule-pack.json` with TUF/Sigstore trust checks for remote URLs."""
+    import feed_trust
     import security_rule_catalog
 
     target_url = (url or os.environ.get("REPO_GUARD_RULE_PACK_URL", "")).strip()
@@ -413,6 +414,10 @@ def refresh_rule_pack(*, url: str = "") -> dict[str, Any]:
     now_iso = utc_now_iso()
     builtin_count = len(security_rule_catalog.PROVIDER_SECRET_PATTERNS) + len(security_rule_catalog.UNIVERSAL_SECURITY_PATTERNS)
     raw = https_get_json(target_url) if target_url else read_json_file(pack_path)
+    if target_url:
+        trust = feed_trust.verify_rule_pack_envelope(raw, allow_unsigned=allow_unsigned, commit_watermark=True)
+        if not trust["ok"]:
+            return {"status": "error", "error": "; ".join(trust["errors"])}
     validated = validate_rule_pack(raw) if raw is not None else {"valid": not target_url, "provider_secrets": [], "universal_patterns": [], "rejected": []}
     if target_url and not validated["valid"]:
         return {"status": "error", "error": f"Invalid rule pack from {target_url}"}

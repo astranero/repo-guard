@@ -87,49 +87,18 @@ def load_triage_state(root: Path) -> dict[str, Any]:
     }
 
 
-def _read_dismissals_by_rule(log_path: Path) -> tuple[dict[str, int], int]:
-    """Read `rule-feedback.jsonl` and return `(dismissals_by_rule, total_events)`."""
-    by_rule: dict[str, int] = {}
-    total_events = 0
-    if not log_path.is_file():
-        return by_rule, total_events
-    for raw in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            ev = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        rid = str(ev.get("rule_id") or ev.get("category") or "unknown")
-        by_rule[rid] = by_rule.get(rid, 0) + 1
-        total_events += 1
-    return by_rule, total_events
-
-
-def _count_active_by_rule(findings: list[dict[str, Any]] | None) -> dict[str, int]:
-    """Count active findings grouped by normalized rule ID."""
-    active_by_rule: dict[str, int] = {}
-    for finding in findings or []:
-        rid = str(finding.get("rule_id") or f"repo-guard/{finding.get('category', 'general')}")
-        active_by_rule[rid] = active_by_rule.get(rid, 0) + 1
-    return active_by_rule
-
-
 def load_rule_feedback_stats(root: Path, findings: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """Summarize `.repo-guard/rule-feedback.jsonl` (or `.ai/` fallback) dismissal telemetry per rule."""
-    by_rule, total_events = _read_dismissals_by_rule(_read_feedback_log_path(root))
-    active_by_rule = _count_active_by_rule(findings)
+    """Summarize `.repo-guard/rule-feedback.jsonl` dismissal telemetry via Tricorder FP governance."""
+    import rule_governance
 
-    noisy_rules: list[dict[str, Any]] = []
-    for rid, dismissed in sorted(by_rule.items(), key=lambda kv: -kv[1]):
-        denom = dismissed + active_by_rule.get(rid, 0)
-        rate = round((dismissed / denom) * 100.0, 1) if denom > 0 else 100.0
-        if dismissed >= 1 and rate >= 10.0:
-            noisy_rules.append({
-                "rule_id": rid, "dismissed": dismissed, "total_seen": denom, "mute_rate_pct": rate,
-            })
-    return {"total_dismissals": total_events, "by_rule": by_rule, "noisy_rules": noisy_rules}
+    stats = rule_governance.evaluate_rule_stats(root, findings)
+    return {
+        "total_dismissals": stats["total_dismissals"],
+        "by_rule": stats["by_rule"],
+        "noisy_rules": stats["noisy_rules"],
+        "demoted_rules": stats["demoted_rules"],
+        "probation_rules": stats["probation_rules"],
+    }
 
 
 def active_suppressed_fingerprints(root: Path) -> dict[str, dict[str, Any]]:

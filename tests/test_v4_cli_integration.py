@@ -164,6 +164,125 @@ class TestV4CliAndMcpIntegration(unittest.TestCase):
             self.assertNotIn("repo-guard/ai-appsec/improper-output-handling", fp_rules)
             self.assertNotIn("repo-guard/malware/unexpected-native-binary", fp_rules)
 
+    def test_critical_severity_blocks_gate_sorts_first_and_penalizes_score(self) -> None:
+        import check_runner
+
+        crit = {"severity": "critical", "category": "malware", "rule_id": "repo-guard/malware/osv-malicious-package"}
+        high = {"severity": "high", "category": "malware", "rule_id": "repo-guard/malware/high"}
+        self.assertTrue(check_runner.is_blocking_high_finding(crit))
+        self.assertTrue(check_runner.has_blocking_high([crit]))
+        self.assertLess(check_runner.SEVERITY_ORDER["critical"], check_runner.SEVERITY_ORDER["high"])
+        self.assertLess(
+            check_runner.compute_security_score([crit], 100),
+            check_runner.compute_security_score([high], 100),
+        )
+
+    def test_osv_malware_classifier_reads_sca_ids_and_name_shape(self) -> None:
+        import package_malware
+
+        hits = package_malware.classify_osv_malware_advisories([{
+            "name": "evilpkg",
+            "ecosystem": "PyPI",
+            "version": "1.0.0",
+            "ids": ["MAL-2026-9999"],
+            "aliases": [],
+            "manifest": "requirements.txt",
+        }])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["severity"], "critical")
+        self.assertEqual(hits[0]["package"], "evilpkg")
+        self.assertEqual(hits[0]["mal_id"], "MAL-2026-9999")
+
+    def test_verify_provenance_cli_fails_closed_by_default_and_passes_offline_policy(self) -> None:
+        import base64
+        import compliance_v4
+
+        stmt = {
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": [{"name": "pkg.whl", "digest": {"sha256": "a" * 64}}],
+            "predicateType": "https://slsa.dev/provenance/v1",
+            "predicate": {"buildDefinition": {"externalParameters": {"repo": "https://github.com/acme/demo"}}},
+        }
+        bundle = {
+            "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.3",
+            "verificationMaterial": {"tlogEntries": [{"logIndex": "1"}]},
+            "dsseEnvelope": {
+                "payloadType": "application/vnd.in-toto+json",
+                "payload": base64.b64encode(json.dumps(stmt).encode("utf-8")).decode("ascii"),
+                "signatures": [{"sig": "AAAA"}],
+            },
+        }
+        strict_res = compliance_v4.verify_provenance_bundle(bundle, artifact_sha256="a" * 64, require_crypto=True)
+        self.assertFalse(strict_res["verified"])
+        self.assertFalse(strict_res["passed"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bpath = Path(tmp) / "release.sigstore"
+            bpath.write_text(json.dumps(bundle), encoding="utf-8")
+
+            buf_strict = io.StringIO()
+            with redirect_stdout(buf_strict):
+                rc_strict = v4_cli.dispatch_v4("verify-provenance", [str(bpath), "--sha256", "a" * 64, "--json"])
+            self.assertEqual(rc_strict, 1)
+            self.assertFalse(json.loads(buf_strict.getvalue())["verified"])
+
+            buf_off = io.StringIO()
+            with redirect_stdout(buf_off):
+                rc_off = v4_cli.dispatch_v4(
+                    "verify-provenance",
+                    [str(bpath), "--sha256", "a" * 64, "--offline-policy-only", "--json"],
+                )
+            self.assertEqual(rc_off, 0)
+            parsed_off = json.loads(buf_off.getvalue())
+            self.assertTrue(parsed_off["verified"])
+            self.assertTrue(parsed_off["passed"])
+
+    def test_audit_agent_env_pin_spdx3_vex_and_native_scan_count(self) -> None:
+        from unittest import mock
+        import sca
+        import v4_pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".claude").mkdir()
+            (root / ".claude" / "settings.json").write_text("{}\n", encoding="utf-8")
+            (root / "requirements.txt").write_text("requests==2.31.0\n", encoding="utf-8")
+            (root / "app.py").write_text("import requests\n", encoding="utf-8")
+
+            buf_pin = io.StringIO()
+            with redirect_stdout(buf_pin):
+                rc_pin = v4_cli.dispatch_v4("audit-agent-env", [str(root), "--pin"])
+            self.assertEqual(rc_pin, 0)
+            self.assertIn("Pinned 1 agent env file(s)", buf_pin.getvalue())
+
+            vex_out = root / "vex.spdx3.json"
+            fake_sca = {
+                "vulnerable": [{
+                    "name": "requests", "version": "2.31.0", "ecosystem": "PyPI",
+                    "ids": ["CVE-2024-35195"], "aliases": ["CVE-2024-35195"],
+                    "severity": "medium", "purl": "pkg:pypi/requests@2.31.0",
+                    "reachability": "Reachable Dependency",
+                }],
+            }
+            buf_spdx = io.StringIO()
+            with mock.patch.object(sca, "scan", return_value=fake_sca):
+                with redirect_stdout(buf_spdx):
+                    rc_spdx = v4_cli.dispatch_v4("spdx3", [str(root), "--vex-output", str(vex_out), "--json"])
+            self.assertEqual(rc_spdx, 0)
+            vex_doc = json.loads(vex_out.read_text(encoding="utf-8"))
+            vuln_nodes = [n for n in vex_doc.get("@graph", []) if n.get("type") == "security_Vulnerability"]
+            self.assertEqual(len(vuln_nodes), 1)
+
+        sbom_summary: dict = {"vulnerabilities": []}
+        sc_data = {
+            "transitive": {"results": [], "dag_edges": {}, "test_files_excluded": 0, "native_audit": {"scanned_binaries": 4, "findings": []}},
+            "malware_meta": {},
+            "frameworks": {},
+            "license_policy": {},
+        }
+        v4_pipeline._attach_supply_chain_telemetry(sbom_summary, sc_data)
+        self.assertEqual(sbom_summary["transitive_summary"]["native_binaries_scanned"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

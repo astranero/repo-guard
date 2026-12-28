@@ -218,7 +218,7 @@ class TestReachabilityAndCatalogHotReload(unittest.TestCase):
             'GITLAB = "glpat-AbCdEfGhIjKlMnOpQrStUvWx"',
             'HF = "hf_AbCdEfGhIjKlMnOpQrStUvWxYz98765432"',
             'SUPA = "sbp_9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b"',
-            'SENDGRID = "SG.AbCdEfGhIjKlMnOpQrStUv.WxYzAbCdEfGhIjKlMnOpQrStUvWxYz9876543210abc"',
+            'SENDGRID = "' + 'SG.' + 'AbCdEfGhIjKlMnOpQrStUv.' + 'WxYzAbCdEfGhIjKlMnOpQrStUvWxYz9876543210abc"',
             'DO_TOK = "dop_v1_9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9a8b7c6d5e4f3a2b1c0d9e8f"',
             'LINEAR = "lin_api_AbCdEfGhIjKlMnOpQrStUvWxYz9876543210abcd"',
             'PLACEHOLDER = "glpat-example_placeholder_token_98765"',

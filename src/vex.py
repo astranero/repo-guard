@@ -63,25 +63,25 @@ def _classify_vex_disposition(
     cve_id: str,
     reach: str,
     valid_until: str,
-) -> tuple[str, str, str, str]:
-    """Determine `(status, justification, impact, action)` for one vulnerability."""
-    is_kev = bool(vuln.get("kev"))
-    epss = vuln.get("epss")
-    epss_low = epss is None or float(epss) < 0.01
-    if reach in _NOT_AFFECTED_REACH and not is_kev and epss_low:
+) -> tuple[str, str, str, str, str]:
+    """Determine `(status, justification, impact, action, verdict)` using conservative 4-verdict rules."""
+    import reachability_verdicts as rv
+
+    verdict = rv.verdict_from_vuln(vuln)
+    if verdict == rv.VERDICT_UNREACHABLE and rv.allows_auto_vex_not_affected(vuln):
         impact = (
             f"Static reachability classified {vuln.get('name')}@{vuln.get('version')} as "
-            f"'{reach}' with no production import path (valid until {valid_until})."
+            f"'{reach}' (verdict={verdict}) with no production call path (valid until {valid_until})."
         )
-        return "not_affected", "vulnerable_code_not_in_execute_path", impact, ""
-    if reach in _AFFECTED_REACH:
+        return "not_affected", "vulnerable_code_not_in_execute_path", impact, "", verdict
+    if verdict == rv.VERDICT_REACHABLE or reach in _AFFECTED_REACH:
         fix_ver = vuln.get("fixed_version")
         if fix_ver:
             action = f"Upgrade {vuln.get('name')} from {vuln.get('version')} to {fix_ver} or later."
         else:
             action = f"Mitigate or replace {vuln.get('name')}@{vuln.get('version')} per advisory {cve_id}."
-        return "affected", "", "", action
-    return "under_investigation", "", "", ""
+        return "affected", "", "", action, verdict
+    return "under_investigation", "", "", "", verdict
 
 
 def _build_vex_statement(
@@ -97,7 +97,7 @@ def _build_vex_statement(
     default_purl = f"pkg:generic/{vuln.get('name', 'unknown')}@{vuln.get('version', '0')}"
     purl = str(vuln.get("purl") or default_purl)
     reach = str(vuln.get("reachability") or "Potentially Reachable")
-    status, justification, impact, action = _classify_vex_disposition(vuln, cve_id, reach, valid_until)
+    status, justification, impact, action, verdict = _classify_vex_disposition(vuln, cve_id, reach, valid_until)
     other_ids = [a for a in (list(aliases) + list(ids)) if a != cve_id][:5]
     stmt: dict[str, Any] = {
         "vulnerability": {"name": cve_id, "aliases": other_ids},
@@ -108,6 +108,7 @@ def _build_vex_statement(
             "valid_until": valid_until,
             "artifact_sha256": artifact_digest,
             "reachability": reach,
+            "verdict": verdict,
             "kev_at_triage": bool(vuln.get("kev")),
             "epss_at_triage": vuln.get("epss"),
         },
