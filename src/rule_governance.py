@@ -27,7 +27,7 @@ FP_CEILING = 0.10
 PROBATION_CYCLES_TO_DEMOTE = 2
 
 PROTECTED_CATEGORIES = frozenset({
-    "security", "ai_guard", "ai_appsec", "iac", "malware", "supply_chain", "secret",
+    "security", "ai_guard", "ai_appsec", "iac", "malware", "supply_chain", "secret", "dependency",
 })
 PROTECTED_RULE_PREFIXES: tuple[str, ...] = (
     "repo-guard/security/",
@@ -41,6 +41,7 @@ PROTECTED_RULE_PREFIXES: tuple[str, ...] = (
     "repo-guard/ai-guard/",
     "repo-guard/iac/",
     "repo-guard/supply-chain/",
+    "repo-guard/sca/",
     "semgrep/",
     "opengrep/",
     "never-grantable/",
@@ -182,7 +183,8 @@ def evaluate_rule_stats(
         prev = prev_rules.get(rid) if isinstance(prev_rules.get(rid), dict) else {}
         dismissed = by_rule.get(rid, 0)
         active = active_by_rule.get(rid, 0)
-        shown = max(int(prev.get("total_seen") or 0), dismissed + active)
+        prev_seen = int(prev.get("total_seen") or 0)
+        shown = max(prev_seen + active, dismissed + active) if advance_cycle else max(prev_seen, dismissed + active)
         protected = bool(prev.get("protected")) or is_protected_rule(rid, sample_by_rule.get(rid))
         entry = _classify_rule_entry(
             rid, dismissed, shown, prev,

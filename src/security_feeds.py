@@ -417,7 +417,8 @@ def refresh_rule_pack(*, url: str = "", allow_unsigned: bool = False) -> dict[st
     now_iso = utc_now_iso()
     builtin_count = len(security_rule_catalog.PROVIDER_SECRET_PATTERNS) + len(security_rule_catalog.UNIVERSAL_SECURITY_PATTERNS)
     raw = https_get_json(target_url) if target_url else read_json_file(pack_path)
-    if target_url:
+    has_envelope = isinstance(raw, dict) and any(k in raw for k in ("sigstore_bundle", "payload_sha256", "expires_at"))
+    if target_url or has_envelope:
         trust = feed_trust.verify_rule_pack_envelope(raw, allow_unsigned=allow_unsigned, commit_watermark=False)
         if not trust["ok"]:
             return {"status": "error", "error": "; ".join(trust["errors"])}

@@ -92,7 +92,12 @@ def _parse_iso_days_ago(raw: str | None) -> int | None:
         return None
 
 
-def _http_get_json(url: str, timeout: float = 4.0) -> tuple[int, dict[str, Any] | None]:
+_MAX_REGISTRY_BYTES = 4 * 1024 * 1024
+
+
+def _http_get_json(
+    url: str, timeout: float = 4.0, *, max_bytes: int = _MAX_REGISTRY_BYTES,
+) -> tuple[int, dict[str, Any] | None]:
     """Fetch JSON strictly over HTTPS (blocks file:// and custom schemes); returns `(status, data)`."""
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or not parsed.hostname:
@@ -109,9 +114,14 @@ def _http_get_json(url: str, timeout: float = 4.0) -> tuple[int, dict[str, Any] 
         conn.request("GET", target, headers={"User-Agent": "repo-guard-slopsquat/3.0", "Accept": "application/json"})
         resp = conn.getresponse()
         status = int(resp.status)
-        body = resp.read().decode("utf-8", errors="replace")
+        cl_raw = resp.getheader("Content-Length")
+        if cl_raw and cl_raw.isdigit() and int(cl_raw) > max_bytes:
+            return 413, None
+        raw_bytes = resp.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            return 413, None
         if status == 200:
-            payload = json.loads(body)
+            payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
     except (http.client.HTTPException, OSError, ValueError) as exc:
         _LOG.debug("Registry HTTPS request to %s failed: %s", url, exc)
         status, payload = 0, None

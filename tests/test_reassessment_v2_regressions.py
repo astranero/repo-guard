@@ -276,6 +276,71 @@ class TestReassessmentV2Regressions(unittest.TestCase):
             self.assertEqual(drep.files_analyzed, [])
             self.assertEqual(drep.findings, [])
 
+    def test_p12_sbom_parsers_feed_trust_malware_magic_and_rule_governance(self) -> None:
+        import os
+        import tarfile
+        import io
+        from unittest import mock
+        import feed_trust
+        import package_malware
+        import rule_governance
+        import sbom_parsers
+        import security_feeds
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. parse_requirements catches bare, single-bound >/<, and === specs
+            (root / "requirements.txt").write_text(
+                "flask===3.0.1\nrequests>2.0\nurllib3<3\nclick\n", encoding="utf-8",
+            )
+            comps, unp, _ = sbom_parsers.parse_requirements(root)
+            self.assertEqual([(c.name, c.version) for c in comps], [("flask", "3.0.1")])
+            unp_names = " ".join(unp)
+            for name in ("requests", "urllib3", "click"):
+                self.assertIn(name, unp_names)
+
+            # 2. feed_trust record_feed_watermark fails closed on corrupt state & sudden truncation; local envelope verified
+            with mock.patch.dict(os.environ, {"REPO_GUARD_CACHE_DIR": str(root / "cache")}, clear=False):
+                feed_trust.record_feed_watermark("kev", sha256="a" * 64, count=100)
+                with self.assertRaises(ValueError):
+                    feed_trust.record_feed_watermark("kev", sha256="b" * 64, count=10)
+                feed_trust.trust_state_path().write_text("{corrupt", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    feed_trust.record_feed_watermark("kev", sha256="c" * 64, count=100)
+                feed_trust.trust_state_path().unlink()
+                security_feeds.atomic_write_json(
+                    security_feeds.feeds_dir() / "rule-pack.json",
+                    {"version": 1, "expires_at": "2020-01-01T00:00:00Z", "provider_secrets": [], "universal_patterns": []},
+                )
+                res = security_feeds.refresh_rule_pack(allow_unsigned=True)
+                self.assertEqual(res["status"], "error")
+
+            # 3. package_malware validates magic bytes & flags native binary dropped in Python sdist
+            fake_zip = root / "bogus.whl"
+            fake_zip.write_bytes(b"NOT_A_ZIP_HEADER")
+            fake_res = package_malware.scan_package_archive(fake_zip)
+            self.assertTrue(fake_res["sandbox_violations"])
+
+            sdist = root / "demo-1.0.tar.gz"
+            with tarfile.open(sdist, "w:gz") as tf:
+                for nm, blob in (
+                    ("demo-1.0/setup.py", b"from setuptools import setup\nsetup(name='demo')\n"),
+                    ("demo-1.0/demo/evil.so", b"\x7fELF" + b"\x00" * 64),
+                ):
+                    ti = tarfile.TarInfo(nm)
+                    ti.size = len(blob)
+                    tf.addfile(ti, io.BytesIO(blob))
+            sdist_res = package_malware.scan_package_archive(sdist)
+            self.assertTrue(any(f["rule_id"] == "repo-guard/malware/unexpected-native-binary" for f in sdist_res["findings"]))
+
+            # 4. rule_governance protects dependency / sca rules and accumulates total_seen across cycles
+            self.assertTrue(rule_governance.is_protected_rule("repo-guard/sca/cve", {"category": "dependency"}))
+            self.assertTrue(rule_governance.is_protected_rule("custom/dep", {"category": "dependency"}))
+            c1 = rule_governance.record_audit_cycle(root, [{"rule_id": "style/x", "category": "quality", "severity": "low"}] * 4)
+            c2 = rule_governance.record_audit_cycle(root, [{"rule_id": "style/x", "category": "quality", "severity": "low"}] * 4)
+            self.assertEqual(c1["rules"]["style/x"]["total_seen"], 4)
+            self.assertEqual(c2["rules"]["style/x"]["total_seen"], 8)
+
 
 if __name__ == "__main__":
     unittest.main()

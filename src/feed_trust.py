@@ -184,10 +184,20 @@ def verify_rule_pack_envelope(
     return {"ok": ok, "signed": signed, "version": version, "sha256": digest, "errors": errors}
 
 
-def record_feed_watermark(feed_key: str, *, sha256: str, count: int) -> None:
-    """Record SHA-256 and item count watermark for a public upstream feed."""
-    state = load_trust_state()
+def record_feed_watermark(
+    feed_key: str, *, sha256: str, count: int, allow_truncation: bool = False,
+) -> None:
+    """Record SHA-256 and item count watermark for a public upstream feed (fail-closed)."""
+    loaded = _load_trust_state_strict()
+    if loaded["error"]:
+        raise ValueError(loaded["error"])
+    state = loaded["state"]
     prev = state["feeds"].get(feed_key) if isinstance(state["feeds"].get(feed_key), dict) else {}
+    prev_count = int(prev.get("count") or 0)
+    if not allow_truncation and prev_count >= 20 and int(count) < max(1, int(prev_count * 0.5)):
+        raise ValueError(
+            f"Feed truncation guard rejected {feed_key}: count dropped from {prev_count} to {int(count)}"
+        )
     state["feeds"][feed_key] = {
         "version": int(prev.get("version") or 0) + 1,
         "sha256": sha256,

@@ -33,8 +33,8 @@ from sbom_lock_parsers import (
     parse_sri_hash as _parse_sri_hash,
 )
 
-_REQ_PIN_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?\s*==\s*([0-9][^\s;#,\\]*)")
-_REQ_UNPIN_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?\s*(?:[><~!]=|\^|~|\*)")
+_REQ_PIN_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?\s*(?:===|==)\s*([0-9][^\s;#,\\]*)")
+_REQ_UNPIN_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?(?:\s*(?:[><~!]=|[><^~*]|;|$))")
 _REQ_HASH_RE = re.compile(r"--hash=(sha256|sha384|sha512):([0-9a-fA-F]+)")
 _PEP508_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 

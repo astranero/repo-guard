@@ -93,17 +93,8 @@ def _finding(rule_id: str, cwe: str, owasp: str, message: str, loc: tuple[str, i
 
 
 def _dotted(node: ast.AST) -> str:
-    parts: list[str] = []
-    cur: ast.AST | None = node
-    while isinstance(cur, (ast.Attribute, ast.Call)):
-        if isinstance(cur, ast.Call):
-            cur = cur.func
-        else:
-            parts.append(cur.attr)
-            cur = cur.value
-    if isinstance(cur, ast.Name):
-        parts.append(cur.id)
-    return ".".join(reversed(parts))
+    import security_rules
+    return security_rules._dotted_name(node)
 
 
 def _kwmap(call: ast.Call) -> dict[str, ast.AST]:
