@@ -18,17 +18,16 @@ from __future__ import annotations
 import ast
 import http.client
 import json
-import os
 import re
 import ssl
 import sys
-import tempfile
 import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
 import gitignore_filter
+import security_feeds
 
 CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 FIRST_EPSS_URL = "https://api.first.org/data/v1/epss?cve="
@@ -310,36 +309,29 @@ def classify_component_reachability(
 
 def _cache_dir() -> Path:
     """Return local user-scoped cache directory for 24h KEV/EPSS feeds."""
-    d = Path.home() / ".cache" / "repo-guard"
-    try:
-        d.mkdir(parents=True, exist_ok=True)
-        return d
-    except OSError:
-        uid = getattr(os, "getuid", lambda: "user")()
-        fallback = Path(tempfile.gettempdir()) / f"repo-guard-{uid}"
-        fallback.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return fallback
+    return security_feeds.cache_root()
 
 
-def _read_fresh_kev_cache(cache_file: Path) -> set[str] | None:
-    """Return cached KEV CVE IDs if `cache_file` exists and is within TTL, else None."""
+def _read_kev_cache(cache_file: Path, *, max_age: float | None = CACHE_TTL_SECONDS) -> set[str] | None:
+    """Return cached KEV CVE IDs if `cache_file` is readable and within `max_age` (None = any age)."""
     if not cache_file.is_file():
         return None
     try:
-        if (time.time() - cache_file.stat().st_mtime) >= CACHE_TTL_SECONDS:
+        if max_age is not None and (time.time() - cache_file.stat().st_mtime) >= max_age:
             return None
         data = json.loads(cache_file.read_text(encoding="utf-8"))
-        return set(data.get("cves") or ())
-    except Exception:
+        cves = {str(c).upper() for c in (data.get("cves") or ()) if c}
+        return cves or None
+    except (OSError, ValueError, TypeError, AttributeError):
         return None
 
 
 def _write_kev_cache(cache_file: Path, cves: set[str]) -> None:
-    """Persist fetched KEV CVE IDs to disk cache, ignoring I/O errors."""
+    """Atomically persist fetched KEV CVE IDs to disk cache, ignoring I/O errors."""
     try:
-        cache_file.write_text(json.dumps({"cves": sorted(cves)}), encoding="utf-8")
+        security_feeds.atomic_write_json(cache_file, {"cves": sorted(cves)})
     except OSError:
-        pass
+        return
 
 
 def _https_get_json(url: str, timeout: float = HTTP_TIMEOUT) -> dict[str, Any] | None:
@@ -367,23 +359,25 @@ def _https_get_json(url: str, timeout: float = HTTP_TIMEOUT) -> dict[str, Any] |
 
 
 def fetch_kev_set(*, allow_network: bool = True) -> set[str]:
-    """Return the set of CISA KEV CVE IDs (24h cached, graceful offline fallback)."""
+    """Return the set of CISA KEV CVE IDs (24h cached, stale-disk fallback before bundled snapshot)."""
     cache_file = _cache_dir() / "cisa-kev.json"
-    cached = _read_fresh_kev_cache(cache_file)
+    cached = _read_kev_cache(cache_file, max_age=CACHE_TTL_SECONDS)
     if cached is not None:
         return cached
-    if not allow_network:
-        return set(_BUNDLED_KEV_SNAPSHOT)
-    payload = _https_get_json(CISA_KEV_URL)
-    if payload:
-        cves = {
-            str(v.get("cveID")).upper()
-            for v in (payload.get("vulnerabilities") or ())
-            if isinstance(v, dict) and v.get("cveID")
-        }
-        if cves:
-            _write_kev_cache(cache_file, cves)
-            return cves
+    if allow_network:
+        payload = _https_get_json(CISA_KEV_URL)
+        if payload:
+            cves = {
+                str(v.get("cveID")).upper()
+                for v in (payload.get("vulnerabilities") or ())
+                if isinstance(v, dict) and v.get("cveID")
+            }
+            if cves:
+                _write_kev_cache(cache_file, cves)
+                return cves
+    stale = _read_kev_cache(cache_file, max_age=None)
+    if stale is not None:
+        return stale
     return set(_BUNDLED_KEV_SNAPSHOT)
 
 
@@ -399,17 +393,77 @@ def _fetch_epss_batch(batch: list[str]) -> dict[str, float] | None:
     return batch_scores
 
 
-def fetch_epss_scores(cve_ids: list[str], *, allow_network: bool = True) -> dict[str, float]:
-    """Fetch FIRST EPSS v4 30-day exploitation probabilities for `cve_ids`."""
-    clean = sorted({c.upper() for c in cve_ids if c and c.upper().startswith("CVE-")})
-    if not clean or not allow_network:
+def _read_epss_disk_cache(cache_file: Path) -> dict[str, dict[str, float]]:
+    """Load persisted EPSS score entries `{cve: {'score': float, 'ts': float}}` safely."""
+    raw = security_feeds.read_json_file(cache_file)
+    entries = raw.get("scores") if isinstance(raw, dict) else None
+    if not isinstance(entries, dict):
         return {}
-    scores: dict[str, float] = {}
-    for offset in range(0, len(clean), 50):
-        batch_scores = _fetch_epss_batch(clean[offset:offset + 50])
+    out: dict[str, dict[str, float]] = {}
+    for cve, meta in entries.items():
+        if isinstance(meta, dict) and isinstance(meta.get("score"), (int, float)):
+            out[str(cve).upper()] = {"score": float(meta["score"]), "ts": float(meta.get("ts") or 0.0)}
+    return out
+
+
+def _write_epss_disk_cache(cache_file: Path, entries: dict[str, dict[str, float]]) -> None:
+    """Persist up to 2,000 most-recent EPSS cache entries atomically, ignoring I/O errors."""
+    ordered = sorted(entries.items(), key=lambda kv: kv[1].get("ts", 0.0), reverse=True)[:2000]
+    try:
+        security_feeds.atomic_write_json(cache_file, {"scores": dict(ordered)})
+    except OSError:
+        return
+
+
+def _fetch_missing_epss(
+    missing: list[str],
+    disk: dict[str, dict[str, float]],
+    now: float,
+    cache_file: Path,
+) -> dict[str, float]:
+    """Fetch uncached EPSS CVE scores in batches of 50 and persist updates atomically."""
+    fetched: dict[str, float] = {}
+    for offset in range(0, len(missing), 50):
+        batch_scores = _fetch_epss_batch(missing[offset:offset + 50])
         if batch_scores is None:
             break
-        scores.update(batch_scores)
+        fetched.update(batch_scores)
+    if fetched:
+        for cve, val in fetched.items():
+            disk[cve] = {"score": val, "ts": now}
+        _write_epss_disk_cache(cache_file, disk)
+    return fetched
+
+
+def _partition_epss_cache(
+    clean: list[str], disk: dict[str, dict[str, float]], now: float,
+) -> tuple[dict[str, float], list[str]]:
+    """Split CVE IDs into fresh cached scores and stale/missing IDs."""
+    fresh: dict[str, float] = {}
+    missing: list[str] = []
+    for cve in clean:
+        entry = disk.get(cve)
+        if entry is not None and (now - entry["ts"]) < CACHE_TTL_SECONDS:
+            fresh[cve] = entry["score"]
+        else:
+            missing.append(cve)
+    return fresh, missing
+
+
+def fetch_epss_scores(cve_ids: list[str], *, allow_network: bool = True) -> dict[str, float]:
+    """Fetch FIRST EPSS v4 30-day exploitation probabilities with 24h atomic disk cache."""
+    clean = sorted({c.upper() for c in cve_ids if c and c.upper().startswith("CVE-")})
+    if not clean:
+        return {}
+    cache_file = _cache_dir() / "epss-cache.json"
+    disk = _read_epss_disk_cache(cache_file)
+    now = time.time()
+    scores, missing = _partition_epss_cache(clean, disk, now)
+    if missing and allow_network:
+        scores.update(_fetch_missing_epss(missing, disk, now, cache_file))
+    for cve in missing:
+        if cve not in scores and cve in disk:
+            scores[cve] = disk[cve]["score"]
     return scores
 
 

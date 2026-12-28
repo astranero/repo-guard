@@ -181,10 +181,10 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
                 opener.open(f"{base}/api/file?file=../../etc/passwd&line=1", timeout=5)
             self.assertEqual(trav.exception.code, 403)
 
-            # GET /api/mcp-info lists all 12 MCP tools
+            # GET /api/mcp-info lists all 13 MCP tools
             with opener.open(f"{base}/api/mcp-info", timeout=10) as resp:
                 minfo = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(len(minfo["tools"]), 12)
+                self.assertEqual(len(minfo["tools"]), 13)
 
             # POST /api/analyze switches live to beta-vuln and embeds full SPA report
             req = urllib.request.Request(
@@ -300,7 +300,7 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
             with opener.open(tr_req, timeout=10) as resp:
                 tr_res = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(tr_res["ok"])
-                self.assertTrue((ws / "beta-vuln" / ".ai" / "rule-feedback.jsonl").is_file())
+                self.assertTrue((ws / "beta-vuln" / ".repo-guard" / "rule-feedback.jsonl").is_file())
 
             vex_req = urllib.request.Request(
                 f"{base}/api/vex/statement",
@@ -316,7 +316,7 @@ class TestExpandedMcpAndWorkbench(unittest.TestCase):
             with opener.open(vex_req, timeout=10) as resp:
                 vex_res = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(vex_res["ok"])
-                self.assertTrue((ws / "alpha-py" / ".ai" / "vex.openvex.json").is_file())
+                self.assertTrue((ws / "alpha-py" / ".repo-guard" / "vex.openvex.json").is_file())
 
             # POST /api/scans (202 Accepted) + GET /api/scans/{id}/stream (SSE)
             scan_req = urllib.request.Request(

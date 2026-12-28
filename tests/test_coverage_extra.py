@@ -233,7 +233,7 @@ class TestMains(unittest.TestCase):
             "claude": self.root / "CLAUDE.md",
             "agents": self.root / "AGENTS.md",
             "cursor": self.root / ".cursorrules",
-            "conventions": self.root / ".ai" / "rules" / "conventions.md",
+            "conventions": self.root / ".repo-guard" / "rules" / "conventions.md",
         }
         for fmt, path in cases.items():
             _run_main(tx, [p, "--format", fmt])
@@ -342,8 +342,8 @@ class TestTasteExtras(unittest.TestCase):
             pass
         finally:
             sys.argv = old
-        # Feedback must be persisted to the .ai memory log, and acknowledged.
-        log = root / ".ai" / "memory" / "feedback-log.json"
+        # Feedback must be persisted to the .repo-guard feedback log, and acknowledged.
+        log = root / ".repo-guard" / "feedback-log.json"
         self.assertTrue(log.exists(), "feedback log not written")
         self.assertIn("test", log.read_text())
 

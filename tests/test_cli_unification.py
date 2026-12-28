@@ -90,7 +90,7 @@ class TestFlagOrderingAndSingleFile(unittest.TestCase):
 
         base = _run_cli("baseline", "--no-security", str(self.root))
         self.assertEqual(base.returncode, 0, base.stderr)
-        self.assertTrue((self.root / ".ai" / "quality-baseline.json").is_file())
+        self.assertTrue((self.root / ".repo-guard" / "quality-baseline.json").is_file())
 
 
 class TestCliSarifAndHtmlReporters(unittest.TestCase):
@@ -141,11 +141,12 @@ class TestPurePythonScaffoldingCommands(unittest.TestCase):
             (root / "pyproject.toml").write_text('[project]\nname = "existing"\n')
             (root / "main.py").write_text('"""Main."""\n\n\ndef run() -> int:\n    """Run."""\n    return 1\n')
 
-            # init
+            # init (command-backed AGENTS.md + CLAUDE.md symlink, no .ai/ hub)
             p_init = _run_cli("init", "--dir", str(root))
             self.assertEqual(p_init.returncode, 0, p_init.stderr)
-            self.assertTrue((root / ".ai" / "INDEX.md").is_file())
-            self.assertTrue((root / ".ai" / "rules" / "conventions.md").is_file())
+            self.assertTrue((root / "AGENTS.md").is_file())
+            self.assertTrue((root / "CLAUDE.md").is_symlink())
+            self.assertFalse((root / ".ai").exists())
 
             # ci (valid + injection rejection)
             p_ci = _run_cli("ci", "--threshold", "85", str(root))
@@ -160,17 +161,16 @@ class TestPurePythonScaffoldingCommands(unittest.TestCase):
             p_bad_ci = _run_cli("ci", str(root), "--threshold", "70; rm -rf /")
             self.assertEqual(p_bad_ci.returncode, 2)
 
-            # sync (before and after adding aligned rule files)
-            p_sync_warn = _run_cli("sync", str(root))
-            self.assertEqual(p_sync_warn.returncode, 0)
-            self.assertIn("issue(s) found", p_sync_warn.stdout)
-
-            (root / "AGENTS.md").write_text("# AGENTS.md\nUse snake_case.\n")
-            (root / "CLAUDE.md").symlink_to("AGENTS.md")
-            (root / ".cursorrules").write_text("Use snake_case.\n")
+            # sync (passes cleanly right after init; warns when CLAUDE.md symlink is broken)
             p_sync_ok = _run_cli("sync", "--dir", str(root))
             self.assertEqual(p_sync_ok.returncode, 0)
             self.assertIn("aligned and valid", p_sync_ok.stdout)
+
+            (root / "CLAUDE.md").unlink()
+            p_sync_warn = _run_cli("sync", str(root))
+            self.assertEqual(p_sync_warn.returncode, 0)
+            self.assertIn("issue(s) found", p_sync_warn.stdout)
+            (root / "CLAUDE.md").symlink_to("AGENTS.md")
 
             # health
             p_health = _run_cli("health", "--no-security", str(root))
@@ -181,7 +181,8 @@ class TestPurePythonScaffoldingCommands(unittest.TestCase):
             # new
             p_new = _run_cli("new", "fresh-app", "--lang", "py", "--dir", tmp)
             self.assertEqual(p_new.returncode, 0, p_new.stderr)
-            self.assertTrue((pathlib.Path(tmp) / "fresh-app" / ".ai" / "INDEX.md").is_file())
+            self.assertTrue((pathlib.Path(tmp) / "fresh-app" / "AGENTS.md").is_file())
+            self.assertFalse((pathlib.Path(tmp) / "fresh-app" / ".ai").exists())
             self.assertTrue((pathlib.Path(tmp) / "fresh-app" / "README.md").is_file())
 
 

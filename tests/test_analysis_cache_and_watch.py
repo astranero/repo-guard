@@ -101,12 +101,15 @@ class TestLiveFileWatcherAndSse(unittest.TestCase):
             (root / "src" / "main.py").write_text("x = 1\n", encoding="utf-8")
             (root / ".ai").mkdir()
             (root / ".ai" / "rule-feedback.jsonl").write_text("{}\n", encoding="utf-8")
+            (root / ".repo-guard").mkdir()
+            (root / ".repo-guard" / "rule-feedback.jsonl").write_text("{}\n", encoding="utf-8")
             (root / ".repo-guard-baseline.json").write_text("{}\n", encoding="utf-8")
             (root / ".tmp-atomic.py").write_text("x = 2\n", encoding="utf-8")
 
             snap = dashboard_server._snapshot_watch_tree(root)
             self.assertIn("src/main.py", snap)
             self.assertNotIn(".ai/rule-feedback.jsonl", snap)
+            self.assertNotIn(".repo-guard/rule-feedback.jsonl", snap)
             self.assertNotIn(".repo-guard-baseline.json", snap)
             self.assertNotIn(".tmp-atomic.py", snap)
 

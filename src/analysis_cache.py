@@ -10,7 +10,7 @@ hooks by caching per-file `SlopFinding` lists keyed strictly by:
   - POSIX relative path (governs test-file and language rules)
   - Exact raw file content SHA-256 (never mtime-only)
 
-Any edit to source code, `.ai/config.json`, taste baseline, or detector code
+Any edit to source code, `.repo-guard/config.json`, taste baseline, or detector code
 invalidates affected entries automatically. All SQLite errors degrade gracefully
 to a cache miss so scans never fail on read-only or sandboxed filesystems.
 """
@@ -37,6 +37,8 @@ _ENGINE_FILES = (
     "cognitive_complexity.py",
     "cognitive_rules.py",
     "secret_engine.py",
+    "security_feeds.py",
+    "security_rule_catalog.py",
     "security_rules.py",
     "slop_models.py",
     "slop_python.py",
@@ -89,10 +91,11 @@ def _source_files_fingerprint() -> str:
 
 
 def engine_fingerprint() -> str:
-    """Return a deterministic fingerprint of detector code + active parser flags."""
+    """Return a deterministic fingerprint of detector code, parser flags, and active feeds."""
+    import security_feeds
     import ts_engine
 
-    return f"{_source_files_fingerprint()}-ts{int(bool(ts_engine.HAS_TS))}"
+    return f"{_source_files_fingerprint()}-ts{int(bool(ts_engine.HAS_TS))}-{security_feeds.feeds_digest()}"
 
 
 def config_fingerprint(cfg: dict[str, Any] | None, taste: dict[str, Any] | None = None) -> str:

@@ -239,6 +239,21 @@ def _cmd_verify_secrets(argv: list[str]) -> int:
     return 1 if res.get("status") == "verified_active" else 0
 
 
+def _cmd_value_stream(argv: list[str]) -> int:
+    """Run DORA 2025 local value-stream, test-integrity & primary bottleneck diagnosis."""
+    import value_stream
+
+    p = argparse.ArgumentParser(prog="repo-guard value-stream")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    rep = value_stream.analyze_repo_value_stream(Path(args.path))
+    bn = rep.get("primary_bottleneck") or {}
+    headline = f"Value Stream flow: {rep.get('flow_score', 100.0)}/100 · Primary bottleneck: {bn.get('title', 'None')}"
+    _emit_json_or_summary(rep, args.as_json, headline)
+    return 0
+
+
 _V4_HANDLERS = {
     "daemon": lambda a: __import__("query_engine").cmd_daemon(a),
     "lsp": lambda a: __import__("lsp_server").cmd_lsp(a),
@@ -254,6 +269,9 @@ _V4_HANDLERS = {
     "csaf-vex": _cmd_csaf_vex,
     "malware": _cmd_malware,
     "verify-secrets": _cmd_verify_secrets,
+    "value-stream": _cmd_value_stream,
+    "update": lambda a: __import__("security_updater").cmd_update(a),
+    "install-plugin": lambda a: __import__("plugin_installer").cmd_install_plugin(a),
 }
 
 

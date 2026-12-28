@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import cli_scaffolding
+import state_paths
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,7 +43,7 @@ def parse_check_args(args: Sequence[str]) -> tuple[argparse.Namespace | None, in
     parser.add_argument("--no-security", action="store_true", help="Skip Semgrep SAST pass")
     parser.add_argument("--no-ai-guard", action="store_true", help="Skip AI-guard, CI/CD & Dockerfile checks")
     parser.add_argument("--scan-history", action="store_true", help="Scan git commit history for leaked secrets")
-    parser.add_argument("--record-history", action="store_true", help="Append metrics snapshot to .ai/metrics-history.jsonl")
+    parser.add_argument("--record-history", action="store_true", help="Append metrics snapshot to .repo-guard/metrics-history.jsonl")
     parser.add_argument("--security-timeout", type=int, default=60, help="Semgrep timeout in seconds")
     parser.add_argument("--format", dest="output_format", choices=["text", "json", "sarif", "agent-plan"], default="text", help="Stdout output format")
     parser.add_argument("--sarif", dest="sarif_path", default=None, help="Write SARIF 2.1.0 report")
@@ -396,8 +397,8 @@ def _collect_sbom_and_sca(
 def _validate_living_vex_file(
     tpath: Path, inventory: Any, sbom_summary: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Validate `.ai/vex.openvex.json` against enriched SBOM vulns, returning any findings."""
-    vex_file = tpath / ".ai" / "vex.openvex.json"
+    """Validate `.repo-guard/vex.openvex.json` (or `.ai/` fallback) against enriched SBOM vulns."""
+    vex_file = state_paths.resolve_read_path(tpath, "vex.openvex.json")
     if not vex_file.is_file():
         return []
     import vex as _vex
@@ -424,7 +425,7 @@ def _enrich_telemetry(
     import reachability as _reach
 
     exposure = getattr(parsed, "exposure", None) or (cfg.get("sbom") or {}).get("exposure", "internal")
-    has_vex = (tpath / ".ai" / "vex.openvex.json").is_file()
+    has_vex = state_paths.resolve_read_path(tpath, "vex.openvex.json").is_file()
     scan_hist = bool(getattr(parsed, "scan_history", False))
     can_overlap_forensics = not parsed.diff_range and not has_vex and not scan_hist
 
@@ -462,16 +463,16 @@ def _run_enrichment_if_full(
     parsed: argparse.Namespace,
     tpath: Path,
     state: dict[str, Any],
-) -> dict[str, Any]:
-    """Run concurrent v4.0 engines on full-repo scans and append findings in place."""
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run concurrent v4.0 engines on full-repo scans and return `(arch_summary, value_stream)`."""
     if parsed.diff_range:
-        return {}
+        return {}, {}
     import v4_pipeline
     v4_findings, arch_summary = v4_pipeline.run_v4_enrichment(
         tpath, state, include_ai_guard=not parsed.no_ai_guard,
     )
     state["findings"].extend(v4_findings)
-    return arch_summary
+    return arch_summary, dict(state.get("value_stream") or {})
 
 
 def _compute_check_scores(
@@ -506,22 +507,18 @@ def assemble_check_context(
     import security_rules as _sec_rules
 
     findings = collect_detector_findings(reports)
-    inventory, extra_findings, ai_guard_meta, sca_findings, sca_note, sca_vulns = (
-        _collect_sbom_and_sca(tpath, cfg, parsed)
-    )
+    inventory, extra_findings, ai_guard_meta, sca_findings, sca_note, sca_vulns = _collect_sbom_and_sca(tpath, cfg, parsed)
     findings.extend(extra_findings)
     findings.extend(sca_findings)
 
     sbom_summary = inventory.to_summary_dict(sca_vulns)
     forensics, history, pre_metrics = _enrich_telemetry(tpath, parsed, findings, inventory, sbom_summary, cfg)
-    arch_health_summary = _run_enrichment_if_full(
-        parsed, tpath, {
-            "inventory": inventory, "sbom_summary": sbom_summary, "ai_guard_meta": ai_guard_meta,
-            "forensics": forensics, "findings": findings, "sca_vulns": sca_vulns, "cfg": cfg,
-        },
-    )
-    findings = [_sec_rules.enrich_finding(f) for f in findings]
-    findings, baselined = apply_baseline_and_sort(tpath, findings)
+    enrich_state = {
+        "inventory": inventory, "sbom_summary": sbom_summary, "ai_guard_meta": ai_guard_meta,
+        "forensics": forensics, "findings": findings, "sca_vulns": sca_vulns, "cfg": cfg,
+    }
+    arch_health_summary, value_stream_summary = _run_enrichment_if_full(parsed, tpath, enrich_state)
+    findings, baselined = apply_baseline_and_sort(tpath, [_sec_rules.enrich_finding(f) for f in findings])
     if parsed.html_path:
         attach_snippets(tpath, findings)
 
@@ -531,6 +528,8 @@ def assemble_check_context(
         else evaluate_maintainability(tpath, findings, cfg, parsed.diff_range)
     )
     scores, q_num, d_num = _compute_check_scores(reports, findings, agg, sbom_summary, arch_health_summary)
+    if isinstance(value_stream_summary.get("flow_score"), (int, float)):
+        scores["flow"] = value_stream_summary["flow_score"]
     if getattr(parsed, "record_history", False):
         import git_forensics as _gf
         _gf.record_history(tpath, scores, findings, agg)
@@ -549,6 +548,7 @@ def assemble_check_context(
         "sca_note": sca_note, "sca_vulns": sca_vulns, "inventory": inventory,
         "sbom_summary": sbom_summary, "ai_guard_meta": ai_guard_meta,
         "forensics": forensics, "history": history, "arch_health": arch_health_summary,
+        "value_stream": value_stream_summary,
         "gate_info": {"passed": not gate_failed, "threshold": parsed.threshold, "reasons": reasons},
         "baselined": baselined, "gate_failed": gate_failed,
         "print_cov": lambda: [print(line) for line in cov_lines],

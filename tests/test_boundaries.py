@@ -114,7 +114,7 @@ class TestAssertionDensityBoundary(unittest.TestCase):
     def test_no_test_functions_does_not_divide_by_zero(self):
         root = mkproj({"a.py": "def f():\n    return 1\n",
                        "test_a.py": "# no test functions here\nassert True\n"})
-        st.analyze_structure(root)   # must not raise
+        self.assertIsInstance(st.analyze_structure(root), list)
 
 
 class TestStructureScoreCap(unittest.TestCase):
@@ -124,10 +124,9 @@ class TestStructureScoreCap(unittest.TestCase):
         big = "\n".join(f"x{i} = {i}" for i in range(700))
         # Include a real test file so the §2.5 testing findings do not also
         # deduct — this isolates the god-file cap.
-        root = mkproj({"AGENTS.md": "# a\n", "README.md": "# r\n",
+        root = mkproj({"AGENTS.md": "# a\nRun `pytest`\n", "README.md": "# r\n",
                        "big1.py": big, "big2.py": big,
                        "test_big.py": "def test_a():\n    assert True\n"})
-        (root / ".ai").mkdir(exist_ok=True)
         (root / "CLAUDE.md").symlink_to("AGENTS.md")
         findings = st.analyze_structure(root)
         self.assertEqual([f for f in findings if "Large file" not in f.message], [],

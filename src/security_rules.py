@@ -21,6 +21,7 @@ import re
 from bisect import bisect_right
 from typing import Any
 
+import security_feeds
 from security_rule_catalog import (
     CATEGORY_META as _CATEGORY_META,
     PLACEHOLDER_MARKERS as _PLACEHOLDER_MARKERS,
@@ -78,27 +79,41 @@ def _offset_in_ranges(offset: int, starts: list[int], ranges: list[tuple[int, in
     return pos >= 0 and ranges[pos][0] <= offset < ranges[pos][1]
 
 
+def _match_in_comment(
+    line: str,
+    start_col: int,
+    byte_offset: int,
+    comment_starts: list[int],
+    comment_ranges: list[tuple[int, int]] | None,
+) -> bool:
+    """Return True when a regex match at `start_col` falls inside a parsed comment range."""
+    if not comment_ranges:
+        return False
+    m_byte = byte_offset + len(line[:start_col].encode("utf-8"))
+    return _offset_in_ranges(m_byte, comment_starts, comment_ranges)
+
+
 def _match_provider_secret_line(
     line: str,
     byte_offset: int,
     comment_starts: list[int],
     comment_ranges: list[tuple[int, int]] | None,
+    patterns: tuple[tuple[str, str, re.Pattern[str]], ...] | None = None,
 ) -> tuple[str, str] | None:
     """Return `(label, cwe)` for the first non-placeholder provider secret on `line`, else None."""
     stripped = line.strip()
     if not stripped or stripped.startswith(("#", "//", "/*", "*")):
         return None
-    for label, cwe, pattern in _PROVIDER_SECRET_PATTERNS:
+    active = patterns if patterns is not None else security_feeds.get_provider_secret_patterns(_PROVIDER_SECRET_PATTERNS)
+    for label, cwe, pattern in active:
         match = pattern.search(line)
         if not match:
             continue
         token = match.group(1) if match.lastindex else match.group(0)
         if label != "Private Key Material" and is_placeholder_secret(token):
             continue
-        if comment_ranges:
-            m_byte = byte_offset + len(line[:match.start()].encode("utf-8"))
-            if _offset_in_ranges(m_byte, comment_starts, comment_ranges):
-                continue
+        if _match_in_comment(line, match.start(), byte_offset, comment_starts, comment_ranges):
+            continue
         return label, cwe
     return None
 
@@ -113,11 +128,12 @@ def scan_provider_secrets(
     findings: list[SlopFinding] = []
     seen = set(existing_lines or ())
     starts = [s for s, _ in (comment_ranges or ())]
+    active_patterns = security_feeds.get_provider_secret_patterns(_PROVIDER_SECRET_PATTERNS)
     byte_offset = 0
     for idx, raw_line in enumerate(source.split("\n"), 1):
         line = raw_line.rstrip("\r")
         if idx not in seen:
-            hit = _match_provider_secret_line(line, byte_offset, starts, comment_ranges)
+            hit = _match_provider_secret_line(line, byte_offset, starts, comment_ranges, active_patterns)
             if hit:
                 seen.add(idx)
                 findings.append(SlopFinding(
@@ -363,22 +379,20 @@ def _scan_universal_line(
     idx: int,
     byte_offset: int,
     rel_path: str,
-    starts: list[int],
-    comment_ranges: list[tuple[int, int]] | None,
+    comment_ctx: tuple[list[int], list[tuple[int, int]] | None],
+    patterns: tuple[tuple[str, str, str, re.Pattern[str]], ...] | None = None,
 ) -> list[SlopFinding]:
     """Match offline OWASP/CWE patterns on a single non-comment source line."""
     stripped = line.strip()
     if not stripped or stripped.startswith(("//", "/*", "*", "#")):
         return []
+    starts, comment_ranges = comment_ctx
     hits: list[SlopFinding] = []
-    for sev, cwe, desc, pattern in _UNIVERSAL_SECURITY_PATTERNS:
+    active = patterns if patterns is not None else security_feeds.get_universal_security_patterns(_UNIVERSAL_SECURITY_PATTERNS)
+    for sev, cwe, desc, pattern in active:
         match = pattern.search(line)
-        if not match:
+        if not match or _match_in_comment(line, match.start(), byte_offset, starts, comment_ranges):
             continue
-        if comment_ranges:
-            m_byte = byte_offset + len(line[:match.start()].encode("utf-8"))
-            if _offset_in_ranges(m_byte, starts, comment_ranges):
-                continue
         hits.append(SlopFinding(
             severity=sev, category="security", message=f"{desc} [{cwe}]",
             file=rel_path, line=idx, confidence=0.88,
@@ -393,11 +407,12 @@ def scan_universal_security_patterns(
 ) -> list[SlopFinding]:
     """Run offline OWASP/CWE security checks on non-Python files outside comments."""
     findings: list[SlopFinding] = []
-    starts = [s for s, _ in (comment_ranges or ())]
+    comment_ctx = ([s for s, _ in (comment_ranges or ())], comment_ranges)
+    active_patterns = security_feeds.get_universal_security_patterns(_UNIVERSAL_SECURITY_PATTERNS)
     byte_offset = 0
     for idx, raw_line in enumerate(source.split("\n"), 1):
         line = raw_line.rstrip("\r")
-        findings.extend(_scan_universal_line(line, idx, byte_offset, rel_path, starts, comment_ranges))
+        findings.extend(_scan_universal_line(line, idx, byte_offset, rel_path, comment_ctx, active_patterns))
         byte_offset += len(raw_line.encode("utf-8")) + 1
     return findings
 

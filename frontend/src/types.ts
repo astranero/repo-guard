@@ -1,6 +1,17 @@
-export type Severity = 'high' | 'medium' | 'low' | 'info'
+import type { DoraFlowMetrics, ValueStreamReport } from './valueStreamTypes'
+export type {
+  AiVsHumanFlow,
+  BottleneckItem,
+  CapabilityItem,
+  DoraFlowMetrics,
+  FrictionSummary,
+  TabId,
+  TestIntegritySummary,
+  ValueStreamCapabilities,
+  ValueStreamReport,
+} from './valueStreamTypes'
 
-export type TabId = 'portfolio' | 'overview' | 'issues' | 'codebase' | 'security' | 'packages'
+export type Severity = 'high' | 'medium' | 'low' | 'info'
 
 export type ScopeMode = 'branch' | 'full'
 
@@ -37,6 +48,7 @@ export interface Scores {
   structure?: number | null
   sbom?: number | null
   architecture?: number | null
+  flow?: number | null
 }
 
 export interface GateInfo {
@@ -320,6 +332,7 @@ export interface Forensics {
   hotspots?: ForensicHotspot[]
   change_coupling?: ChangeCoupling[]
   bus_factor_risks?: BusFactorRisk[]
+  dora?: DoraFlowMetrics
 }
 
 export interface GitDiffScope {
@@ -378,6 +391,7 @@ export interface SpaReport {
   ai_guard: AiGuardMeta
   forensics: Forensics
   arch_health?: ArchHealthReport
+  value_stream?: ValueStreamReport
   history: Array<Record<string, number | string>>
   baselined: number
   findings: Finding[]

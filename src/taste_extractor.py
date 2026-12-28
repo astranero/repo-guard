@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import gitignore_filter
+import state_paths
 from taste_python import HAS_LIBCST, PythonConventionExtractor, PythonFileVisitor
 from taste_render import (
     Convention,
@@ -62,11 +63,12 @@ _ROOT_FORMATS = {
     "claude": (format_claude_md, "CLAUDE.md"),
     "cursor": (format_cursorrules, ".cursorrules"),
 }
-_AI_FORMATS = {
+_STATE_FORMATS = {
     "taste": (format_taste_md, "taste.md"),
     "skills": (format_skills, "skills/project-skills.md"),
     "conventions": (format_conventions_md, "rules/conventions.md"),
 }
+_ALL_MODE_NAMES = ("agents", "claude", "taste", "skills", "conventions")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -80,10 +82,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--format",
         choices=["taste", "claude", "cursor", "agents", "skills", "conventions", "all", "json"],
-        default="all",
-        help="Output format",
+        default="taste",
+        help="Output format (default: taste -> .repo-guard/taste.md)",
     )
-    parser.add_argument("--output", "-o", default=None, help="Output directory (default: <path>/.ai/)")
+    parser.add_argument("--output", "-o", default=None, help="Output directory (default: <path>/.repo-guard/)")
     parser.add_argument(
         "--feedback", "-f", default=None,
         help="Record feedback: accept or reject a convention pattern",
@@ -119,19 +121,21 @@ def _detect_language(root: Path) -> str:
 
 
 def _load_and_append_feedback(root: Path, feedback_arg: str) -> list[dict[str, Any]]:
-    """Persist a new accept/reject feedback entry and return all recorded entries."""
-    feedback_dir = root / ".ai" / "memory"
-    feedback_dir.mkdir(parents=True, exist_ok=True)
-    feedback_log = feedback_dir / "feedback-log.json"
+    """Persist a new accept/reject feedback entry to `.repo-guard/feedback-log.json`."""
+    read_log = state_paths.resolve_read_path(
+        root, "feedback-log.json", legacy_parts=("memory", "feedback-log.json"),
+    )
+    feedback_log = state_paths.state_path(root, "feedback-log.json")
+    feedback_log.parent.mkdir(parents=True, exist_ok=True)
 
     parts = feedback_arg.split(" ", 1)
     action = parts[0] if parts[0] in ("accept", "reject") else "unknown"
     pattern = parts[1] if len(parts) > 1 else feedback_arg
 
     feedback_data: list[dict[str, Any]] = []
-    if feedback_log.exists():
+    if read_log.exists():
         try:
-            feedback_data = json.loads(feedback_log.read_text())
+            feedback_data = json.loads(read_log.read_text())
         except (json.JSONDecodeError, ValueError):
             feedback_data = []
 
@@ -178,14 +182,15 @@ def _apply_feedback_decay(profile: TasteProfile, feedback_data: list[dict[str, A
 
 
 def _write_outputs(profile: TasteProfile, root: Path, output_arg: str | None, fmt: str) -> None:
-    """Write requested convention files to project root and `.ai/` output directory."""
-    output_dir = Path(output_arg) if output_arg else root / ".ai"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "rules").mkdir(exist_ok=True)
-
-    all_formats = {**_ROOT_FORMATS, **_AI_FORMATS}
-    selected = list(all_formats.items()) if fmt == "all" else [(fmt, all_formats[fmt])]
+    """Write requested convention files to project root and `.repo-guard/` state directory."""
+    output_dir = Path(output_arg) if output_arg else state_paths.state_path(root)
+    all_formats = {**_ROOT_FORMATS, **_STATE_FORMATS}
     is_all = fmt == "all"
+    selected = (
+        [(name, all_formats[name]) for name in _ALL_MODE_NAMES]
+        if is_all
+        else [(fmt, all_formats[fmt])]
+    )
     for name, (formatter, relpath) in selected:
         filepath = (root / relpath) if name in _ROOT_FORMATS else (output_dir / relpath)
         display = _write_output_file(

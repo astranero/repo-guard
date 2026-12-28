@@ -8,6 +8,7 @@ import {
   overallScore,
 } from '../lib/format'
 import { CategoryJumpStrip, OverviewHero, type PillarItem } from './overview/OverviewHero'
+import { PrimaryBottleneckCard } from './overview/PrimaryBottleneckCard'
 import { OverviewControlsCard, OverviewHealthCard, OverviewPriorityList } from './overview/OverviewSections'
 
 interface OverviewViewProps {
@@ -82,6 +83,12 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         onSelectFinding={onSelectFinding}
         onNavigateTab={onNavigateTab}
         onCopyAiPlan={onCopyAiPlan}
+      />
+
+      <PrimaryBottleneckCard
+        valueStream={report.value_stream}
+        onNavigateTab={onNavigateTab}
+        onFilterFile={(file) => onFilterIssues({ file })}
       />
 
       <CategoryJumpStrip findings={findings} onFilterCategory={(category) => onFilterIssues({ category })} />

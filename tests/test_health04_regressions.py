@@ -58,7 +58,7 @@ def _write_files(root: pathlib.Path, files: dict[str, str]) -> pathlib.Path:
 def _make_clean_ai_ready_repo(root: pathlib.Path) -> pathlib.Path:
     """Create a minimal project with zero quality/drift/structure findings."""
     _write_files(root, {
-        "AGENTS.md": "# AGENTS.md — sample\n",
+        "AGENTS.md": "# AGENTS.md — sample\n\nRun `pytest` to verify.\n",
         "README.md": "# sample\n",
         "src/app.py": (
             '"""Sample module."""\n\n\n'

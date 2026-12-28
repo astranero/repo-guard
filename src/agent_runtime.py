@@ -32,6 +32,7 @@ from agent_mcp_tools import (
     handle_mcp_tool_call,
     run_mcp_stdio,
 )
+from context_scaffold import collect_jit_context_hints
 from sarif_reporter import get_tool_version
 
 _LOGGER = logging.getLogger(__name__)
@@ -47,10 +48,13 @@ __all__ = [
     "_MCP_TOOL_HANDLERS",
     "_format_post_tool_blockers",
     "_resolve_mcp_command",
+    "VALID_HOOK_MODES",
     "build_agent_plan",
     "cmd_hook",
     "cmd_install_hooks",
     "cmd_install_mcp",
+    "collect_jit_context_hints",
+    "detect_agent_os_hooks",
     "evaluate_post_tool",
     "evaluate_pre_tool",
     "extract_code_snippet",
@@ -58,21 +62,36 @@ __all__ = [
     "handle_mcp_tool_call",
     "install_hooks",
     "install_mcp_config",
+    "resolve_hook_mode",
     "run_mcp_stdio",
 ]
 
-_DANGEROUS_SHELL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("Destructive home/root wipe", re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+(?:/\s*$|/|~|\$HOME)\b")),
+VALID_HOOK_MODES = frozenset({"auto", "engine", "standalone"})
+_HOOK_CONFIG_RELS: dict[str, Path] = {
+    "claude": Path(".claude") / "settings.json",
+    "cursor": Path(".cursor") / "hooks.json",
+    "codex": Path(".codex") / "hooks.json",
+}
+_AGENT_OS_HOOK_MARKERS = ("agent-os hook", "agent_os.hook", "run_hook.py", "agent-os-guardrails")
+
+_STANDALONE_SHELL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Destructive home/root wipe", re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+(?:/\*?(?:\s|$)|~(?:/\*?|\s|$)|\$HOME(?:/\*?|\s|$))")),
     ("Pipe remote script directly to shell", re.compile(r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash|zsh|python3?)\b", re.IGNORECASE)),
+)
+_ENGINE_SHELL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Git init.templateDir persistence tampering", re.compile(r"\bgit\s+config\b[^\n]*init\.templateDir\b", re.IGNORECASE)),
     (
         "Credential/secret exfiltration over network",
         re.compile(r"\b(?:curl|wget|nc|scp)\b[^\n]{0,120}(?:~/\.ssh|~/\.aws|/etc/shadow|\b\.env\b|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,})", re.IGNORECASE),
     ),
 )
+_DANGEROUS_SHELL_PATTERNS = _STANDALONE_SHELL_PATTERNS + _ENGINE_SHELL_PATTERNS
+_STMT_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\n)\s*")
+_ENV_PREFIX_RE = re.compile(r"^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+|sudo)\s+)*")
 _PKG_INSTALL_RE = re.compile(
-    r"\b(?:(pip3?|uv\s+(?:pip\s+install|add))\s+(?:install\s+)?|npm\s+(?:install|i|add)\s+)(.+)"
+    r"^(?:(?:python3?\s+-m\s+)?(pip3?\s+install|uv\s+(?:pip\s+install|add))|(?:npm|pnpm)\s+(?:install|i|add))\s+(.+)"
 )
+_FLAG_WITH_VALUE = frozenset({"-r", "--requirement", "-c", "--constraint", "-e", "--editable", "-t", "--target", "--prefix"})
 
 
 def _extract_command_and_path(payload: dict[str, Any]) -> tuple[str, str]:
@@ -83,36 +102,99 @@ def _extract_command_and_path(payload: dict[str, Any]) -> tuple[str, str]:
     return cmd, fpath
 
 
+def _extract_install_packages(tail: str) -> list[str]:
+    """Extract package names from an install argument tail, skipping flags and paths."""
+    pkgs: list[str] = []
+    skip_next = False
+    for raw_tok in tail.split("|", 1)[0].split():
+        tok = raw_tok.strip("\"'")
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in _FLAG_WITH_VALUE:
+            skip_next = True
+            continue
+        if not tok or tok.startswith("-") or "/" in tok or tok.startswith("."):
+            continue
+        pkg = re.split(r"[=<>~^!@\[]", tok, maxsplit=1)[0].strip("\"'")
+        if pkg:
+            pkgs.append(pkg)
+    return pkgs
+
+
 def _check_install_packages(cmd: str) -> list[str]:
     """Inspect shell install commands for slopsquatting/typosquatting package names."""
     import slopsquat_guard
 
-    match = _PKG_INSTALL_RE.search(cmd)
-    if not match:
-        return []
-    eco = "PyPI" if match.group(1) else "npm"
     live = os.environ.get("REPO_GUARD_LIVE_PKG_CHECK", "").strip().lower() in ("1", "true", "yes")
-    tail = match.group(2).split("&&")[0].split(";")[0].split("|")[0]
     blocks: list[str] = []
-    for tok in tail.split():
-        if tok.startswith("-") or "/" in tok or tok.startswith("."):
+    for stmt in _STMT_SPLIT_RE.split(cmd):
+        cleaned = _ENV_PREFIX_RE.sub("", stmt.strip())
+        match = _PKG_INSTALL_RE.match(cleaned)
+        if not match:
             continue
-        pkg = re.split(r"[=<>~^!@\[]", tok, maxsplit=1)[0].strip()
-        if not pkg:
-            continue
-        res = slopsquat_guard.verify_package(eco, pkg, allow_network=live)
-        if res["verdict"] == "block":
-            detail = "; ".join(res.get("reasons") or []) or f"Blocked potential slopsquatting package '{pkg}'"
-            blocks.append(f"Blocked package '{pkg}' ({eco}): {detail}")
+        eco = "PyPI" if match.group(1) else "npm"
+        for pkg in _extract_install_packages(match.group(2)):
+            res = slopsquat_guard.verify_package(eco, pkg, allow_network=live)
+            if res["verdict"] == "block":
+                detail = "; ".join(res.get("reasons") or []) or f"Blocked potential slopsquatting package '{pkg}'"
+                blocks.append(f"Blocked package '{pkg}' ({eco}): {detail}")
     return blocks
 
 
-def _check_pre_tool_command(cmd: str) -> list[str]:
+def _file_mentions_agent_os(path: Path) -> bool:
+    """Return True if a hook configuration file references Agent OS hooks."""
+    if not path.is_file():
+        return False
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return any(marker in text for marker in _AGENT_OS_HOOK_MARKERS)
+
+
+def detect_agent_os_hooks(
+    root: Path | str | None = None,
+    *,
+    harness: str = "auto",
+    home: Path | None = None,
+) -> bool:
+    """Fast zero-subprocess check for co-installed Agent OS lifecycle hooks."""
+    root_path = Path(root).resolve() if root is not None else None
+    kind = (harness or "auto").strip().lower()
+    if kind == "antigravity":
+        eff_home = home or Path.home()
+        if (eff_home / ".gemini" / "config" / "plugins" / "agent-os" / "hooks.json").is_file():
+            return True
+        return bool(root_path and (root_path / ".agents" / "hooks.json").is_file())
+    rels = (_HOOK_CONFIG_RELS[kind],) if kind in _HOOK_CONFIG_RELS else tuple(_HOOK_CONFIG_RELS.values())
+    bases = [b for b in (root_path, home) if b is not None]
+    return any(_file_mentions_agent_os(base / rel) for base in bases for rel in rels)
+
+
+def resolve_hook_mode(
+    mode: str | None = None,
+    *,
+    root: Path | str | None = None,
+    harness: str = "auto",
+    home: Path | None = None,
+) -> str:
+    """Resolve effective hook mode (`engine` or `standalone`) from explicit arg, env, or detection."""
+    raw = (mode or os.environ.get("REPO_GUARD_HOOK_MODE") or "auto").strip().lower()
+    if raw == "engine":
+        return "engine"
+    if raw == "standalone":
+        return "standalone"
+    return "engine" if detect_agent_os_hooks(root, harness=harness, home=home) else "standalone"
+
+
+def _check_pre_tool_command(cmd: str, *, mode: str = "standalone") -> list[str]:
     """Evaluate a shell command against dangerous patterns, secrets, and slopsquatting."""
     import security_rules
 
+    patterns = _ENGINE_SHELL_PATTERNS if mode == "engine" else _DANGEROUS_SHELL_PATTERNS
     reasons: list[str] = []
-    for label, pat in _DANGEROUS_SHELL_PATTERNS:
+    for label, pat in patterns:
         if pat.search(cmd):
             reasons.append(f"Blocked by repo-guard PreToolUse: {label}")
     if security_rules.scan_provider_secrets(cmd, "<shell-command>"):
@@ -136,15 +218,22 @@ def _check_protected_path(fpath: str, root: Path | str, protected: list[str]) ->
 
 
 def evaluate_pre_tool(
-    payload: dict[str, Any], root: Path | str, cfg: dict[str, Any] | None = None,
+    payload: dict[str, Any],
+    root: Path | str,
+    cfg: dict[str, Any] | None = None,
+    *,
+    mode: str | None = None,
+    harness: str = "auto",
+    home: Path | None = None,
 ) -> tuple[int, str, dict[str, Any]]:
     """Evaluate a `PreToolUse` payload (<50ms). Returns `(exit_code, stderr_msg, json_out)`."""
     import mcp_trust
 
+    eff_mode = resolve_hook_mode(mode, root=root, harness=harness, home=home)
     cmd, fpath = _extract_command_and_path(payload)
     reasons: list[str] = []
     if cmd:
-        reasons.extend(_check_pre_tool_command(cmd))
+        reasons.extend(_check_pre_tool_command(cmd, mode=eff_mode))
 
     ai_cfg = (cfg or {}).get("ai_guard") or {}
     protected = ai_cfg.get("protected_paths") or []
@@ -154,8 +243,8 @@ def evaluate_pre_tool(
         reasons.extend(mcp_trust.check_control_plane_write(fpath, root))
 
     if reasons:
-        return 2, "\n".join(reasons), {"decision": "block", "reasons": reasons}
-    return 0, "", {"decision": "allow"}
+        return 2, "\n".join(reasons), {"decision": "block", "reasons": reasons, "mode": eff_mode}
+    return 0, "", {"decision": "allow", "mode": eff_mode}
 
 
 def _resolve_post_tool_file(payload: dict[str, Any], root: Path | str) -> tuple[Path, str] | None:
@@ -209,21 +298,33 @@ def evaluate_post_tool(
     payload: dict[str, Any], root: Path | str, cfg: dict[str, Any] | None = None,
 ) -> tuple[int, str, dict[str, Any]]:
     """Evaluate a `PostToolUse` file edit (<300ms). Blocks on high-severity security/AI threats."""
-    _ = cfg
+    import config as _cfg
+
     resolved = _resolve_post_tool_file(payload, root)
     if resolved is None:
         return 0, "", {"decision": "allow", "findings": []}
     target, rel = resolved
+    root_path = Path(root).resolve()
+    eff_cfg = cfg if cfg is not None else _cfg.load(root_path)
     enriched = _collect_post_tool_findings(target, rel)
+    jit_hints = collect_jit_context_hints(target, root_path, eff_cfg)
     blockers = [
         f for f in enriched
         if f.get("severity") == "high" and f.get("category") in ("security", "ai_guard", "supply_chain")
     ]
     if blockers:
-        return 2, _format_post_tool_blockers(rel, blockers), {"decision": "block", "findings": blockers}
-    if enriched:
-        note = f"repo-guard advisory on {rel}: {len(enriched)} non-blocking finding(s)."
-        return 0, "", {"decision": "allow", "additionalContext": note, "findings": enriched[:10]}
+        return 2, _format_post_tool_blockers(rel, blockers), {
+            "decision": "block", "findings": blockers, "jit_hints": jit_hints,
+        }
+    if enriched or jit_hints:
+        parts = [f"repo-guard advisory on {rel}: {len(enriched)} non-blocking finding(s)."] if enriched else []
+        parts.extend(jit_hints)
+        return 0, "", {
+            "decision": "allow",
+            "additionalContext": "\n".join(parts),
+            "findings": enriched[:10],
+            "jit_hints": jit_hints,
+        }
     return 0, "", {"decision": "allow", "findings": []}
 
 
@@ -239,28 +340,17 @@ def _load_json_dict(path: Path) -> dict[str, Any]:
         return {}
 
 
-def install_hooks(root: Path | str, target: str = "claude") -> Path:
-    """Install repo-guard PreToolUse & PostToolUse hook config for Claude, Cursor, or Codex."""
-    root_path = Path(root).resolve()
-    rel_map = {
-        "claude": Path(".claude") / "settings.json",
-        "cursor": Path(".cursor") / "hooks.json",
-        "codex": Path(".codex") / "hooks.json",
-    }
-    dest = root_path / rel_map[target]
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    existing = _load_json_dict(dest)
-    hooks = existing.setdefault("hooks", {})
-    hooks["PreToolUse"] = [{
-        "matcher": "Bash|Write|Edit",
-        "hooks": [{"type": "command", "command": "repo-guard hook pre-tool"}],
-    }]
-    hooks["PostToolUse"] = [{
-        "matcher": "Write|Edit",
-        "hooks": [{"type": "command", "command": "repo-guard hook post-tool"}],
-    }]
-    dest.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
-    return dest
+def install_hooks(
+    root: Path | str,
+    target: str = "claude",
+    *,
+    mode: str = "auto",
+    dry_run: bool = False,
+) -> Path:
+    """Non-destructively merge repo-guard hooks for Claude, Cursor (v1), or Codex with `.bak` backup."""
+    import plugin_installer
+
+    return plugin_installer.install_repo_hooks(root, target=target, mode=mode, dry_run=dry_run)
 
 
 def _resolve_mcp_command(workspace: Path | None) -> dict[str, Any]:
@@ -367,22 +457,18 @@ def build_agent_plan(
     }
 
 
-def cmd_hook(argv: list[str]) -> int:
-    """CLI handler for `repo-guard hook pre-tool|post-tool`."""
-    parser = argparse.ArgumentParser(prog="repo-guard hook")
-    parser.add_argument("phase", choices=["pre-tool", "post-tool"])
-    parser.add_argument("--dir", dest="dir_path", default=".")
-    args = parser.parse_args(argv)
-    import config as _cfg
-    root = Path(args.dir_path).resolve()
-    cfg = _cfg.load(root)
+def _read_hook_stdin_payload() -> dict[str, Any]:
+    """Read and parse hook stdin JSON, returning `{}` when empty or malformed."""
     raw = sys.stdin.read().strip() if not sys.stdin.isatty() else "{}"
     try:
-        payload = json.loads(raw or "{}")
+        loaded = json.loads(raw or "{}")
+        return loaded if isinstance(loaded, dict) else {}
     except json.JSONDecodeError:
-        payload = {}
-    fn = evaluate_pre_tool if args.phase == "pre-tool" else evaluate_post_tool
-    rc, err_msg, out = fn(payload, root, cfg)
+        return {}
+
+
+def _emit_hook_result(rc: int, err_msg: str, out: dict[str, Any]) -> int:
+    """Write stderr/additionalContext for Claude/Codex hooks and return exit code."""
     if err_msg:
         sys.stderr.write(err_msg + "\n")
     if out.get("additionalContext"):
@@ -390,14 +476,46 @@ def cmd_hook(argv: list[str]) -> int:
     return rc
 
 
+def cmd_hook(argv: list[str]) -> int:
+    """CLI handler for `repo-guard hook pre-tool|post-tool|pre-invocation|stop`."""
+    parser = argparse.ArgumentParser(prog="repo-guard hook")
+    parser.add_argument("phase", choices=["pre-tool", "post-tool", "pre-invocation", "stop"])
+    parser.add_argument("--dir", dest="dir_path", default=".")
+    parser.add_argument("--target", choices=["claude", "cursor", "codex", "antigravity"], default=None)
+    parser.add_argument("--format", dest="fmt", choices=["claude", "cursor", "codex", "antigravity"], default=None)
+    parser.add_argument("--mode", choices=["auto", "engine", "standalone"], default=None)
+    args = parser.parse_args(argv)
+    eff_fmt = args.fmt or args.target or "claude"
+    if eff_fmt == "antigravity":
+        from repo_guard_plugin.hooks import antigravity_hook
+        return antigravity_hook.main([args.phase] + (["--mode", args.mode] if args.mode else []))
+    if args.phase in ("pre-invocation", "stop"):
+        sys.stdout.write("{}\n")
+        return 0
+    import config as _cfg
+    root = Path(args.dir_path).resolve()
+    cfg, payload = _cfg.load(root), _read_hook_stdin_payload()
+    if args.phase != "pre-tool":
+        return _emit_hook_result(*evaluate_post_tool(payload, root, cfg))
+    rc, err_msg, out = evaluate_pre_tool(payload, root, cfg, mode=args.mode, harness=eff_fmt, home=Path.home())
+    if eff_fmt == "cursor":
+        cursor_out = {"permission": "deny", "userMessage": err_msg, "agentMessage": err_msg} if rc else {"permission": "allow"}
+        sys.stdout.write(json.dumps(cursor_out) + "\n")
+        return 0
+    return _emit_hook_result(rc, err_msg, out)
+
+
 def cmd_install_hooks(argv: list[str]) -> int:
-    """CLI handler for `repo-guard install-hooks [path] --target claude|cursor|codex`."""
+    """CLI handler for `repo-guard install-hooks [path] --target claude|cursor|codex [--mode auto|engine|standalone]`."""
     parser = argparse.ArgumentParser(prog="repo-guard install-hooks")
     parser.add_argument("path", nargs="?", default=".")
     parser.add_argument("--target", choices=["claude", "cursor", "codex"], default="claude")
+    parser.add_argument("--mode", choices=["auto", "engine", "standalone"], default="auto")
+    parser.add_argument("--dry-run", action="store_true", help="Preview without modifying files")
     args = parser.parse_args(argv)
-    written = install_hooks(Path(args.path), target=args.target)
-    print(f"Installed repo-guard {args.target} PreToolUse/PostToolUse hooks: {written}")
+    written = install_hooks(Path(args.path), target=args.target, mode=args.mode, dry_run=args.dry_run)
+    prefix = "[DRY-RUN] " if args.dry_run else ""
+    print(f"{prefix}Installed repo-guard {args.target} hooks (mode={args.mode}): {written}")
     return 0
 
 

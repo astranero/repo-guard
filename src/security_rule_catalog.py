@@ -20,6 +20,13 @@ PROVIDER_SECRET_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("Slack API Token", "CWE-798", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
     ("PyPI API Token", "CWE-798", re.compile(r"\bpypi-AgEI[A-Za-z0-9_-]{20,}\b")),
     ("npm Access Token", "CWE-798", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
+    ("GitLab Personal Access Token", "CWE-798", re.compile(r"\bglpat-[0-9A-Za-z_-]{20,}\b")),
+    ("HuggingFace Access Token", "CWE-798", re.compile(r"\bhf_[A-Za-z0-9]{30,}\b")),
+    ("Supabase Personal Access Token", "CWE-798", re.compile(r"\bsbp_[0-9a-fA-F]{40}\b")),
+    ("SendGrid API Key", "CWE-798", re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b")),
+    ("Twilio API Key", "CWE-798", re.compile(r"\bSK[0-9a-f]{32}\b")),
+    ("DigitalOcean Personal Access Token", "CWE-798", re.compile(r"\bdop_v1_[0-9a-f]{64}\b")),
+    ("Linear API Key", "CWE-798", re.compile(r"\blin_api_[A-Za-z0-9]{40}\b")),
     ("Private Key Material", "CWE-321", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
     (
         "Database Credential URL",
@@ -251,7 +258,7 @@ CATEGORY_META: dict[str, dict[str, str]] = {
     "structure": {
         "cwe": "CWE-1076",
         "owasp": "AI Readiness",
-        "remediation": "Maintain concise AGENTS.md (<=150 lines), .ai/ context hub, and modular source files (<=600 lines).",
+        "remediation": "Maintain concise, command-backed AGENTS.md (<=150 lines) and modular source files (<=600 lines).",
     },
 }
 

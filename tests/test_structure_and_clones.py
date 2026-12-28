@@ -34,10 +34,9 @@ class TestStructure(unittest.TestCase):
         self.assertTrue(any("150" in f.message for f in findings))
 
     def test_clean_structure_scores_high(self):
-        (self.root / "AGENTS.md").write_text("# Agents\nshort context\n")
+        (self.root / "AGENTS.md").write_text("# Agents\n\nRun `pytest` after edits.\n")
         (self.root / "README.md").write_text("# Project\n")
-        (self.root / ".ai").mkdir()
-        # symlink CLAUDE.md -> AGENTS.md
+        # symlink CLAUDE.md -> AGENTS.md (no .ai/ folder needed)
         (self.root / "CLAUDE.md").symlink_to("AGENTS.md")
         findings = st.analyze_structure(self.root)
         self.assertEqual(findings, [])
@@ -67,9 +66,8 @@ class TestStructure(unittest.TestCase):
         self.assertEqual(testing, [])
 
     def test_big_file_flagged(self):
-        (self.root / "AGENTS.md").write_text("x\n")
+        (self.root / "AGENTS.md").write_text("# Agents\nRun `pytest`\n")
         (self.root / "README.md").write_text("x\n")
-        (self.root / ".ai").mkdir()
         (self.root / "CLAUDE.md").symlink_to("AGENTS.md")
         (self.root / "huge.py").write_text("\n".join("x = 1" for _ in range(700)))
         findings = st.analyze_structure(self.root)

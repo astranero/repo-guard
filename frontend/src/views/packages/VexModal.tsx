@@ -141,7 +141,7 @@ export const VexModal: React.FC<VexModalProps> = ({
       </div>
 
       <div className="flex items-center justify-between border-t rg-divider bg-[var(--l2)] px-5 py-3">
-        <span className="font-mono text-[10.5px] text-[var(--ink-3)]">Writes atomically to .ai/vex.openvex.json</span>
+        <span className="font-mono text-[10.5px] text-[var(--ink-3)]">Writes atomically to .repo-guard/vex.openvex.json</span>
         <button type="submit" disabled={saving} className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50 cursor-pointer">
           {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           Save OpenVEX Statement

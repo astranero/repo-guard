@@ -3,11 +3,10 @@
 structure-detector — audit a repo against best practices for AI/LLM agents.
 
 Grounded in 2026 research on AI-agent repo structure:
-- AGENTS.md is the standardized machine-readable context layer (hierarchical
-  discovery, CommonMark). Keep it UNDER ~150 lines — larger bloats the agent's
-  prefill and degrades context quality.
-- A `.ai/` context hub separates rules / memory / skills from code.
-- CLAUDE.md should be a symlink to the canonical AGENTS.md (single source).
+- AGENTS.md (or CLAUDE.md / GEMINI.md) is the standardized machine-readable
+  context layer. Keep it UNDER ~150 lines, free of unfilled TODO stubs, and
+  backed by real executable verify/test commands.
+- CLAUDE.md should be a symlink to the canonical AGENTS.md when both exist.
 - Oversized source files are hard for agents to hold in context.
 
 Deterministic, no deps. Emits findings + a 0-100 structure score.
@@ -18,6 +17,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import context_scaffold
 import gitignore_filter
 
 AGENTS_MAX_LINES = 150      # research: token-budget ceiling for context files
@@ -43,45 +43,65 @@ class StructureFinding:
                 "confidence": self.confidence}
 
 
-def _check_context_files(root: Path, agents_max: int) -> list:
-    """Check presence and sizing of AGENTS.md, CLAUDE.md symlink, `.ai/`, and README."""
-    findings = []
-    agents = root / "AGENTS.md"
-    if not agents.exists():
-        findings.append(StructureFinding(
-            "low", "structure",
-            "No AGENTS.md — add the standardized machine-readable context layer for AI agents",
-            "AGENTS.md",
-        ))
-    else:
-        line_count = len(agents.read_text(errors="replace").splitlines())
-        if line_count > agents_max:
-            findings.append(StructureFinding(
-                "low", "structure",
-                f"AGENTS.md is {line_count} lines (> {agents_max}) — trim to protect agent prefill/token budget",
-                "AGENTS.md",
-            ))
-
+def _check_claude_symlink(root: Path) -> list:
+    """Verify `CLAUDE.md` symlinks to `AGENTS.md` when both exist."""
     claude = root / "CLAUDE.md"
-    if claude.exists() and not claude.is_symlink():
-        findings.append(StructureFinding(
+    if (root / "AGENTS.md").is_file() and claude.exists() and not claude.is_symlink():
+        return [StructureFinding(
             "low", "structure",
             "CLAUDE.md is a regular file — symlink it to AGENTS.md so there's one canonical source",
             "CLAUDE.md",
-        ))
-    elif claude.is_symlink() and claude.readlink().name != "AGENTS.md":
-        findings.append(StructureFinding(
+        )]
+    if claude.is_symlink() and claude.readlink().name != "AGENTS.md":
+        return [StructureFinding(
             "low", "structure",
             f"CLAUDE.md symlinks to '{claude.readlink()}', expected AGENTS.md",
             "CLAUDE.md",
-        ))
+        )]
+    return []
 
-    if not (root / ".ai").is_dir():
+
+def _check_context_files(root: Path, agents_max: int) -> list:
+    """Check AGENTS.md/CLAUDE.md/GEMINI.md utility, CLAUDE.md symlink, and README."""
+    findings = []
+    doc = context_scaffold.find_primary_context_doc(root)
+    if doc is None:
         findings.append(StructureFinding(
             "low", "structure",
-            "No .ai/ context hub — add .ai/ for rules, memory, and skills separate from code",
-            ".ai/",
+            "No AGENTS.md — add a concise, command-backed context file for AI agents (`repo-guard init`)",
+            "AGENTS.md",
         ))
+    else:
+        ev = context_scaffold.evaluate_context_doc(
+            doc.read_text(errors="replace"), max_lines=agents_max,
+        )
+        if ev["too_long"]:
+            findings.append(StructureFinding(
+                "low", "structure",
+                f"{doc.name} is {ev['line_count']} lines (> {agents_max}) — trim to protect agent prefill/token budget",
+                doc.name,
+            ))
+        if ev["todo_count"]:
+            findings.append(StructureFinding(
+                "low", "structure",
+                f"{doc.name} contains {ev['todo_count']} unfilled TODO/TBD placeholder stub(s) — replace with real project details",
+                doc.name,
+            ))
+        if not ev["has_verify_command"]:
+            findings.append(StructureFinding(
+                "low", "structure",
+                f"{doc.name} has no runnable verify/test command — add concrete test/check commands",
+                doc.name,
+            ))
+        if ev.get("mechanical_prose_count", 0) >= 2:
+            findings.append(StructureFinding(
+                "low", "structure",
+                f"{doc.name} contains {ev['mechanical_prose_count']} mechanical style/lint prose rule(s) — "
+                "push them into linters or `repo-guard rule add` and delete redundant prose",
+                doc.name,
+            ))
+
+    findings.extend(_check_claude_symlink(root))
     if not any((root / name).exists() for name in ("README.md", "README.rst", "README")):
         findings.append(StructureFinding(
             "low", "structure", "No README — agents and humans lack an entry point", "README.md",
@@ -173,7 +193,7 @@ def _testing_findings(src_files: list, test_files: list, cfg: dict = None) -> li
 def score(findings: list, num_files: int = 0) -> float:
     """0-100 structure readiness.
 
-    Repo-level findings (missing AGENTS.md/.ai/README) deduct flatly — there is
+    Repo-level findings (missing/weak AGENTS.md or README) deduct flatly — there is
     exactly one of each. Per-file findings (god-files) are normalized by file
     count, so a large repo with a few oversized files is not punished the same as
     a tiny repo where most files are oversized.

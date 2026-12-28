@@ -211,7 +211,7 @@ def _stale_vex_alert(vuln_name: str, reasons: list[str]) -> dict[str, Any]:
         "cwe": "CWE-1395",
         "owasp": "A03:2025 Software Supply Chain Failures",
         "message": f"Living VEX `not_affected` claim for {vuln_name} invalidated ({'; '.join(reasons)})",
-        "file": ".ai/vex.openvex.json",
+        "file": ".repo-guard/vex.openvex.json",
         "line": 0,
         "confidence": 0.96,
         "remediation": "Re-verify reachability and regenerate a fresh OpenVEX document (`repo-guard vex`).",

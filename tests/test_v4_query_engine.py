@@ -57,7 +57,10 @@ def _http_json(
 def test_durability_classification_and_interner_thread_safety():
     assert classify_path_durability("src/app.py") == Durability.LOW
     assert classify_path_durability("web/Button.tsx") == Durability.LOW
-    for med in ("pyproject.toml", "tsconfig.json", "go.mod", "Cargo.toml", ".mcp.json", ".ai/config.json"):
+    for med in (
+        "pyproject.toml", "tsconfig.json", "go.mod", "Cargo.toml", ".mcp.json",
+        ".repo-guard/config.json", ".agents/rules/x.md", "GEMINI.md", ".ai/config.json",
+    ):
         assert classify_path_durability(med) == Durability.MEDIUM, med
     for high in ("uv.lock", "package-lock.json", "node_modules/pkg/index.js", "vendor/lib.go", ".venv/lib/site-packages/x.py"):
         assert classify_path_durability(high) == Durability.HIGH, high

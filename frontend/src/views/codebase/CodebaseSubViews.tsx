@@ -174,7 +174,7 @@ export const SynchronizedTrends = React.memo<{ history: Array<Record<string, num
           <div>
             <h2 className="text-[14px] ui-strong text-[var(--ink-1)]">Longitudinal Trends</h2>
             <p className="text-xs text-[var(--ink-3)]">
-              Synchronized single-axis sparklines across {history.length} recorded scans (.ai/metrics-history.jsonl)
+              Synchronized single-axis sparklines across {history.length} recorded scans (.repo-guard/metrics-history.jsonl)
             </p>
           </div>
         </div>

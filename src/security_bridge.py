@@ -9,8 +9,8 @@ maps results into the same finding shape the detectors use. When semgrep is
 absent it is a silent no-op — callers keep their built-in regex/AST checks.
 
 Alert-fatigue defense (research: the #1 reason teams abandon SAST):
-- Baseline suppression: known findings recorded in .ai/security-baseline.json are
-  hidden, so only NEW issues surface.
+- Baseline suppression: known findings recorded in .repo-guard/security-baseline.json
+  (with legacy .ai/security-baseline.json fallback) are hidden, so only NEW issues surface.
 - Diff scoping is handled by the caller (slop --diff), so CI can scan only
   changed files.
 """
@@ -24,7 +24,10 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-BASELINE_REL = Path(".ai") / "security-baseline.json"
+import security_feeds
+import state_paths
+
+BASELINE_REL = Path(state_paths.STATE_DIR) / "security-baseline.json"
 DEFAULT_TIMEOUT = 60
 
 # Semgrep severity → our severity buckets.
@@ -82,8 +85,8 @@ def parse_semgrep_json(data: dict) -> list:
 
 
 def load_baseline(root: Path) -> set:
-    """Return the set of suppressed fingerprints from .ai/security-baseline.json."""
-    path = Path(root) / BASELINE_REL
+    """Return suppressed fingerprints from `.repo-guard/security-baseline.json` (or `.ai/` fallback)."""
+    path = state_paths.resolve_read_path(root, "security-baseline.json")
     if not path.exists():
         return set()
     try:
@@ -102,7 +105,7 @@ def apply_baseline(findings: list, baseline: set) -> list:
 
 def write_baseline(root: Path, findings: list) -> Path:
     """Record all current findings as the accepted baseline. Returns the path."""
-    path = Path(root) / BASELINE_REL
+    path = state_paths.state_path(root, "security-baseline.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": 1,
@@ -112,7 +115,65 @@ def write_baseline(root: Path, findings: list) -> Path:
     return path
 
 
-UPDATE_MARKER = Path(".ai") / ".semgrep-update"
+UPDATE_MARKER = Path(state_paths.STATE_DIR) / ".semgrep-update"
+_GO_INSTALL_MODULES = {
+    "govulncheck": "golang.org/x/vuln/cmd/govulncheck@latest",
+}
+
+
+def _global_update_marker() -> Path:
+    """Return global cache marker path so updates never pollute scanned repositories."""
+    return security_feeds.cache_root() / ".semgrep-update"
+
+
+def detect_tool_manager(tool: str = "semgrep") -> str:
+    """Inspect executable path/symlink to identify the package manager owning `tool`."""
+    exe = shutil.which(tool)
+    if not exe:
+        return "missing"
+    resolved = os.path.realpath(exe).replace("\\", "/")
+    raw_norm = exe.replace("\\", "/")
+    combined = f"{raw_norm}\n{resolved}"
+    if "/uv/tools/" in combined:
+        return "uv"
+    if "/Cellar/" in combined or "/opt/homebrew/" in combined or "/homebrew/" in combined:
+        return "homebrew"
+    if "/pipx/venvs/" in combined:
+        return "pipx"
+    if "/.cargo/bin/" in combined:
+        return "cargo"
+    if "/go/bin/" in combined:
+        return "go"
+    venv = os.environ.get("VIRTUAL_ENV", "").strip().replace("\\", "/")
+    if venv and (raw_norm.startswith(venv) or resolved.startswith(venv)):
+        return "venv"
+    return "unknown"
+
+
+_MANAGER_UPGRADE_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "uv": ("uv", ("uv", "tool", "upgrade")),
+    "homebrew": ("brew", ("brew", "upgrade")),
+    "pipx": ("pipx", ("pipx", "upgrade")),
+    "cargo": ("cargo", ("cargo", "install")),
+}
+
+
+def ownership_upgrade_command(tool: str) -> list[str] | None:
+    """Return the package-manager-safe upgrade argv for an already-installed `tool`."""
+    manager = detect_tool_manager(tool)
+    spec = _MANAGER_UPGRADE_SPECS.get(manager)
+    if spec is not None:
+        bin_name, prefix = spec
+        return [*prefix, tool] if shutil.which(bin_name) else None
+    if manager == "go" and tool in _GO_INSTALL_MODULES and shutil.which("go"):
+        return ["go", "install", _GO_INSTALL_MODULES[tool]]
+    if manager == "venv":
+        return (
+            ["uv", "pip", "install", "-U", "--quiet", tool]
+            if shutil.which("uv")
+            else [sys.executable, "-m", "pip", "install", "-U", "--quiet", tool]
+        )
+    return None
 
 
 def _recently_updated(marker: Path, max_age_hours: float) -> bool:
@@ -131,7 +192,7 @@ def _upgrade_commands() -> list[list[str]]:
     if shutil.which("uv"):
         if os.environ.get("VIRTUAL_ENV"):
             cmds.append(["uv", "pip", "install", "-U", "--quiet", "semgrep"])
-        cmds.append(["uv", "tool", "install", "--quiet", "semgrep"])
+        cmds.append(["uv", "tool", "install", "--upgrade", "--quiet", "semgrep"])
     cmds.append([sys.executable, "-m", "pip", "install", "-U", "--quiet", "semgrep"])
     return cmds
 
@@ -152,16 +213,20 @@ def update_semgrep(root: Path, max_age_hours: float = 24, force: bool = False) -
     """Best-effort: keep semgrep fresh before scanning, throttled by `max_age_hours`."""
     if not available():
         return False
-    marker = Path(root) / UPDATE_MARKER
-    if not force and _recently_updated(marker, max_age_hours):
+    global_marker = _global_update_marker()
+    legacy_marker = state_paths.resolve_read_path(root, ".semgrep-update")
+    if not force and (
+        _recently_updated(global_marker, max_age_hours)
+        or _recently_updated(legacy_marker, max_age_hours)
+    ):
         return False
     if not _run_first_succeeding(_upgrade_commands()):
         return False
     try:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(str(time.time()))
+        global_marker.parent.mkdir(parents=True, exist_ok=True)
+        global_marker.write_text(str(time.time()), encoding="utf-8")
     except OSError:
-        pass
+        return True
     return True
 
 

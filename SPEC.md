@@ -47,7 +47,7 @@ where a claim rests on a single study.
 
 ## 2. Rules & thresholds
 
-Defaults, tunable per project via `.ai/config.json`.
+Defaults, tunable per project via `.repo-guard/config.json` (with legacy `.ai/config.json` read fallback).
 
 ### 2.1 Size & complexity
 | Rule | Threshold | Severity | Status |
@@ -83,7 +83,7 @@ to avoid false pairs on this codebase; expect to tune it.
 | Layer violation (built-in: Python `/api/` or `/routes/` importing a DB module) | 0 | high | `[E]` |
 | God-module import ratio | >20 unique imports **and** <200 lines **and** ratio >0.30 | low | `[E]` |
 
-Layer rules are declared in `.ai/config.json` under `architecture.layers` as
+Layer rules are declared in `.repo-guard/config.json` (or legacy `.ai/config.json`) under `architecture.layers` as
 `{ name, path, may_depend_on: [...] }`; any import crossing a disallowed edge is a
 violation. Same-layer and unlayered files are never flagged.
 
@@ -160,10 +160,11 @@ flagged. PascalCase is accepted in camelCase languages (constructors/factories).
 ### 2.8 Structure (AI-readiness)
 | Rule | Threshold | Severity | Status |
 |---|---|---|---|
-| AGENTS.md present | required | **low** | `[E]` |
+| AGENTS.md (or CLAUDE.md / GEMINI.md) present | required | **low** | `[E]` |
 | AGENTS.md size (token budget) | ≤ 150 lines | low | `[E]` |
-| CLAUDE.md symlinked to AGENTS.md | recommended | low | `[E]` |
-| `.ai/` context hub present | recommended | low | `[E]` |
+| AGENTS.md has zero unfilled `TODO:`/`TBD` stubs | 0 stubs | low | `[E]` |
+| AGENTS.md documents a runnable verify/test command | required | low | `[E]` |
+| CLAUDE.md symlinked to AGENTS.md (when both exist) | recommended | low | `[E]` |
 
 **These are advisory and excluded from the compliance gate (§5).** They describe
 AI-agent readiness, not maintainability — a well-engineered repo without
@@ -206,9 +207,8 @@ the Halstead term is a token proxy and the TDR effort weights are conventions.
 
 The anti-fatigue mechanism research says is mandatory. **Implemented.**
 
-1. **Baseline once.** `ai-repo baseline` records current violations to
-   `.ai/quality-baseline.json` (a general form of the existing, working
-   `.ai/security-baseline.json`).
+1. **Baseline once.** `repo-guard baseline` records current violations to
+   `.repo-guard/quality-baseline.json` (and `security-baseline.json`, with legacy `.ai/` read fallback).
 2. **Gate on new.** `ai-repo check --diff <range>` scopes to changed files and
    fails only on violations absent from the baseline.
 3. **Burn down.** Review the baseline periodically; the file should shrink.
@@ -254,7 +254,7 @@ still fail a project via the score.
 | 2.7 consistency | `quality`/`drift` → `style`, `naming_drift`, `pattern_fragmentation` | ✅ |
 | 2.8 structure | `structure` | ✅ (advisory) |
 | 3 MI / TDR | `check` → `metrics` (Coleman-Oman MI + SonarQube TDR) | ✅ |
-| 4 baseline + `--diff` gating | `baseline` cmd + `.ai/quality-baseline.json`; `check --diff <range>` | ✅ |
+| 4 baseline + `--diff` gating | `baseline` cmd + `.repo-guard/quality-baseline.json`; `check --diff <range>` | ✅ |
 
 ### Roadmap
 

@@ -128,12 +128,15 @@ def handle_get_spa_asset(handler: Any, route: str) -> None:
 
 def handle_get_health(handler: Any, _qs: dict[str, list[str]]) -> None:
     """Serve `GET /api/health` service status and capability flags."""
+    import security_updater
+
     state = handler.state
     handler.send_json(HTTPStatus.OK, {
         "ok": True, "service": "repo-guard-workbench",
         "version": get_tool_version(), "workspace": str(state.workspace),
         "spa_enabled": state.has_spa(), "mcp_endpoint": "/mcp",
         "watch_enabled": state.watch_enabled,
+        "security_freshness": security_updater.freshness_summary(),
     })
 
 

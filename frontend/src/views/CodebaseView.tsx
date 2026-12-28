@@ -16,6 +16,7 @@ import {
   type TreeNodeDatum,
 } from './codebase/CodebaseSubViews'
 import { ArchitectureHealthPanel } from './codebase/ArchitectureHealthPanel'
+import { ValueStreamPanel } from './codebase/ValueStreamPanel'
 
 interface CodebaseViewProps {
   report: SpaReport
@@ -294,30 +295,24 @@ export const CodebaseView: React.FC<CodebaseViewProps> = ({ report, onInspectFil
   return (
     <div className="space-y-5 animate-fade-up">
       <ForensicsStatsGrid forensics={forensics} />
+      <ValueStreamPanel valueStream={report.value_stream} />
       <ArchitectureHealthPanel arch={report.arch_health} onInspectFile={onInspectFile} />
       <section className="rg-card rounded-2xl p-4 sm:p-5 space-y-3.5">
         <SystemMapHeader
-          mapMode={mapMode}
-          hasCoupling={(forensics.change_coupling?.length || 0) > 0}
-          showCouplingArcs={showCouplingArcs}
-          onModeChange={setMapMode}
-          onToggleCoupling={toggleCoupling}
+          mapMode={mapMode} hasCoupling={(forensics.change_coupling?.length || 0) > 0}
+          showCouplingArcs={showCouplingArcs} onModeChange={setMapMode} onToggleCoupling={toggleCoupling}
         />
         <LensAndBreadcrumbBar lens={lens} projectName={report.project_name} zoomDir={zoomDir} onLensChange={setLens} onZoomDir={setZoomDir} />
-
         <InteractiveMapCanvas
           mapMode={mapMode} circleNodes={layouts.circleNodes} treemapLeaves={layouts.treemapLeaves}
           couplingArcs={couplingArcs} lens={lens} maxLensVal={layouts.maxLensVal}
           selectedFile={selectedFile} onZoomDir={setZoomDir} onSelectFile={setSelectedFile}
           onInspectFile={onInspectFile}
         />
-
         {selectedFile && (
           <SelectedFileBanner
-            selectedFile={selectedFile}
-            couplings={selectedCouplings}
-            onInspect={() => onInspectFile(selectedFile)}
-            onClear={() => setSelectedFile(null)}
+            selectedFile={selectedFile} couplings={selectedCouplings}
+            onInspect={() => onInspectFile(selectedFile)} onClear={() => setSelectedFile(null)}
           />
         )}
       </section>

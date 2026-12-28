@@ -226,6 +226,24 @@ class TestAgentHooksMcpServerAndForensics(unittest.TestCase):
         self.assertTrue(hook_file.is_file())
         self.assertIn("PreToolUse", json.loads(hook_file.read_text())["hooks"])
 
+    def test_pre_tool_install_command_anchoring(self):
+        root = _mkproj({"README.md": "docs\n"})
+        # Non-install commands merely mentioning pip/npm install must not falsely block.
+        rc_git, _, _ = agent_runtime.evaluate_pre_tool(
+            {"command": 'git commit -m "Document pip install reqeusts"'}, root,
+        )
+        self.assertEqual(rc_git, 0)
+        rc_req, _, _ = agent_runtime.evaluate_pre_tool(
+            {"command": "pip install -r requirements.txt"}, root,
+        )
+        self.assertEqual(rc_req, 0)
+        # Chained actual install statement must still be blocked.
+        rc_chain, err_chain, _ = agent_runtime.evaluate_pre_tool(
+            {"command": "cd app && pip install reqeusts"}, root,
+        )
+        self.assertEqual(rc_chain, 2)
+        self.assertIn("reqeusts", err_chain)
+
     def test_native_mcp_json_rpc_and_a10_fail_open_and_visual_dashboard(self):
         root = _mkproj({
             "auth.py": (
@@ -250,7 +268,7 @@ class TestAgentHooksMcpServerAndForensics(unittest.TestCase):
             "rg_verify_package", "rg_hotspot_context", "rg_audit_mcp",
             "rg_generate_sbom", "rg_fix_plan",
             "repo_guard_get_repair_slice", "repo_guard_apply_and_verify",
-            "rg_arch_health", "rg_audit_iac",
+            "rg_arch_health", "rg_audit_iac", "rg_value_stream",
         })
         call_resp = agent_runtime.handle_mcp_request({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",

@@ -218,7 +218,7 @@ class TestSlopsquatGuardAndDoctor(unittest.TestCase):
     def test_doctor_reports_healthy_setup_and_external_benchmark_scores_high(self):
         doc = slopsquat_guard.run_doctor(ROOT)
         self.assertTrue(doc["ok"])
-        self.assertEqual(len(doc["checks"]), 7)
+        self.assertEqual(len(doc["checks"]), 8)
 
         import run_external_benchmark
         bench = run_external_benchmark.run_all()

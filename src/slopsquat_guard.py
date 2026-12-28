@@ -426,7 +426,7 @@ def _doctor_check_spa_bundle() -> dict[str, Any]:
 def _doctor_check_agent_hooks(tpath: Path) -> dict[str, Any]:
     """Check installed agent lifecycle hook files in the target repository."""
     hook_files = [
-        p for p in (".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json")
+        p for p in (".agents/hooks.json", ".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json")
         if (tpath / p).is_file()
     ]
     return {
@@ -439,6 +439,7 @@ def _doctor_check_agent_hooks(tpath: Path) -> dict[str, Any]:
 def _doctor_check_mcp_integrity(tpath: Path) -> dict[str, Any]:
     """Audit Antigravity MCP registration and MCP rug-pull lock integrity."""
     import mcp_guard
+    import state_paths
 
     agy_cfg = Path.home() / ".gemini" / "config" / "mcp_config.json"
     mcp_registered = agy_cfg.is_file() and "repo-guard" in agy_cfg.read_text(encoding="utf-8", errors="replace")
@@ -447,7 +448,7 @@ def _doctor_check_mcp_integrity(tpath: Path) -> dict[str, Any]:
         f for f in mcp_findings
         if "rug-pull" in str(f.get("message") or "").lower() or "lock" in str(f.get("rule_id") or "").lower()
     ]
-    lock_file = tpath / ".ai" / "mcp-lock.json"
+    lock_file = state_paths.resolve_read_path(tpath, "mcp-lock.json")
     if lock_findings:
         return {"name": "MCP Server & Lock Integrity", "status": "fail", "detail": f"MCP rug-pull drift detected ({len(lock_findings)} mismatch(es))!"}
     if mcp_registered:
@@ -461,19 +462,34 @@ def _doctor_check_mcp_integrity(tpath: Path) -> dict[str, Any]:
 
 
 def _doctor_check_repo_context(tpath: Path) -> dict[str, Any]:
-    """Check repository git metadata, AI rules files, and `.ai` state directory."""
+    """Check repository git metadata, agent context docs, and optional `.repo-guard/` state."""
+    import state_paths
+
     has_git = (tpath / ".git").exists()
-    has_rules = any((tpath / n).is_file() for n in ("AGENTS.md", "CLAUDE.md", ".cursorrules"))
-    has_ai_dir = (tpath / ".ai").is_dir()
+    found_docs = [n for n in ("AGENTS.md", "CLAUDE.md", "GEMINI.md") if (tpath / n).is_file()]
+    has_state = state_paths.state_path(tpath).is_dir()
+    has_legacy_state = state_paths.has_legacy_state_files(tpath)
+    if state_paths.is_agent_os_governance_dir(tpath):
+        ai_note = " · .ai=agent-os governance"
+        if has_legacy_state:
+            ai_note += " · legacy .ai/ state present (`repo-guard migrate`)"
+    elif has_legacy_state:
+        ai_note = " · legacy .ai/ present (`repo-guard migrate`)"
+    else:
+        ai_note = ""
+    docs_txt = ", ".join(found_docs) if found_docs else "none (run `repo-guard init`)"
+    state_txt = "present" if has_state else "lazy (not needed yet)"
     return {
         "name": "Repo Git & AI Context",
         "status": "ok" if has_git else "info",
-        "detail": f"Git={'yes' if has_git else 'no'} · AI Rules={'present' if has_rules else 'none'} · .ai={'yes' if has_ai_dir else 'no'}",
+        "detail": f"Git={'yes' if has_git else 'no'} · Context={docs_txt} · .repo-guard={state_txt}{ai_note}",
     }
 
 
 def run_doctor(root: Path | str = ".") -> dict[str, Any]:
-    """Run a 7-point operational & security health check of the local repo-guard setup."""
+    """Run an 8-point operational & security health check of the local repo-guard setup."""
+    import security_updater
+
     tpath = Path(root).expanduser().resolve()
     checks = [
         _doctor_check_ast_engines(),
@@ -483,6 +499,7 @@ def run_doctor(root: Path | str = ".") -> dict[str, Any]:
         _doctor_check_agent_hooks(tpath),
         _doctor_check_mcp_integrity(tpath),
         _doctor_check_repo_context(tpath),
+        security_updater.doctor_check_freshness(),
     ]
     failed = [c for c in checks if c["status"] == "fail"]
     return {"ok": len(failed) == 0, "root": str(tpath), "checks": checks}

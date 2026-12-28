@@ -1,0 +1,12 @@
+{
+  "name": "repo-guard",
+  "displayName": "repo-guard",
+  "version": "4.0.0",
+  "description": "Default-on local DevSecOps, code quality, architecture, SBOM, and DORA value-stream guardrails for AI-assisted project development. Embeds repo-guard checks and fix plans into planning, implementation, and pre-handoff verification.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Audit this repository with repo-guard and build a prioritized fix plan for all blockers and the primary value-stream bottleneck",
+    "Check my current git diff with repo-guard, repair any security or architecture issues with verified slices, and summarize the release gate",
+    "Generate an EU-CRA CycloneDX 1.6 SBOM and OpenVEX report for this project and highlight reachable vulnerabilities"
+  ]
+}

@@ -99,7 +99,7 @@ function useVexDialog(
       const { ok, data } = await postVexStatement(projectPath, target, { status, justification, impact, days })
       if (!ok || !data.ok) { onToast(data.error || 'Failed to save OpenVEX statement'); return }
       onVexSaved(data.report || null, target.cveId, status)
-      onToast(`Saved OpenVEX 0.2.0 statement for ${target.cveId} to .ai/vex.openvex.json`)
+      onToast(`Saved OpenVEX 0.2.0 statement for ${target.cveId} to .repo-guard/vex.openvex.json`)
       setTarget(null)
     } finally {
       setSaving(false)
@@ -143,7 +143,7 @@ const VulnerabilitiesSection: React.FC<{
   <section>
     <div className="mb-2.5">
       <h2 className="text-[14px] ui-strong text-[var(--ink-1)]">Vulnerabilities &amp; Living VEX Triage</h2>
-      <p className="text-xs text-[var(--ink-3)]">Click Attack Path to inspect call-graph reachability or Attest VEX to write .ai/vex.openvex.json</p>
+      <p className="text-xs text-[var(--ink-3)]">Click Attack Path to inspect call-graph reachability or Attest VEX to write .repo-guard/vex.openvex.json</p>
     </div>
     <VulnCardsList
       vulns={vulns} scaSkipped={scaSkipped} savedVex={savedVex} vexOverrides={vexOverrides}

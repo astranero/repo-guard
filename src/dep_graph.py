@@ -336,6 +336,22 @@ def _layer_of(rel: str, layers: list):
     return best
 
 
+def file_layer_violations(root: Path, rel: str, layers: list) -> list:
+    """Fast single-file layer-boundary check reading only `root / rel`."""
+    if not layers:
+        return []
+    root = Path(root)
+    norm_rel = rel.replace("\\", "/")
+    target = root / norm_rel
+    if not target.is_file() or target.suffix not in (DOTTED_EXTS | PATHY_EXTS):
+        return []
+    files = list(_iter_source_files(root))
+    rels = {f: f.relative_to(root).as_posix() for f in files}
+    dotted_index, path_index = _build_indexes(files, rels)
+    edges = {norm_rel: _collect_file_edges(target, norm_rel, dotted_index, path_index)}
+    return layer_violations(edges, layers)
+
+
 def layer_violations(edges: dict, layers: list) -> list:
     """Check config-declared layer rules.
 

@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+import state_paths
 from workbench_git import atomic_write_text, load_json_dict, repo_lock
 
 _LOGGER = logging.getLogger(__name__)
@@ -37,8 +38,13 @@ _UNREACHABLE_STATES = frozenset({"Unreachable Dependency", "Test/Dev-Only"})
 
 
 def _vex_doc_path(root: Path) -> Path:
-    """Return the workspace OpenVEX document path."""
-    return root / ".ai" / "vex.openvex.json"
+    """Return canonical write path for the workspace OpenVEX document."""
+    return state_paths.state_path(root, "vex.openvex.json")
+
+
+def _read_vex_doc_path(root: Path) -> Path:
+    """Return `.repo-guard/vex.openvex.json` or legacy `.ai/vex.openvex.json` fallback."""
+    return state_paths.resolve_read_path(root, "vex.openvex.json")
 
 
 def _validate_vex_inputs(
@@ -146,8 +152,9 @@ def write_vex_statement(
     stmt = _build_vex_statement(cve_id, purl, status, opts, now)
 
     vex_path = _vex_doc_path(root)
+    read_vex_path = _read_vex_doc_path(root)
     with repo_lock(root):
-        doc = _load_or_init_vex_doc(vex_path, root.name, now_iso)
+        doc = _load_or_init_vex_doc(read_vex_path, root.name, now_iso)
         kept = [
             s for s in (doc.get("statements") or [])
             if not _statement_matches_target(s, cve_id, purl)

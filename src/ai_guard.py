@@ -6,8 +6,9 @@ Detects threats unique to AI-assisted and modern supply-chain repositories:
 1. Trojan Source & Invisible Unicode Prompt Injection (CVE-2021-42574 Bidi
    overrides, Unicode Tag smuggling U+E0000-U+E007F, Variation Selectors
    Supplement U+E0100-U+E01EF, stealth zero-width characters).
-2. AI Context & Rules-File Poisoning (AGENTS.md, CLAUDE.md, .cursorrules,
-   .cursor/rules/*, copilot-instructions.md, .ai/rules/*, SKILL.md) for
+2. AI Context & Rules-File Poisoning (AGENTS.md, CLAUDE.md, GEMINI.md,
+   .agents/rules/*, .agents/skills/*, .claude/rules/*, .claude/skills/*,
+   .cursor/rules/*, .cursorrules, copilot-instructions.md, legacy .ai/*, SKILL.md) for
    instruction overrides, hidden HTML directives, base64 payloads, and covert
    exfiltration/RCE commands.
 3. GitHub Actions CI/CD Supply-Chain Security (script injection via untrusted
@@ -44,7 +45,7 @@ _BIDI_CHARS = frozenset({
 _ZERO_WIDTH_CHARS = frozenset({"\u200b", "\u200c", "\u200d", "\ufeff"})
 
 _AI_RULE_NAMES = frozenset({
-    "AGENTS.md", "CLAUDE.md", ".cursorrules", ".windsurfrules", ".clinerules",
+    "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", ".windsurfrules", ".clinerules",
     "copilot-instructions.md", "SKILL.md",
 })
 
@@ -198,9 +199,21 @@ def _discover_ai_rule_files(root: Path) -> list[Path]:
     """Find AI instruction/context/rules files in a repository."""
     found: list[Path] = []
     seen: set[Path] = set()
-    for rel in ("AGENTS.md", "CLAUDE.md", ".cursorrules", ".windsurfrules", ".clinerules", ".github/copilot-instructions.md"):
+    for rel in (
+        "AGENTS.md", "CLAUDE.md", "GEMINI.md",
+        ".cursorrules", ".windsurfrules", ".clinerules",
+        ".github/copilot-instructions.md",
+    ):
         _record_unique_file(root / rel, seen, found)
-    for folder in (root / ".cursor" / "rules", root / ".ai" / "rules", root / ".ai" / "skills"):
+    for folder in (
+        root / ".agents" / "rules",
+        root / ".agents" / "skills",
+        root / ".claude" / "rules",
+        root / ".claude" / "skills",
+        root / ".cursor" / "rules",
+        root / ".ai" / "rules",
+        root / ".ai" / "skills",
+    ):
         for child in _iter_rule_folder_files(folder):
             _record_unique_file(child, seen, found)
     return found

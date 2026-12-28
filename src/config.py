@@ -2,11 +2,12 @@
 """
 config — per-project thresholds for the detectors.
 
-Reads `.ai/config.json` (if present) and deep-merges it over built-in defaults,
-so a project can tune complexity limits, clone sensitivity, structure rules, and
-disable specific finding categories without touching code.
+Reads `.repo-guard/config.json` (with fallback to legacy `.ai/config.json`) and
+deep-merges it over built-in defaults, so a project can tune complexity limits,
+clone sensitivity, structure rules, and disable specific finding categories
+without touching code.
 
-Example `.ai/config.json`:
+Example `.repo-guard/config.json`:
 {
   "complexity": { "max_complexity": 15, "max_length": 80 },
   "clone": { "similarity": 0.85 },
@@ -16,6 +17,8 @@ Example `.ai/config.json`:
 """
 import json
 from pathlib import Path
+
+import state_paths
 
 DEFAULTS = {
     "complexity": {
@@ -94,10 +97,11 @@ DEFAULTS = {
         "enabled": True,
         "protected_paths": [],
     },
+    "custom_rules": [],         # promotable project-local regex/glob rules (`repo-guard rule add`)
     "disabled": [],             # finding categories to suppress project-wide
 }
 
-CONFIG_REL = Path(".ai") / "config.json"
+CONFIG_REL = Path(state_paths.STATE_DIR) / "config.json"
 
 
 def _deep_merge(base: dict, override: dict) -> dict:
@@ -111,8 +115,8 @@ def _deep_merge(base: dict, override: dict) -> dict:
 
 
 def load(root) -> dict:
-    """Return the effective config for `root` (defaults + .ai/config.json)."""
-    path = Path(root) / CONFIG_REL
+    """Return effective config for `root` (defaults + `.repo-guard/config.json` or `.ai/config.json`)."""
+    path = state_paths.resolve_read_path(root, "config.json")
     if not path.exists():
         return {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
                 for k, v in DEFAULTS.items()}

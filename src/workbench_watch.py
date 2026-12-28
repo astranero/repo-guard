@@ -21,7 +21,7 @@ from workbench_analysis import serialize_spa_report
 _LOGGER = logging.getLogger(__name__)
 
 WATCH_SKIP_DIRS = frozenset({
-    ".git", ".ai", "node_modules", "__pycache__", "venv", ".venv", "dist", "build",
+    ".git", ".ai", ".repo-guard", "node_modules", "__pycache__", "venv", ".venv", "dist", "build",
     "target", "out", ".tox", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".next",
     ".cache", "coverage", "htmlcov", ".trash",
 })
@@ -35,7 +35,7 @@ WATCH_EXTS = frozenset({
     ".md", ".html", ".css", ".txt", ".lock",
 })
 WATCH_NAMES = frozenset({
-    "Dockerfile", "Makefile", "AGENTS.md", "CLAUDE.md", ".cursorrules",
+    "Dockerfile", "Makefile", "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules",
 })
 WATCH_MAX_FILES = 8000
 

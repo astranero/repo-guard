@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import baseline as _baseline
+import state_paths
 import workbench_ops as ops
 from sarif_reporter import get_tool_version
 
@@ -140,8 +141,8 @@ def read_file_context(
 
 
 def load_saved_vex_map(root: Path) -> dict[str, dict[str, Any]]:
-    """Load persisted OpenVEX statements from `.ai/vex.openvex.json` keyed by CVE ID."""
-    vex_file = root / ".ai" / "vex.openvex.json"
+    """Load persisted OpenVEX statements from `.repo-guard/vex.openvex.json` (or `.ai/` fallback)."""
+    vex_file = state_paths.resolve_read_path(root, "vex.openvex.json")
     if not vex_file.is_file():
         return {}
     out: dict[str, dict[str, Any]] = {}
@@ -178,7 +179,7 @@ def count_severities(findings: list[dict[str, Any]]) -> dict[str, int]:
 
 
 def load_all_baselined_fingerprints(root: Path) -> set[str]:
-    """Load baselined fingerprints from both CLI `.ai/quality-baseline.json` and workbench baseline."""
+    """Load baselined fingerprints from CLI `.repo-guard/quality-baseline.json` (or `.ai/`) and workbench baseline."""
     fps = set(_baseline.load(root))
     wb_bl = root / ".repo-guard-baseline.json"
     if wb_bl.is_file():
@@ -368,6 +369,7 @@ def _build_analysis_result(
         "ai_guard_meta": context.get("ai_guard_meta") or {},
         "forensics": context.get("forensics") or {},
         "arch_health": context.get("arch_health") or {},
+        "value_stream": context.get("value_stream") or {},
         "history": context.get("history") or [],
         "baselined": context["baselined"],
         "findings": active_findings,
@@ -490,6 +492,7 @@ def serialize_spa_report(res: dict[str, Any]) -> dict[str, Any]:
         "ai_guard": res["ai_guard_meta"],
         "forensics": res["forensics"],
         "arch_health": res.get("arch_health") or {},
+        "value_stream": res.get("value_stream") or {},
         "history": res["history"],
         "baselined": res["baselined"],
         "findings": res["findings"],

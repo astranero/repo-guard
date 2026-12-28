@@ -317,11 +317,19 @@ def verify_provenance_bundle(bundle: dict[str, Any] | Path | str, *, artifact_sh
 def _is_known_spdx(lic_id: str) -> bool:
     if lic_id in _KNOWN_SPDX:
         return True
+    import security_feeds
+    if lic_id in security_feeds.load_spdx_sets()[0]:
+        return True
     try:
         import license_expression  # type: ignore[import-not-found]
         return license_expression.get_spdx_licensing().validate(lic_id).errors == []
     except (ImportError, AttributeError, ValueError):
         return False
+def _is_known_exc(exc_id: str) -> bool:
+    if exc_id in _KNOWN_EXC:
+        return True
+    import security_feeds
+    return exc_id in security_feeds.load_spdx_sets()[1]
 def _norm_spdx_tok(tok: str) -> tuple[str, bool, str]:
     if tok in ("NOASSERTION", "NONE") or tok.startswith(("LicenseRef-", "DocumentRef-")):
         return tok, True, ""
@@ -338,7 +346,7 @@ def _spdx_parse_binop(tokens: list[str], st: list[Any], op: str, sub: Any) -> di
 def _spdx_parse_with(tokens: list[str], st: list[Any], norm_id: str) -> dict[str, Any]:
     st[0] += 1
     exc = tokens[st[0]] if st[0] < len(tokens) else None
-    if not exc or exc in ("AND", "OR", "WITH", "(", ")") or (exc not in _KNOWN_EXC and not exc.startswith("LicenseRef-")):
+    if not exc or exc in ("AND", "OR", "WITH", "(", ")") or (not _is_known_exc(exc) and not exc.startswith("LicenseRef-")):
         raise ValueError(f"Invalid SPDX exception: {exc or 'missing'}")
     st[0], st[2] = st[0] + 1, st[2] or exc.startswith("LicenseRef-")
     return {"op": "WITH", "license": norm_id, "exception": exc}
@@ -389,7 +397,7 @@ def _eval_spdx_node(node: dict[str, Any], allow: set[str], deny: set[str]) -> tu
         return _eval_spdx_id(node["id"], allow, deny)
     if node["op"] == "WITH":
         combo = f"{node['license']} WITH {node['exception']}"
-        return ("denied", "") if (combo in deny or node["license"] in deny) else (("allowed", combo) if (combo in allow or (node["license"] in allow and node["exception"] in _KNOWN_EXC)) else ("review_required", ""))
+        return ("denied", "") if (combo in deny or node["license"] in deny) else (("allowed", combo) if (combo in allow or (node["license"] in allow and _is_known_exc(node["exception"]))) else ("review_required", ""))
     return _eval_spdx_binop(node["op"], _eval_spdx_node(node["left"], allow, deny), _eval_spdx_node(node["right"], allow, deny))
 def _bfs_path(adj: dict[str, list[str]], start: str, target: str) -> list[str]:
     queue, seen = deque([[start]]), {start}

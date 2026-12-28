@@ -30,6 +30,7 @@ SCAFFOLD_CMDS = {
     "init": cli_scaffolding.cmd_init, "ci": cli_scaffolding.cmd_ci,
     "sync": cli_scaffolding.cmd_sync, "health": cli_scaffolding.cmd_health,
     "new": cli_scaffolding.cmd_new, "create": cli_scaffolding.cmd_new,
+    "migrate": cli_scaffolding.cmd_migrate,
 }
 
 USAGE = """repo-guard v4.0 (alias: ai-repo) — Local-First AI-Native Code Quality, AppSec, Architecture & Supply-Chain Workbench
@@ -41,21 +42,23 @@ Analysis, Architecture & Compliance:
                                       [--html FILE] [--sbom FILE] [--sbom-format cyclonedx|spdx|spdx3]
                                       [--sbom-profile standard|eu-cra] [--vex FILE] [--csaf-vex FILE]
                                       [--exposure internet_facing|internal|library|isolated]
-  repo-guard quality|drift|arch|iac|ai-appsec|polyglot-taint|malware [path] [--json]
+  repo-guard quality|drift|arch|iac|ai-appsec|polyglot-taint|malware|value-stream [path] [--json]
   repo-guard sbom|spdx3|vex|csaf-vex|verify-provenance|verify-secrets [path] [flags]
   repo-guard ai-guard|audit-agent-env|taste|reflect|baseline [path]
+  repo-guard rule              add|list|remove      Manage promotable project-local custom rules
 
 Incremental Daemon, IDE LSP, Fleet, Bench & MCP:
   repo-guard serve             [workspace] [--project PATH] [--port 18766]  Live Workbench UI + HTTP MCP
   repo-guard daemon            start|status|stop   Warm Salsa incremental query daemon (HTTP/UDS hooks)
   repo-guard lsp               [--workspace PATH]  Unified stdio LSP 3.17 server (VS Code/Cursor/Zed/Neovim)
   repo-guard mcp-serve         [workspace]         Native MCP JSON-RPC 2.0 stdio server (12 tools)
-  repo-guard install-mcp|install-hooks|mcp-pin|hook|doctor
+  repo-guard install-mcp|install-hooks|install-plugin|mcp-pin|hook|doctor
+  repo-guard update            [--feeds-only|--tools|--all] [--check-only] [--force] [--schedule daily|weekly] [--json]
   repo-guard fleet             ingest|query-pkg|summary|failing-gates|cra-readiness
   repo-guard bench             [--suite synthetic|cve-pairs|mutations|secrets|latency|all]
 
 Scaffolding & Readiness (pure Python, cross-platform):
-  repo-guard new <name> [--lang py|ts|rs|go] | init | ci | sync | health
+  repo-guard new <name> [--lang py|ts|rs|go] | init | ci | sync | health | migrate
 
 Run `repo-guard <cmd> --help` for full options. Flags may appear before or after path.
 """
@@ -374,6 +377,7 @@ def _emit_check_output(
             "metrics": context["metrics"], "sbom": context.get("sbom_summary") or {},
             "ai_guard": context.get("ai_guard_meta") or {}, "gate": context.get("gate_info") or {},
             "forensics": context.get("forensics") or {}, "arch_health": context.get("arch_health") or {},
+            "value_stream": context.get("value_stream") or {},
             "baselined": context["baselined"], "findings": findings, "passed": not context["gate_failed"],
         }
         print(json.dumps(payload, indent=2))
@@ -479,7 +483,7 @@ def _cmd_reflect(args: Sequence[str]) -> int:
 
 
 def _cmd_mcp_pin(rest: list[str]) -> int:
-    """Pin MCP configs into `.ai/mcp-lock.json` and report pinned server count."""
+    """Pin MCP configs into `.repo-guard/mcp-lock.json` and report pinned server count."""
     import mcp_guard as _mg
     out, count = _mg.write_mcp_lock(rest[0] if rest else ".")
     print(f"MCP lock written: {out} ({count} server(s) pinned)")
@@ -501,6 +505,7 @@ def _dispatch_extended(cmd: str, rest: list[str]) -> int | None:
         "serve": lambda a: __import__("dashboard_server").cmd_serve(a),
         "workbench": lambda a: __import__("dashboard_server").cmd_serve(a),
         "doctor": lambda a: __import__("slopsquat_guard").cmd_doctor(a),
+        "rule": lambda a: __import__("custom_rules").cmd_rule(a),
     }
     fn = handlers.get(cmd)
     if fn is not None:

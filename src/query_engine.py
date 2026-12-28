@@ -13,8 +13,8 @@ _SCHEMA_VERSION, _MAX_BODY_BYTES = "v4", 4 * 1024 * 1024
 _AUTH_HDR_PRIMARY, _AUTH_HDR_BEARER = "X-Repo-Guard-Token", "Authorization"
 _HIGH_DIRS = frozenset("node_modules vendor site-packages dist-packages .venv venv third_party stdlib".split())
 _HIGH_FILES = frozenset("uv.lock poetry.lock pdm.lock package-lock.json yarn.lock pnpm-lock.yaml cargo.lock go.sum gemfile.lock composer.lock pipfile.lock flake.lock bun.lock bun.lockb".split())
-_MEDIUM_FILES = frozenset("pyproject.toml setup.cfg setup.py requirements.txt package.json tsconfig.json jsconfig.json go.mod cargo.toml gemfile composer.json pom.xml build.gradle build.gradle.kts makefile cmakelists.txt dockerfile .mcp.json .gitignore .gitattributes .cursorrules agents.md claude.md .editorconfig ruff.toml mypy.ini pytest.ini vitest.config.ts vite.config.ts".split())
-_MEDIUM_PREFIXES = (".ai/", ".github/workflows/", ".claude/", ".cursor/", ".codex/")
+_MEDIUM_FILES = frozenset("pyproject.toml setup.cfg setup.py requirements.txt package.json tsconfig.json jsconfig.json go.mod cargo.toml gemfile composer.json pom.xml build.gradle build.gradle.kts makefile cmakelists.txt dockerfile .mcp.json .gitignore .gitattributes .cursorrules agents.md claude.md gemini.md .editorconfig ruff.toml mypy.ini pytest.ini vitest.config.ts vite.config.ts".split())
+_MEDIUM_PREFIXES = (".repo-guard/", ".agents/", ".ai/", ".github/workflows/", ".claude/", ".cursor/", ".codex/")
 
 
 class Durability(enum.IntEnum):
@@ -381,7 +381,9 @@ class IncrementalEngine:
         return self._parse_and_cache(ckey, source, resolved_lang)
     def _sync_workspace_config(self, root: Path) -> dict[str, Any]:
         import config as _config
-        cfg_file, cfg_key = root / _config.CONFIG_REL, f"{root.resolve().as_posix()}::.ai/config.json"
+        import state_paths
+        cfg_file = state_paths.resolve_read_path(root, "config.json")
+        cfg_key = f"{root.resolve().as_posix()}::.repo-guard/config.json"
         self.set_input(cfg_key, cfg_file.read_text(encoding="utf-8", errors="replace") if cfg_file.is_file() else "{}", durability=Durability.MEDIUM)
         def _parse_cfg(ctx: QueryContext) -> dict[str, Any]:
             try:
@@ -392,6 +394,7 @@ class IncrementalEngine:
         return self.query(f"cfg:{root.resolve().as_posix()}", _parse_cfg, default_durability=Durability.MEDIUM)
     def analyze_file_fast(self, root: Path, rel_path: str, text: str | None = None) -> list[dict[str, Any]]:
         """Run fast Phase-1 intra-file diagnostics cached via `IncrementalEngine` (<25ms)."""
+        import security_feeds
         root_res, rel_key = Path(root).resolve(), _norm_key(rel_path)
         if text is not None:
             self.set_input(rel_key, text, durability=classify_path_durability(rel_key))
@@ -399,8 +402,11 @@ class IncrementalEngine:
             df = root_res / rel_key
             self.set_input(rel_key, df.read_text(encoding="utf-8", errors="replace") if df.is_file() else "", durability=classify_path_durability(rel_key))
         self._sync_workspace_config(root_res)
+        feeds_key = "__repo_guard_feeds_digest__"
+        self.set_input(feeds_key, security_feeds.feeds_digest(), durability=Durability.MEDIUM)
         cfg_qkey = f"cfg:{root_res.as_posix()}"
         def _compute(ctx: QueryContext) -> list[dict[str, Any]]:
+            _ = ctx.read_input(feeds_key)
             source, cfg = ctx.read_input(rel_key) or "", ctx.call_query(cfg_qkey, default_durability=Durability.MEDIUM)
             if not source.strip():
                 return []

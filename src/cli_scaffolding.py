@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-cli_scaffolding — Pure-Python scaffolding and repo-readiness commands.
+cli_scaffolding — Pure-Python scaffolding, migration, and repo-readiness commands.
 
-Implements `init`, `ci`, `sync`, `health`, and `new` cross-platform with zero
-Bash dependency so `uv tool install repo-guard` / `pip install repo-guard`
+Implements `init`, `ci`, `sync`, `health`, `new`, and `migrate` cross-platform
+with zero Bash dependency so `uv tool install repo-guard` / `pip install repo-guard`
 delivers 100% of commands out of the box.
 """
 from __future__ import annotations
@@ -16,48 +16,11 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
+import context_scaffold
 import gitignore_filter
-
-_LANG_SPECS: dict[str, dict[str, str]] = {
-    "py": {
-        "display": "Python",
-        "ext": "py",
-        "entry": "src/ or top-level package",
-        "naming": (
-            "`snake_case` for modules/functions/variables. "
-            "`PascalCase` for classes. `UPPER_SNAKE_CASE` for constants."
-        ),
-    },
-    "ts": {
-        "display": "TypeScript",
-        "ext": "ts",
-        "entry": "src/index.ts or src/app.ts",
-        "naming": (
-            "`camelCase` for functions/variables. `PascalCase` for types/components/classes. "
-            "`kebab-case` for filenames. `UPPER_SNAKE_CASE` for constants."
-        ),
-    },
-    "rs": {
-        "display": "Rust",
-        "ext": "rs",
-        "entry": "src/main.rs or src/lib.rs",
-        "naming": (
-            "`snake_case` for functions/variables/modules. "
-            "`PascalCase` for types/traits/enums. `UPPER_SNAKE_CASE` for constants."
-        ),
-    },
-    "go": {
-        "display": "Go",
-        "ext": "go",
-        "entry": "main.go or cmd/",
-        "naming": (
-            "`camelCase` for unexported, `PascalCase` for exported. "
-            "`UPPER_SNAKE_CASE` for constants. Avoid underscores."
-        ),
-    },
-}
+import state_paths
 
 _NUMERIC_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 _PROJECT_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
@@ -126,81 +89,6 @@ def detect_lang(root: Path) -> str:
     return "unknown"
 
 
-def _ai_hub_files(project_name: str, spec: dict[str, str]) -> dict[str, str]:
-    """Return relative `.ai/` file paths and template contents for a project."""
-    display, ext, entry, naming = spec["display"], spec["ext"], spec["entry"], spec["naming"]
-    return {
-        "INDEX.md": (
-            f"# AI Index — {project_name}\n\nLLM agents: read this first.\n\n"
-            f"## Project\n- **Language:** {display} (.{ext})\n- **Entry:** {entry}\n"
-            "- **Structure:** Feature-sliced (domain-based, not layer-separated)\n"
-            "- **Max file size:** <500 lines (optimal for RAG chunking)\n\n"
-            f"## Conventions\n- **Naming:** {naming}\n"
-            "- **Imports:** relative within domain, absolute across domains\n"
-            "- **Testing:** tests mirror src/ structure\n"
-            "- **Errors:** typed errors, early return, no nested ifs\n\n"
-            "## AI entry points (read in order)\n"
-            "1. `.ai/INDEX.md` <- this file\n2. `.ai/rules/conventions.md` <- coding conventions\n"
-            "3. `.ai/context/project.md` <- project context\n"
-            "4. `.ai/memory/session-log.md` <- prior decisions\n"
-        ),
-        "rules/conventions.md": (
-            f"# Coding Conventions ({display})\n\n## Naming\n{naming}\n\n"
-            "## File structure\n"
-            "- One primary export per file (TS) / one public item per module (Rust/Python/Go)\n"
-            "- Co-locate types with usage (not separate `types/` dir)\n"
-            "- Max 500 lines per file; prefer <200 for RAG chunking\n"
-            "- Group imports: stdlib -> 3rd party -> internal -> relative\n\n"
-            "## Error handling\n"
-            "- Use typed/custom errors, not bare strings or generic Error\n"
-            "- Document thrown errors in docstrings\n"
-            "- Prefer early return over nested ifs\n\n"
-            "## Testing\n"
-            f"- Test files mirror source: tests/src/feature/test_file.{ext} -> src/feature/file.{ext}\n"
-            "- Minimize mocks — prefer real integrations where feasible\n\n"
-            "## Git\n"
-            "- Conventional commits: feat:, fix:, chore:, docs:, refactor:\n"
-            "- One logical change per commit\n"
-        ),
-        "context/project.md": (
-            "# Project Context\n\n## What\nTODO: describe the project\n\n"
-            f"## Stack\n- Language: {display}\n"
-            "- TODO: add key dependencies, framework, database\n"
-            "- TODO: add build/test commands\n\n"
-            "## Architecture decisions\nSee .ai/memory/session-log.md for ADRs.\n\n"
-            "## Environment\nSee .env.example for required variables.\n"
-        ),
-        "memory/session-log.md": (
-            "# Session Log\n\nTrack decisions across AI sessions. Append after each session.\n\n"
-            "## Format\n\n### YYYY-MM-DD — Title\n\n"
-            "**Decision:** what was decided\n**Rationale:** why\n"
-            "**Files:** paths\n**Next:** what remains\n"
-        ),
-        "agents/coder.md": (
-            "# Agent: Coder\n\n## Instructions\n"
-            "1. Read .ai/INDEX.md first\n2. Follow .ai/rules/conventions.md\n"
-            "3. Check .ai/context/ before writing\n"
-            "4. Update .ai/memory/session-log.md after session\n"
-        ),
-    }
-
-
-def generate_ai_hub(target: Path, lang: str) -> int:
-    """Create the `.ai/` context hub files under `target` and return file count."""
-    spec = _LANG_SPECS.get(lang, _LANG_SPECS["ts"])
-    ai_dir = target / ".ai"
-    for sub in ("agents", "context", "rules", "memory"):
-        (ai_dir / sub).mkdir(parents=True, exist_ok=True)
-
-    project_name = target.resolve().name
-    for rel, content in _ai_hub_files(project_name, spec).items():
-        (ai_dir / rel).write_text(content, encoding="utf-8")
-
-    file_count = sum(1 for p in ai_dir.rglob("*") if p.is_file())
-    print(f"  ✓ .ai/ context hub ({file_count} files)")
-    return file_count
-
-
 def render_ci_workflow(threshold: str) -> str:
     """Render the safe, packaged GitHub Actions pull-request workflow YAML."""
     # Pass GitHub refs via `env:` instead of inline `${{ ... }}` in `run:` to
@@ -254,14 +142,39 @@ def render_ci_workflow(threshold: str) -> str:
     )
 
 
+def _print_context_summary(res: dict[str, Any]) -> None:
+    """Print created and preserved agent context files."""
+    for rel in res["created"]:
+        print(f"  ✓ Created {rel}")
+    for rel in res["skipped"]:
+        print(f"  • Preserved existing {rel} (pass --force to overwrite)")
+
+
+def _is_agent_os_compiled_agents(target: Path) -> bool:
+    """Return True when `AGENTS.md` in an Agent OS governance repo is compiler-generated."""
+    if not state_paths.is_agent_os_governance_dir(target):
+        return False
+    agents = target / "AGENTS.md"
+    if not agents.is_file():
+        return False
+    try:
+        text = agents.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return "<!-- Generated from .ai/" in text or "<!-- agent-os:start -->" in text
+
+
 def cmd_init(args: Sequence[str]) -> int:
-    """Add a `.ai/` context hub to an existing project."""
+    """Generate a concise, command-backed `AGENTS.md` (no `.ai/` hub) for an existing project."""
     parser = argparse.ArgumentParser(
         prog="repo-guard init",
-        description="Add a .ai/ context hub to an existing project.",
+        description="Generate a concise, manifest-derived AGENTS.md and optional CLAUDE.md symlink.",
     )
     parser.add_argument("path", nargs="?", default=None, help="Project directory (default: .)")
     parser.add_argument("--dir", dest="dir_path", default=None, help="Project directory alias")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing AGENTS.md / CLAUDE.md")
+    parser.add_argument("--no-claude-symlink", action="store_true", help="Skip creating CLAUDE.md -> AGENTS.md symlink")
+    parser.add_argument("--with-agents-dir", action="store_true", help="Create opt-in .agents/rules and .agents/skills skeleton")
     parsed, exit_code = _parse_args(parser, args)
     if exit_code is not None:
         return exit_code
@@ -271,14 +184,21 @@ def cmd_init(args: Sequence[str]) -> int:
     if target is None:
         return 1
 
-    lang = detect_lang(target)
-    if lang == "unknown":
-        print("Could not detect language. Defaulting to TypeScript.")
-        lang = "ts"
-
-    print(f"Adding .ai/ context hub to {raw} (detected: {lang})")
-    generate_ai_hub(target, lang)
-    print(f"\n  ✓ Done. Run: cat {target / '.ai' / 'INDEX.md'}")
+    print(f"Initializing agent context in {raw}")
+    protected_agents = _is_agent_os_compiled_agents(target)
+    res = context_scaffold.generate_agent_context(
+        target,
+        force=bool(parsed.force) and not protected_agents,
+        claude_symlink=not bool(parsed.no_claude_symlink),
+        with_agents_dir=bool(parsed.with_agents_dir),
+    )
+    if protected_agents:
+        res["skipped"] = [rel for rel in res["skipped"] if rel != "AGENTS.md"]
+        print("  • Protected Agent OS compiled AGENTS.md (regenerate with `agent-os compile`)")
+    _print_context_summary(res)
+    if state_paths.has_legacy_boilerplate(target):
+        print("  ℹ Legacy .ai/ boilerplate detected — run `repo-guard migrate --remove-boilerplate` to clean up.")
+    print(f"\n  ✓ Done. Inspect: {target / 'AGENTS.md'}")
     return 0
 
 
@@ -353,10 +273,10 @@ def _check_claude_alignment(agents: Path, claude: Path) -> int:
 
 
 def cmd_sync(args: Sequence[str]) -> int:
-    """Validate AGENTS.md, CLAUDE.md, and .cursorrules alignment."""
+    """Validate AGENTS.md <-> CLAUDE.md alignment, optional .cursorrules, and legacy .ai/ drift."""
     parser = argparse.ArgumentParser(
         prog="repo-guard sync",
-        description="Validate AGENTS.md, CLAUDE.md, and .cursorrules alignment.",
+        description="Validate AGENTS.md and CLAUDE.md alignment (and check .cursorrules if present).",
     )
     parser.add_argument("path", nargs="?", default=None, help="Project directory (default: .)")
     parser.add_argument("--dir", dest="dir_path", default=None, help="Project directory alias")
@@ -369,9 +289,9 @@ def cmd_sync(args: Sequence[str]) -> int:
     if target is None:
         return 1
 
-    print(f"Validating convention files in {raw}")
+    print(f"Validating agent context files in {raw}")
     issues = 0
-    for name in ("AGENTS.md", "CLAUDE.md", ".cursorrules"):
+    for name in ("AGENTS.md", "CLAUDE.md"):
         if (target / name).is_file():
             print(f"  ✓ {name} found")
         else:
@@ -379,11 +299,17 @@ def cmd_sync(args: Sequence[str]) -> int:
             issues += 1
 
     issues += _check_claude_alignment(target / "AGENTS.md", target / "CLAUDE.md")
+    if (target / ".cursorrules").is_file():
+        print("  ℹ Legacy .cursorrules present (Cursor now reads AGENTS.md / .cursor/rules/*.mdc)")
+    legacy_bp = state_paths.has_legacy_boilerplate(target)
+    if legacy_bp:
+        print(f"  ⚠ Dead .ai/ boilerplate detected ({len(legacy_bp)} file(s)) — run `repo-guard migrate --remove-boilerplate`")
+        issues += 1
     print()
     if issues == 0:
-        print("  ✓ All convention files aligned and valid.")
+        print("  ✓ All agent context files aligned and valid.")
     else:
-        print(f"  {issues} issue(s) found. Run repo-guard taste to regenerate.")
+        print(f"  {issues} issue(s) found. Run `repo-guard init` or `repo-guard migrate` to resolve.")
     return 0
 
 
@@ -405,11 +331,51 @@ def _quick_quality_summary(target: Path, no_security: bool) -> str:
         return "  Code Health: N/A"
 
 
+def _print_health_env_markers(target: Path) -> None:
+    """Print native agent directories, lifecycle hooks, state dir, and legacy `.ai/` status."""
+    native = [p for p in (".agents", ".claude", ".cursor/rules") if (target / p).is_dir()]
+    if native:
+        print(f"  ✓ Native agent dirs: {', '.join(native)}")
+    hooks = [
+        p for p in (".agents/hooks.json", ".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json")
+        if (target / p).is_file()
+    ]
+    if hooks:
+        print(f"  ✓ Agent hooks: {', '.join(hooks)}")
+    if (target / ".ai" / "policies" / "role-permissions.yaml").is_file():
+        print("  ✓ Agent OS governance (.ai/policies/role-permissions.yaml)")
+    if state_paths.state_path(target).is_dir():
+        print("  ✓ .repo-guard/ state directory present")
+    legacy_bp = state_paths.has_legacy_boilerplate(target)
+    if legacy_bp:
+        print(f"  ⚠ Legacy .ai/ boilerplate ({len(legacy_bp)} file(s)) — run `repo-guard migrate --remove-boilerplate`")
+
+
+def _print_health_context_section(target: Path) -> None:
+    """Print agent context utility, symlink, native dirs, hooks, and `.repo-guard/` state status."""
+    doc = context_scaffold.find_primary_context_doc(target)
+    if doc is None:
+        print("  ⚠ No AGENTS.md / CLAUDE.md / GEMINI.md found (run `repo-guard init`)")
+    else:
+        ev = context_scaffold.evaluate_context_doc(doc.read_text(encoding="utf-8", errors="replace"))
+        if not ev["issues"]:
+            print(f"  ✓ {doc.name} ({ev['line_count']} lines, verify command present, 0 TODO stubs)")
+        else:
+            print(f"  ⚠ {doc.name} ({ev['line_count']} lines): {'; '.join(ev['issues'])}")
+
+    claude = target / "CLAUDE.md"
+    if claude.is_symlink() and claude.readlink().name == "AGENTS.md":
+        print("  ✓ CLAUDE.md -> AGENTS.md symlink")
+    elif claude.is_file():
+        print("  ⚠ CLAUDE.md is a regular file (recommend symlink -> AGENTS.md)")
+    _print_health_env_markers(target)
+
+
 def cmd_health(args: Sequence[str]) -> int:
-    """Inspect project AI-readiness hub, rule files, and quick Code Health score."""
+    """Inspect agent context utility, hooks, state, and quick Code Health score."""
     parser = argparse.ArgumentParser(
         prog="repo-guard health",
-        description="Inspect project AI readiness and quick Code Health score.",
+        description="Inspect agent context utility, hooks, and quick Code Health score.",
     )
     parser.add_argument("path", nargs="?", default=None, help="Project directory (default: .)")
     parser.add_argument("--dir", dest="dir_path", default=None, help="Project directory alias")
@@ -425,20 +391,7 @@ def cmd_health(args: Sequence[str]) -> int:
 
     print(f"AI Health Report — {target.resolve().name}")
     print("=" * 60)
-    ai_dir = target / ".ai"
-    if ai_dir.is_dir():
-        print("  ✓ .ai/ context hub present")
-        if (ai_dir / "INDEX.md").is_file():
-            print("    - .ai/INDEX.md found")
-        if (ai_dir / "taste.md").is_file():
-            print("    - .ai/taste.md (taste profile) found")
-    else:
-        print("  ⚠ .ai/ context hub missing (run repo-guard init)")
-
-    for rule_file in ("AGENTS.md", "CLAUDE.md", ".cursorrules"):
-        mark = "✓" if (target / rule_file).is_file() else "⚠"
-        status = "present" if mark == "✓" else "missing"
-        print(f"  {mark} {rule_file} {status}")
+    _print_health_context_section(target)
 
     tracked = gitignore_filter.walk_files(
         target.resolve(),
@@ -449,6 +402,68 @@ def cmd_health(args: Sequence[str]) -> int:
     print("\nRunning quick quality check...")
     print(_quick_quality_summary(target, parsed.no_security))
     print("=" * 60)
+    return 0
+
+
+def _print_migrate_preserved(res: dict[str, Any], remove_boilerplate: bool) -> None:
+    """Print boilerplate, preserved Agent OS/custom files, and `.ai/` removal status."""
+    rm_verb = "Would remove boilerplate" if res["dry_run"] else "Removed boilerplate"
+    for rel in res["removed_boilerplate"]:
+        print(f"  ✓ {rm_verb}: {rel}")
+    if res["boilerplate_detected"] and not remove_boilerplate:
+        print(f"  ℹ {len(res['boilerplate_detected'])} untouched boilerplate file(s) left in .ai/ (pass --remove-boilerplate to prune)")
+    if res.get("agent_os_governance"):
+        print(f"  ✓ Preserved Agent OS governance tree (.ai/, {int(res.get('agent_os_files_preserved', 0))} files)")
+    for rel in res["custom_files_kept"]:
+        print(f"  • Preserved custom file: {rel}")
+    if res["ai_dir_removed"]:
+        print("  ✓ Removed empty .ai/ directory.")
+
+
+def _render_migrate_report(res: dict[str, Any], remove_boilerplate: bool) -> None:
+    """Print human-readable summary for `repo-guard migrate`."""
+    mode = " (dry-run)" if res["dry_run"] else ""
+    print(f"repo-guard migrate{mode} — {res['root']}")
+    if not res["ai_dir_present"]:
+        print("  ✓ No legacy .ai/ directory found — nothing to migrate.")
+        return
+    move_verb = "Would move" if res["dry_run"] else "Moved"
+    for item in res["migrated"]:
+        print(f"  ✓ {move_verb}: {item['from']} -> {item['to']}")
+    for item in res["skipped_existing"]:
+        print(f"  • Skipped (destination exists): {item['from']} -> {item['to']}")
+    _print_migrate_preserved(res, remove_boilerplate)
+
+
+def cmd_migrate(args: Sequence[str]) -> int:
+    """Migrate legacy `.ai/` machine state into `.repo-guard/` and optionally prune boilerplate."""
+    parser = argparse.ArgumentParser(
+        prog="repo-guard migrate",
+        description="Migrate legacy .ai/ state files into .repo-guard/ and optionally remove untouched boilerplate.",
+    )
+    parser.add_argument("path", nargs="?", default=None, help="Project directory (default: .)")
+    parser.add_argument("--dir", dest="dir_path", default=None, help="Project directory alias")
+    parser.add_argument("--remove-boilerplate", action="store_true", help="Delete untouched repo-guard .ai/ boilerplate files")
+    parser.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
+    parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON summary")
+    parsed, exit_code = _parse_args(parser, args)
+    if exit_code is not None:
+        return exit_code
+
+    raw = parsed.dir_path or parsed.path or "."
+    target = _validate_dir(raw)
+    if target is None:
+        return 1
+
+    res = state_paths.migrate_legacy_state(
+        target,
+        remove_boilerplate=bool(parsed.remove_boilerplate),
+        dry_run=bool(parsed.dry_run),
+    )
+    if parsed.as_json:
+        print(json.dumps(res, indent=2))
+        return 0
+    _render_migrate_report(res, bool(parsed.remove_boilerplate))
     return 0
 
 
@@ -530,14 +545,16 @@ def _scaffold_go(target: Path, name: str) -> None:
 
 
 def cmd_new(args: Sequence[str]) -> int:
-    """Create a new project scaffold with `.ai/` context hub."""
+    """Create a new project scaffold with command-backed `AGENTS.md` and `CLAUDE.md` symlink."""
     parser = argparse.ArgumentParser(
         prog="repo-guard new",
-        description="Create a new project with native layout and .ai/ context hub.",
+        description="Create a new project with native layout and command-backed AGENTS.md.",
     )
     parser.add_argument("name", help="Project directory name")
     parser.add_argument("--lang", choices=["py", "ts", "rs", "go"], default="ts")
     parser.add_argument("--dir", dest="dir_path", default=None, help="Parent directory")
+    parser.add_argument("--no-claude-symlink", action="store_true", help="Skip CLAUDE.md -> AGENTS.md symlink")
+    parser.add_argument("--with-agents-dir", action="store_true", help="Create opt-in .agents/ rules & skills skeleton")
     parsed, exit_code = _parse_args(parser, args)
     if exit_code is not None:
         return exit_code
@@ -555,11 +572,16 @@ def cmd_new(args: Sequence[str]) -> int:
     print(f"Creating {parsed.name} ({parsed.lang})")
     _scaffold_language_files(target, parsed.name, parsed.lang)
     (target / "README.md").write_text(
-        f"# {parsed.name}\n\n> TODO: description\n\n## AI context\n\n"
-        "Start at `.ai/INDEX.md`.\n",
+        f"# {parsed.name}\n\n## Agent Context\n\n"
+        "See `AGENTS.md` for test, verification, and guardrail commands.\n",
         encoding="utf-8",
     )
     (target / ".gitignore").write_text(_GITIGNORE_TEMPLATE, encoding="utf-8")
-    generate_ai_hub(target, parsed.lang)
+    res = context_scaffold.generate_agent_context(
+        target,
+        claude_symlink=not bool(parsed.no_claude_symlink),
+        with_agents_dir=bool(parsed.with_agents_dir),
+    )
+    _print_context_summary(res)
     print(f"\n  ✓ Created {parsed.name}")
     return 0

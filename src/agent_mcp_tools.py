@@ -168,6 +168,15 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["path"],
         },
     },
+    {
+        "name": "rg_value_stream",
+        "description": "Diagnose DORA 2025 local delivery flow (batch size, rework/revert, AI vs human), test integrity, foundational capabilities & primary bottleneck.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": "Repository root path."}},
+            "required": ["path"],
+        },
+    },
 ]
 
 
@@ -436,6 +445,16 @@ def _mcp_arch_health(args: dict[str, Any], default_root: Path) -> dict[str, Any]
     return arch_health.analyze_architecture_health(target, forensics=forensics, findings=findings)
 
 
+def _mcp_value_stream(args: dict[str, Any], default_root: Path) -> dict[str, Any]:
+    """Run local DORA value-stream & primary bottleneck diagnosis for `rg_value_stream`."""
+    import value_stream
+
+    target = resolve_target_path(args.get("path"), default_root)
+    if not target.is_dir():
+        return {"error": f"Project directory not found: {target}"}
+    return value_stream.analyze_repo_value_stream(target, findings=_collect_lightweight_findings(target))
+
+
 MCP_TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], Path], dict[str, Any]]] = {
     "rg_analyze_project": _mcp_analyze_project,
     "rg_list_projects": _mcp_list_projects,
@@ -453,6 +472,7 @@ MCP_TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], Path], dict[str, Any]]] =
     "rg_audit_iac": functools.partial(
         _run_path_analyzer, module_name="iac_scanner", func_name="analyze_iac", require_dir=True,
     ),
+    "rg_value_stream": _mcp_value_stream,
 }
 
 

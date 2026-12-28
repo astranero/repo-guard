@@ -9,7 +9,7 @@ Computes CodeScene-inspired behavioral telemetry & DORA 2025 delivery-flow proxi
 - AI Churn (`Co-Authored-By:` AI attribution + 14-day rapid file churn)
 - DORA 2025 Proxies: commit batch size (median/p90 LOC & `>400` LOC count), live working-tree dirty
   count, ahead/behind upstream drift, and revert/hotfix/14-day rework rate
-- Longitudinal scan history persistence in `.ai/metrics-history.jsonl` for sparklines.
+- Longitudinal scan history persistence in `.repo-guard/metrics-history.jsonl` for sparklines.
 
 Uses the local `git` CLI (resolving enclosing repository roots for subdirectories) with graceful
 degradation outside a git repository or on shallow clones.
@@ -26,8 +26,9 @@ from pathlib import Path
 from typing import Any
 
 import check_runner
+import state_paths
 
-HISTORY_REL = Path(".ai") / "metrics-history.jsonl"
+HISTORY_REL = Path(state_paths.STATE_DIR) / "metrics-history.jsonl"
 _AI_COAUTHOR_RE = re.compile(
     r"Co-Authored-By:\s*[^\n]*(?:Claude|Cursor|Copilot|Codex|Antigravity|Devin|Gemini|GPT|AI)",
     re.IGNORECASE,
@@ -55,6 +56,20 @@ def _resolve_git_root(root: Path) -> Path | None:
     return Path(proc.stdout.strip()).resolve()
 
 
+def _parse_porcelain_branch(header: str) -> dict[str, Any]:
+    """Parse branch, upstream, ahead, and behind counts from `git status --porcelain -b` header."""
+    body = header[3:].strip() if header else ""
+    branch = body.split("...", 1)[0].split(" ", 1)[0] if body else ""
+    ahead_m = _AHEAD_RE.search(body)
+    behind_m = _BEHIND_RE.search(body)
+    return {
+        "branch": branch,
+        "has_upstream": "..." in body,
+        "ahead": int(ahead_m.group(1)) if ahead_m else 0,
+        "behind": int(behind_m.group(1)) if behind_m else 0,
+    }
+
+
 def _collect_working_tree_status(git_root: Path | None) -> dict[str, Any]:
     """Collect live untruncated dirty count and upstream ahead/behind status."""
     empty = {
@@ -74,20 +89,71 @@ def _collect_working_tree_status(git_root: Path | None) -> dict[str, Any]:
         return {**empty, "has_git": True}
     lines = [ln for ln in proc.stdout.splitlines() if ln]
     header = lines[0] if lines and lines[0].startswith("## ") else ""
-    body = header[3:].strip() if header else ""
-    branch = body.split("...", 1)[0].split(" ", 1)[0] if body else ""
-    has_upstream = "..." in body
-    ahead_m = _AHEAD_RE.search(body)
-    behind_m = _BEHIND_RE.search(body)
-    dirty_count = len(lines) - (1 if header else 0)
+    branch_info = _parse_porcelain_branch(header)
     return {
         "has_git": True,
-        "branch": branch,
-        "has_upstream": has_upstream,
-        "ahead": int(ahead_m.group(1)) if ahead_m else 0,
-        "behind": int(behind_m.group(1)) if behind_m else 0,
-        "dirty_files": dirty_count,
+        **branch_info,
+        "dirty_files": len(lines) - int(bool(header)),
     }
+
+
+def _strip_rel_prefix(raw_path: str, rel_prefix: str) -> str | None:
+    norm = raw_path.strip().replace("\\", "/")
+    if not rel_prefix:
+        return norm
+    return norm[len(rel_prefix):] if norm.startswith(rel_prefix) else None
+
+
+def _parse_numstat_lines(rest: str, rel_prefix: str) -> tuple[list[str], int, int]:
+    """Parse git `--numstat` lines for one commit into `(files, added_loc, deleted_loc)`."""
+    files: list[str] = []
+    added_total = 0
+    deleted_total = 0
+    for ln in rest.splitlines():
+        if not ln.strip():
+            continue
+        cols = ln.split("\t", 2)
+        fp_norm = _strip_rel_prefix(cols[2] if len(cols) == 3 else ln, rel_prefix)
+        if fp_norm is None:
+            continue
+        files.append(fp_norm)
+        if len(cols) == 3:
+            added_total += int(cols[0]) if cols[0].isdigit() else 0
+            deleted_total += int(cols[1]) if cols[1].isdigit() else 0
+    return files, added_total, deleted_total
+
+
+def _parse_commit_block(block: str, rel_prefix: str) -> dict[str, Any] | None:
+    """Parse one formatted commit block into a structured commit dict."""
+    if not block.strip() or "__RG_ENDMSG__" not in block:
+        return None
+    header, rest = block.split("__RG_ENDMSG__", 1)
+    if "__RG_BODY__" not in header:
+        return None
+    meta_part, body = header.split("__RG_BODY__", 1)
+    parts = meta_part.split("|", 3)
+    if len(parts) < 4:
+        return None
+    sha, ts_raw, author, subject = parts
+    ts = int(ts_raw.strip()) if ts_raw.strip().isdigit() else 0
+    files, added_total, deleted_total = _parse_numstat_lines(rest, rel_prefix)
+    return {
+        "sha": sha[:10], "ts": ts, "author": author.strip().lower(),
+        "subject": subject.strip(),
+        "ai_authored": bool(_AI_COAUTHOR_RE.search(body)),
+        "is_revert": bool(_REVERT_RE.search(subject)),
+        "is_fix_subject": bool(_REWORK_SUBJECT_RE.search(subject)),
+        "added": added_total, "deleted": deleted_total,
+        "churn_loc": added_total + deleted_total, "files": files,
+    }
+
+
+def _compute_rel_prefix(root: Path, git_root: Path) -> str:
+    try:
+        rel = root.resolve().relative_to(git_root)
+    except ValueError:
+        return ""
+    return "" if str(rel) == "." else str(rel).replace("\\", "/").rstrip("/") + "/"
 
 
 def _collect_commits_git(root: Path, days: int, max_commits: int) -> list[dict[str, Any]]:
@@ -109,69 +175,12 @@ def _collect_commits_git(root: Path, days: int, max_commits: int) -> list[dict[s
         return []
     if proc.returncode != 0 or not proc.stdout.strip():
         return []
-
-    rel_prefix = ""
-    try:
-        rel = root.resolve().relative_to(git_root)
-        if str(rel) != ".":
-            rel_prefix = str(rel).replace("\\", "/").rstrip("/") + "/"
-    except ValueError:
-        rel_prefix = ""
-
-    commits: list[dict[str, Any]] = []
-    for block in proc.stdout.split("__RG_COMMIT__|"):
-        if not block.strip() or "__RG_ENDMSG__" not in block:
-            continue
-        header, rest = block.split("__RG_ENDMSG__", 1)
-        if "__RG_BODY__" not in header:
-            continue
-        meta_part, body = header.split("__RG_BODY__", 1)
-        parts = meta_part.split("|", 3)
-        if len(parts) < 4:
-            continue
-        sha, ts_raw, author, subject = parts
-        try:
-            ts = int(ts_raw.strip())
-        except ValueError:
-            ts = 0
-        files: list[str] = []
-        added_total = 0
-        deleted_total = 0
-        for ln in rest.splitlines():
-            if not ln.strip():
-                continue
-            cols = ln.split("\t", 2)
-            if len(cols) == 3:
-                add_s, del_s, fp_raw = cols
-                fp_norm = fp_raw.strip().replace("\\", "/")
-                if rel_prefix:
-                    if not fp_norm.startswith(rel_prefix):
-                        continue
-                    fp_norm = fp_norm[len(rel_prefix):]
-                files.append(fp_norm)
-                if add_s.isdigit():
-                    added_total += int(add_s)
-                if del_s.isdigit():
-                    deleted_total += int(del_s)
-            else:
-                fp_norm = ln.strip().replace("\\", "/")
-                if rel_prefix:
-                    if not fp_norm.startswith(rel_prefix):
-                        continue
-                    fp_norm = fp_norm[len(rel_prefix):]
-                files.append(fp_norm)
-        commits.append({
-            "sha": sha[:10], "ts": ts, "author": author.strip().lower(),
-            "subject": subject.strip(),
-            "ai_authored": bool(_AI_COAUTHOR_RE.search(body)),
-            "is_revert": bool(_REVERT_RE.search(subject)),
-            "is_fix_subject": bool(_REWORK_SUBJECT_RE.search(subject)),
-            "added": added_total,
-            "deleted": deleted_total,
-            "churn_loc": added_total + deleted_total,
-            "files": files,
-        })
-    return commits
+    rel_prefix = _compute_rel_prefix(root, git_root)
+    return [
+        parsed
+        for block in proc.stdout.split("__RG_COMMIT__|")
+        if (parsed := _parse_commit_block(block, rel_prefix)) is not None
+    ]
 
 
 def _compute_change_coupling(
@@ -227,41 +236,67 @@ def _percentile(values: list[int], pct: float) -> float:
     return float(ordered[idx])
 
 
+def _cohort_flow_metrics(
+    cohort: list[dict[str, Any]], rework_shas: set[str],
+) -> tuple[int, float, float]:
+    """Return `(commit_count, median_batch_loc, rework_rate_pct)` for a commit cohort."""
+    locs = [int(c.get("churn_loc", 0)) for c in cohort]
+    rework = sum(1 for c in cohort if c.get("sha") in rework_shas)
+    rate = round((rework / len(cohort)) * 100.0, 1) if cohort else 0.0
+    return len(cohort), _percentile(locs, 50.0), rate
+
+
+def _compute_ai_vs_human_flow(
+    commits: list[dict[str, Any]], rework_shas: set[str],
+) -> dict[str, Any]:
+    """Compare batch size and rework rate across AI-attributed vs non-AI commits."""
+    ai_n, ai_med, ai_rw = _cohort_flow_metrics([c for c in commits if c.get("ai_authored")], rework_shas)
+    hu_n, hu_med, hu_rw = _cohort_flow_metrics([c for c in commits if not c.get("ai_authored")], rework_shas)
+    total = len(commits)
+    return {
+        "ai_commits": ai_n,
+        "human_commits": hu_n,
+        "ai_share_pct": round((ai_n / total) * 100.0, 1) if total else 0.0,
+        "ai_median_batch_loc": ai_med,
+        "human_median_batch_loc": hu_med,
+        "ai_rework_rate_pct": ai_rw,
+        "human_rework_rate_pct": hu_rw,
+    }
+
+
+def _collect_rework_shas(commits: list[dict[str, Any]]) -> set[str]:
+    """Identify commit SHAs representing reverts or 14-day fix-on-fix rework."""
+    chronological = sorted(reversed(commits), key=lambda c: c.get("ts", 0))
+    last_touch: dict[str, int] = {}
+    rework_shas: set[str] = set()
+    for commit in chronological:
+        ts = int(commit.get("ts", 0))
+        files = set(commit.get("files") or [])
+        recent = any(fp in last_touch and 0 <= (ts - last_touch[fp]) <= 14 * 86400 for fp in files)
+        if commit.get("is_revert") or (commit.get("is_fix_subject") and recent):
+            rework_shas.add(str(commit.get("sha", "")))
+        for fp in files:
+            last_touch[fp] = ts
+    return rework_shas
+
+
 def _compute_dora_proxies(
     commits: list[dict[str, Any]], wt_status: dict[str, Any],
 ) -> dict[str, Any]:
     """Compute DORA 2025 small-batch, version-control safety, and rework proxies."""
     batch_locs = [int(c.get("churn_loc", 0)) for c in commits]
-    oversized = sum(1 for loc in batch_locs if loc > 400)
-    reverts = sum(1 for c in commits if c.get("is_revert"))
-
-    # Track last-seen commit timestamp per file in chronological order (oldest -> newest)
-    # Reversing `commits` first preserves git parent->child order for same-second commits.
-    chronological = sorted(reversed(commits), key=lambda c: c.get("ts", 0))
-    last_touch: dict[str, int] = {}
-    rework_commits = 0
-    for c in chronological:
-        ts = int(c.get("ts", 0))
-        files = set(c.get("files") or [])
-        touched_recently = any(
-            fp in last_touch and 0 <= (ts - last_touch[fp]) <= 14 * 86400
-            for fp in files
-        )
-        if c.get("is_revert") or (c.get("is_fix_subject") and touched_recently):
-            rework_commits += 1
-        for fp in files:
-            last_touch[fp] = ts
-
+    rework_shas = _collect_rework_shas(commits)
     total = len(commits)
-    rework_rate = round((rework_commits / total) * 100.0, 1) if total else 0.0
+    rework_commits = len(rework_shas)
     return {
         **wt_status,
         "median_batch_loc": _percentile(batch_locs, 50.0),
         "p90_batch_loc": _percentile(batch_locs, 90.0),
-        "oversized_commits_gt400": oversized,
-        "revert_commits": reverts,
+        "oversized_commits_gt400": sum(1 for loc in batch_locs if loc > 400),
+        "revert_commits": sum(1 for c in commits if c.get("is_revert")),
         "rework_commits": rework_commits,
-        "rework_rate_pct": rework_rate,
+        "rework_rate_pct": round((rework_commits / total) * 100.0, 1) if total else 0.0,
+        "ai_vs_human": _compute_ai_vs_human_flow(commits, rework_shas),
     }
 
 
@@ -400,9 +435,9 @@ def record_history(
     findings: list[dict[str, Any]],
     metrics: dict[str, Any] | None = None,
 ) -> Path:
-    """Append a compact 1-line longitudinal telemetry record to `.ai/metrics-history.jsonl`."""
+    """Append a compact 1-line longitudinal telemetry record to `.repo-guard/metrics-history.jsonl`."""
     root_path = Path(root).resolve()
-    hist_path = root_path / HISTORY_REL
+    hist_path = state_paths.state_path(root_path, "metrics-history.jsonl")
     hist_path.parent.mkdir(parents=True, exist_ok=True)
     record = {
         "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -420,8 +455,8 @@ def record_history(
 
 
 def load_history(root: Path | str, limit: int = 30) -> list[dict[str, Any]]:
-    """Read up to the last `limit` snapshots from `.ai/metrics-history.jsonl`."""
-    hist_path = Path(root).resolve() / HISTORY_REL
+    """Read up to the last `limit` snapshots from `.repo-guard/metrics-history.jsonl` (or `.ai/` fallback)."""
+    hist_path = state_paths.resolve_read_path(Path(root).resolve(), "metrics-history.jsonl")
     if not hist_path.is_file():
         return []
     entries: list[dict[str, Any]] = []

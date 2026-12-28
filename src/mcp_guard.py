@@ -6,7 +6,7 @@ Detects 2026 agentic and AI-toolchain supply-chain threats 100% locally:
 1. MCP Tool Poisoning, Cross-Server Shadowing, Unauthenticated Remote Endpoints &
    SANDWORM_MODE rogue server paths in mcp.json / .cursor/mcp.json / claude_desktop_config.json.
 2. MCPoison (CVE-2025-54136) Rug-Pull Defense via cryptographic SHA-256 pinning
-   (`.ai/mcp-lock.json` / `.repo-guard-mcp.lock`).
+   (`.repo-guard/mcp-lock.json` with `.ai/mcp-lock.json` read fallback).
 3. Repo-Embedded Agent Hook Hijacking (.claude/settings.json, .cursor/hooks*, .codex/hooks*).
 4. Supply-Chain Install-Hook & Import-Time Behavioral Malware AST (setup.py,
    package.json lifecycle scripts, top-level __init__.py capability combos).
@@ -21,7 +21,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-MCP_LOCK_REL = Path(".ai") / "mcp-lock.json"
+import state_paths
+
+MCP_LOCK_REL = Path(state_paths.STATE_DIR) / "mcp-lock.json"
 
 _MCP_CONFIG_PATHS = (
     "mcp.json",
@@ -94,7 +96,7 @@ def discover_mcp_configs(root: Path) -> list[Path]:
 
 
 def write_mcp_lock(root: Path | str) -> tuple[Path, int]:
-    """Pin all discovered MCP server configs into `.ai/mcp-lock.json`."""
+    """Pin all discovered MCP server configs into `.repo-guard/mcp-lock.json`."""
     root_path = Path(root).resolve()
     pins: dict[str, dict[str, str]] = {}
     count = 0
@@ -106,15 +108,17 @@ def write_mcp_lock(root: Path | str) -> tuple[Path, int]:
         for sname, scfg in _extract_mcp_servers(data).items():
             pins.setdefault(rel, {})[sname] = server_fingerprint(sname, scfg)
             count += 1
-    out = root_path / MCP_LOCK_REL
+    out = state_paths.state_path(root_path, "mcp-lock.json")
+    existing = _load_json_safe(state_paths.resolve_read_path(root_path, "mcp-lock.json")) or {}
+    payload = {**existing, "version": 1, "pins": pins}
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"version": 1, "pins": pins}, indent=2) + "\n", encoding="utf-8")
+    out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return out, count
 
 
 def _load_mcp_lock(root: Path) -> dict[str, dict[str, str]]:
-    """Load pinned MCP hashes from `.ai/mcp-lock.json` if present."""
-    lock_path = root / MCP_LOCK_REL
+    """Load pinned MCP hashes from `.repo-guard/mcp-lock.json` (or `.ai/` fallback)."""
+    lock_path = state_paths.resolve_read_path(root, "mcp-lock.json")
     if not lock_path.is_file():
         return {}
     data = _load_json_safe(lock_path)
@@ -429,7 +433,7 @@ def analyze_mcp_and_supply_chain(root: Path | str) -> dict[str, Any]:
         "metadata": {
             "mcp_servers_checked": mcp_servers,
             "agent_hooks_checked": hooks_checked,
-            "mcp_lock_present": (root_path / MCP_LOCK_REL).is_file(),
+            "mcp_lock_present": state_paths.resolve_read_path(root_path, "mcp-lock.json").is_file(),
             "total_findings": len(all_findings),
         },
     }

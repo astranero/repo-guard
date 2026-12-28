@@ -154,7 +154,7 @@ def _format_agent_guide(profile: TasteProfile, title_prefix: str) -> str:
             "",
             "## Before writing code",
             "1. Read this file",
-            "2. Check .ai/rules/conventions.md for detailed rules",
+            "2. Run the project test suite and `repo-guard check` after edits",
             "3. Follow the patterns above",
         ]
     )
@@ -201,7 +201,7 @@ def format_skills(profile: TasteProfile) -> str:
 
 
 def format_conventions_md(profile: TasteProfile) -> str:
-    """Generate .ai/rules/conventions.md format (detailed rules)."""
+    """Generate rules/conventions.md format (detailed extracted rules)."""
     lines = [
         f"# Coding Conventions — {profile.project_name}",
         "",

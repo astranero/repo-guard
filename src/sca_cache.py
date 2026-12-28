@@ -7,7 +7,6 @@ import copy
 import hashlib
 import json
 import os
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -22,7 +21,9 @@ _MEM_CACHE: dict[str, tuple[float, object]] = {}
 
 def osv_cache_dir() -> Path:
     """Return the disk cache directory for OSV batch and advisory detail responses."""
-    return Path(tempfile.gettempdir()) / "repo-guard-cache" / "osv"
+    import security_feeds
+
+    return security_feeds.cache_root() / "osv"
 
 
 def cache_disabled() -> bool:

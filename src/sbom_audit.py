@@ -166,18 +166,32 @@ def _edit_distance_one(a: str, b: str) -> bool:
     return _is_one_insertion(shorter, longer)
 
 
-def find_typosquat_match(ecosystem: str, name: str) -> str | None:
-    """Return the popular package name if `name` looks like a 1-edit typosquat, else None."""
-    norm = re.sub(r"[-_.]+", "-", name.strip().lower())
-    if len(norm) < 5 or norm in _KNOWN_SAFE_NEIGHBORS:
-        return None
-    pool = _POPULAR_PYPI if ecosystem == "PyPI" else (_POPULAR_NPM if ecosystem == "npm" else frozenset())
-    if not pool or norm in pool:
-        return None
+def _first_edit_one(norm: str, pool: frozenset[str]) -> str | None:
+    """Return the first package in `pool` within edit distance 1 of `norm`, else None."""
     for popular in pool:
         if _edit_distance_one(norm, popular):
             return popular
     return None
+
+
+def find_typosquat_match(ecosystem: str, name: str) -> str | None:
+    """Return the popular package name if `name` looks like a 1-edit typosquat, else None."""
+    import security_feeds
+
+    norm = re.sub(r"[-_.]+", "-", name.strip().lower())
+    if len(norm) < 5 or norm in _KNOWN_SAFE_NEIGHBORS:
+        return None
+    cat = security_feeds.load_popular_package_catalog()
+    pools = {
+        "PyPI": (_POPULAR_PYPI, cat["pypi"], cat["pypi_known"]),
+        "npm": (_POPULAR_NPM, cat["npm"], cat["npm_known"]),
+    }.get(ecosystem)
+    if pools is None:
+        return None
+    base_pool, extra_pool, known_pool = pools
+    if norm in base_pool or norm in extra_pool or norm in known_pool:
+        return None
+    return _first_edit_one(norm, base_pool) or _first_edit_one(norm, extra_pool)
 
 
 def audit_supply_chain(inventory: Any, cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:

@@ -12,7 +12,7 @@ per-function threshold and still be degrading. Two aggregates capture that:
 Both are ESTIMATES built from deterministic inputs. The Halstead volume term uses
 a token proxy (see `ts_engine.count_tokens`), not textbook operator/operand
 classification, and the TDR effort weights are conventions — tune them in
-`.ai/config.json` rather than treating either number as ground truth.
+`.repo-guard/config.json` rather than treating either number as ground truth.
 
 KNOWN LIMITATION — MI is size-dominated. In the Coleman-Oman formula the
 complexity term is only `-0.23 * CC`, which the `ln(LOC)` and `ln(volume)` terms

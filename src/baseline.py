@@ -16,7 +16,9 @@ import hashlib
 import json
 from pathlib import Path
 
-BASELINE_REL = Path(".ai") / "quality-baseline.json"
+import state_paths
+
+BASELINE_REL = Path(state_paths.STATE_DIR) / "quality-baseline.json"
 VERSION = 1
 
 
@@ -34,12 +36,12 @@ def fingerprint(finding) -> str:
 
 
 def path_for(root) -> Path:
-    return Path(root) / BASELINE_REL
+    return state_paths.state_path(root, "quality-baseline.json")
 
 
 def load(root) -> set:
     """Suppressed fingerprints, or an empty set when no baseline exists."""
-    p = path_for(root)
+    p = state_paths.resolve_read_path(root, "quality-baseline.json")
     if not p.exists():
         return set()
     try:

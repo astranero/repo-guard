@@ -160,7 +160,7 @@ const NoisyRulesCard: React.FC<{
         <ThumbsDown className="h-4 w-4 text-amber-500" />
         <div>
           <h2 className="text-[14px] ui-strong text-[var(--ink-1)]">High-Noise Rules (Tricorder Telemetry)</h2>
-          <p className="text-xs text-[var(--ink-3)]">Rules exceeding 10% dismissal rate in .ai/rule-feedback.jsonl</p>
+          <p className="text-xs text-[var(--ink-3)]">Rules exceeding 10% dismissal rate in .repo-guard/rule-feedback.jsonl</p>
         </div>
       </div>
       <div className="divide-y rg-divider">

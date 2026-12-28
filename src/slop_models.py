@@ -28,6 +28,8 @@ class SlopFinding:
     file: str
     line: int = 0
     confidence: float = 0.0
+    rule_id: str = ""
+    remediation: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize finding into a plain JSON-compatible dictionary."""
@@ -189,8 +191,11 @@ def _load_taste_baseline(root: Path, explicit_baseline: str | None) -> dict[str,
         baseline_path = _resolve_baseline_path(explicit_baseline, root)
     else:
         for candidate in (
-            root / ".ai" / "taste.md",
+            root / ".repo-guard" / "taste.md",
+            root / ".repo-guard" / "taste.json",
+            root / "AGENTS.md",
             root / "CLAUDE.md",
+            root / ".ai" / "taste.md",
             root / ".ai" / "taste.json",
         ):
             if candidate.exists():

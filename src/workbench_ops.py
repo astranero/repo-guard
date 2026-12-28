@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import baseline as _baseline
+import state_paths
 from workbench_git import (
     atomic_write_text,
     get_git_diff_scope,
@@ -55,18 +56,28 @@ _safe_resolve_inside = safe_resolve_inside
 
 
 def _triage_state_path(root: Path) -> Path:
-    """Return path to `.ai/triage-state.json`."""
-    return root / ".ai" / "triage-state.json"
+    """Return canonical write path to `.repo-guard/triage-state.json`."""
+    return state_paths.state_path(root, "triage-state.json")
+
+
+def _read_triage_state_path(root: Path) -> Path:
+    """Return `.repo-guard/triage-state.json` or legacy `.ai/triage-state.json` fallback."""
+    return state_paths.resolve_read_path(root, "triage-state.json")
 
 
 def _feedback_log_path(root: Path) -> Path:
-    """Return path to `.ai/rule-feedback.jsonl`."""
-    return root / ".ai" / "rule-feedback.jsonl"
+    """Return canonical write path to `.repo-guard/rule-feedback.jsonl`."""
+    return state_paths.state_path(root, "rule-feedback.jsonl")
+
+
+def _read_feedback_log_path(root: Path) -> Path:
+    """Return `.repo-guard/rule-feedback.jsonl` or legacy `.ai/rule-feedback.jsonl` fallback."""
+    return state_paths.resolve_read_path(root, "rule-feedback.jsonl")
 
 
 def load_triage_state(root: Path) -> dict[str, Any]:
-    """Load active snoozes and dismissed fingerprints from `.ai/triage-state.json`."""
-    p = _triage_state_path(root)
+    """Load active snoozes and dismissed fingerprints from `.repo-guard/triage-state.json` (or `.ai/`)."""
+    p = _read_triage_state_path(root)
     data = load_json_dict(p)
     if data is None:
         return {"snoozes": {}, "not_useful": {}}
@@ -77,7 +88,7 @@ def load_triage_state(root: Path) -> dict[str, Any]:
 
 
 def _read_dismissals_by_rule(log_path: Path) -> tuple[dict[str, int], int]:
-    """Read `.ai/rule-feedback.jsonl` and return `(dismissals_by_rule, total_events)`."""
+    """Read `rule-feedback.jsonl` and return `(dismissals_by_rule, total_events)`."""
     by_rule: dict[str, int] = {}
     total_events = 0
     if not log_path.is_file():
@@ -106,8 +117,8 @@ def _count_active_by_rule(findings: list[dict[str, Any]] | None) -> dict[str, in
 
 
 def load_rule_feedback_stats(root: Path, findings: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """Summarize `.ai/rule-feedback.jsonl` dismissal telemetry per rule (Tricorder >=10% noise check)."""
-    by_rule, total_events = _read_dismissals_by_rule(_feedback_log_path(root))
+    """Summarize `.repo-guard/rule-feedback.jsonl` (or `.ai/` fallback) dismissal telemetry per rule."""
+    by_rule, total_events = _read_dismissals_by_rule(_read_feedback_log_path(root))
     active_by_rule = _count_active_by_rule(findings)
 
     noisy_rules: list[dict[str, Any]] = []
@@ -170,7 +181,7 @@ def _apply_snooze_triage(
     days: int,
     now: datetime.datetime,
 ) -> dict[str, Any]:
-    """Record timed snoozes in `.ai/triage-state.json`."""
+    """Record timed snoozes in `.repo-guard/triage-state.json`."""
     state = load_triage_state(root)
     now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     clamped = max(1, min(365, int(days or 30)))
@@ -195,8 +206,9 @@ def _apply_not_useful_triage(
 ) -> dict[str, Any]:
     """Dismiss findings as not useful and append Tricorder rule feedback telemetry."""
     state = load_triage_state(root)
+    read_fb = _read_feedback_log_path(root)
     fb_path = _feedback_log_path(root)
-    existing_fb = fb_path.read_text(encoding="utf-8") if fb_path.is_file() else ""
+    existing_fb = read_fb.read_text(encoding="utf-8") if read_fb.is_file() else ""
     new_lines: list[str] = []
     note = reason or "False positive / not useful"
     for finding, fp in pairs:
@@ -225,7 +237,7 @@ def _apply_unmute_triage(root: Path, fps: list[str], now_iso: str) -> dict[str, 
     for fp in fps:
         state["snoozes"].pop(fp, None)
         state["not_useful"].pop(fp, None)
-    if _triage_state_path(root).is_file():
+    if _read_triage_state_path(root).is_file():
         atomic_write_text(_triage_state_path(root), json.dumps(state, indent=2) + "\n")
     bl_path = root / ".repo-guard-baseline.json"
     loaded = load_json_dict(bl_path)

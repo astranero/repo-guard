@@ -15,6 +15,7 @@ from typing import Any
 
 import autofix_codemods
 import sarif_reporter
+import state_paths
 import ts_engine
 import workbench_ops
 
@@ -310,11 +311,12 @@ def _read_policy_file(path: Path, is_toml: bool) -> dict[str, Any] | None:
         return None
 
 def load_policy(root: Path | str) -> dict[str, Any]:
-    """Load ratchet policy from `.repo-guard/policy.toml` or `.ai/config.json`."""
+    """Load ratchet policy from `.repo-guard/policy.toml`, `.repo-guard/config.json`, or `.ai/config.json`."""
     root_path = Path(root)
-    if (toml_cfg := _read_policy_file(root_path / ".repo-guard" / "policy.toml", True)) is not None:
+    if (toml_cfg := _read_policy_file(state_paths.state_path(root_path, "policy.toml"), True)) is not None:
         return _deep_merge_policy(_DEFAULT_POLICY, toml_cfg)
-    if (json_cfg := _read_policy_file(root_path / ".ai" / "config.json", False)) is not None:
+    cfg_path = state_paths.resolve_read_path(root_path, "config.json")
+    if (json_cfg := _read_policy_file(cfg_path, False)) is not None:
         section = json_cfg["policy"] if isinstance(json_cfg.get("policy"), dict) else json_cfg
         return _deep_merge_policy(_DEFAULT_POLICY, section)
     return copy.deepcopy(_DEFAULT_POLICY)

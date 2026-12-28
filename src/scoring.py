@@ -114,7 +114,7 @@ def severity_metadata(findings: list[Any]) -> dict[str, int]:
 
 def finding_to_dict(finding: Any) -> dict[str, Any]:
     """Serialize any detector finding dataclass into a plain dictionary."""
-    return {
+    out: dict[str, Any] = {
         "severity": finding.severity,
         "category": finding.category,
         "message": finding.message,
@@ -122,6 +122,13 @@ def finding_to_dict(finding: Any) -> dict[str, Any]:
         "line": finding.line,
         "confidence": round(finding.confidence, 2),
     }
+    rule_id = getattr(finding, "rule_id", "")
+    if rule_id:
+        out["rule_id"] = rule_id
+    remediation = getattr(finding, "remediation", "")
+    if remediation:
+        out["remediation"] = remediation
+    return out
 
 
 def report_to_dict(report: Any) -> dict[str, Any]:

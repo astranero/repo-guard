@@ -19,9 +19,10 @@ from typing import Any
 
 import ai_guard
 import security_rules
+import state_paths
 
-MCP_LOCK_REL = Path(".repo-guard") / "mcp-lock.json"
-AGENT_ENV_LOCK_REL = Path(".repo-guard") / "agent-env-lock.json"
+MCP_LOCK_REL = Path(state_paths.STATE_DIR) / "mcp-lock.json"
+AGENT_ENV_LOCK_REL = Path(state_paths.STATE_DIR) / "agent-env-lock.json"
 _CANONICAL_FIELDS = ("name", "title", "description", "inputSchema", "outputSchema", "annotations")
 _DIFF_FIELDS = _CANONICAL_FIELDS[1:]
 
@@ -125,13 +126,14 @@ def pin_mcp_tools(
     package_version: str = "", credential_scope: str = "default", reviewer: str = "local",
 ) -> dict[str, Any]:
     """Pin full MCP tool definitions for `server_id` atomically into `.repo-guard/mcp-lock.json`."""
-    lock_path = Path(root).resolve() / MCP_LOCK_REL
-    existing = _load_json_dict(lock_path) or {}
+    root_path = Path(root).resolve()
+    lock_path = state_paths.state_path(root_path, "mcp-lock.json")
+    existing = _load_json_dict(state_paths.resolve_read_path(root_path, "mcp-lock.json")) or {}
     servers = existing.get("servers") if isinstance(existing.get("servers"), dict) else {}
     pinned = {str(t["name"]).strip(): {"sha256": canonical_tool_digest(t), "definition": _canonical_record(t)} for t in tools if str(t.get("name") or "").strip()}
     pinned_at = datetime.now(timezone.utc).isoformat()
     servers[server_id] = {"pinned_at": pinned_at, "package_version": package_version, "credential_scope": credential_scope, "reviewer": reviewer, "tools": pinned}
-    _atomic_write_json(lock_path, {"schema_version": 1, "servers": servers})
+    _atomic_write_json(lock_path, {**existing, "schema_version": 1, "servers": servers})
     return {"lock_path": str(lock_path), "server_id": server_id, "pinned_at": pinned_at, "pinned_count": len(pinned), "tools": {k: v["sha256"] for k, v in pinned.items()}}
 
 
@@ -171,7 +173,7 @@ def _format_pin_diffs(added: list[str], removed: list[str], dups: list[str], mod
 
 def verify_mcp_pins(root: Path | str, server_id: str, live_tools: list[dict[str, Any]]) -> dict[str, Any]:
     """Verify live `tools/list` against `.repo-guard/mcp-lock.json`, failing closed on any drift."""
-    lock_doc = _load_json_dict(Path(root).resolve() / MCP_LOCK_REL)
+    lock_doc = _load_json_dict(state_paths.resolve_read_path(Path(root).resolve(), "mcp-lock.json"))
     servers = lock_doc.get("servers") if isinstance(lock_doc, dict) else None
     entry = servers.get(server_id) if isinstance(servers, dict) else None
     if not isinstance(entry, dict) or not isinstance(entry.get("tools"), dict):

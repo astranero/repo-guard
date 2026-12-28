@@ -303,6 +303,18 @@ def run_v4_enrichment(
     v4_findings = _collect_v4_findings(arch_rep, sec_rep, taint_added, sc_data["malware_findings"], disabled)
     arch_summary = _compact_arch_health(arch_rep)
 
+    import value_stream
+    vs_rep = value_stream.analyze_value_stream(
+        tpath,
+        findings=list(base_findings) + v4_findings,
+        forensics=forensics,
+        arch_health=arch_summary,
+        sbom_summary=sbom_summary,
+    )
+    if "testing" not in disabled:
+        v4_findings.extend({**hit, "_from": "test_integrity"} for hit in vs_rep.get("findings", []))
+    state["value_stream"] = {k: v for k, v in vs_rep.items() if k != "findings"}
+
     ai_meta["v4"] = {
         "iac_findings": len(sec_rep["iac"].get("findings", [])),
         "ai_appsec_findings": len(sec_rep["ai_appsec"].get("findings", [])),
@@ -311,5 +323,7 @@ def run_v4_enrichment(
         "malware_findings": len(sc_data["malware_findings"]),
         "arch_findings": len(arch_rep.get("findings", [])),
         "arch_score": arch_summary["score"],
+        "flow_score": vs_rep.get("flow_score"),
+        "primary_bottleneck": (vs_rep.get("primary_bottleneck") or {}).get("id", ""),
     }
     return v4_findings, arch_summary

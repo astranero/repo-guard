@@ -1,0 +1,42 @@
+{
+  "repo-guard-in-loop": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "PYTHONDONTWRITEBYTECODE=1 python3 hooks/antigravity_hook.py pre-tool",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|call_mcp_tool|mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "PYTHONDONTWRITEBYTECODE=1 python3 hooks/antigravity_hook.py post-tool",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "PYTHONDONTWRITEBYTECODE=1 python3 hooks/antigravity_hook.py pre-invocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "PYTHONDONTWRITEBYTECODE=1 python3 hooks/antigravity_hook.py stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

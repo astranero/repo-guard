@@ -14,6 +14,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import config as _config
+import custom_rules
 import gitignore_filter
 import reporters
 import ts_engine
@@ -142,7 +144,7 @@ def _discover_target_files(
 
 
 def _run_update_baseline(root: Path, files: list[Path], timeout: int) -> None:
-    """Update `.ai/security-baseline.json` using Semgrep and exit."""
+    """Update `.repo-guard/security-baseline.json` using Semgrep and exit."""
     import security_bridge
     if not security_bridge.available():
         print(
@@ -175,6 +177,11 @@ def _run_analysis(
         uni_rep = UniversalSlopDetector(root).analyze_files(other_files)
         merged.extend(uni_rep.findings)
         report.files_analyzed.extend(uni_rep.files_analyzed)
+    cfg = _config.load(root)
+    if not _config.is_disabled(cfg, "guardrail_suppression"):
+        merged.extend(custom_rules.scan_blanket_suppressions(root, files))
+    if not _config.is_disabled(cfg, "custom_rule"):
+        merged.extend(custom_rules.scan_custom_rules(root, files, cfg))
     report.findings = merged
     _rescore(report, root)
 
