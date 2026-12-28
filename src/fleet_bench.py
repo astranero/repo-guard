@@ -531,7 +531,7 @@ def run_tier5_latency(target_root: Path | str | None = None, *, iterations: int 
         cold_ms, samples = (time.perf_counter() - t0) * 1000.0, []
         for idx in range(max(3, iterations)):
             t_start = time.perf_counter()
-            engine.analyze_file_fast(root, rel_path, text=source if idx % 3 != 0 else f"{source}\n# rev {idx}\n")
+            engine.analyze_file_fast(root, rel_path, text=source if idx % 3 != 0 else f"{source}\n" + ("\n" * (idx // 3)))
             samples.append((time.perf_counter() - t_start) * 1000.0)
         was_tracing = tracemalloc.is_tracing()
         tracemalloc.reset_peak() if was_tracing else tracemalloc.start()
