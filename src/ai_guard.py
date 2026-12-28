@@ -213,9 +213,13 @@ def _discover_ai_rule_files(root: Path) -> list[Path]:
         root / ".cursor" / "rules",
         root / ".ai" / "rules",
         root / ".ai" / "skills",
+        root / "skills",
     ):
         for child in _iter_rule_folder_files(folder):
             _record_unique_file(child, seen, found)
+    for md_file in gitignore_filter.walk_files(root, extensions={".md"}, exclude_dirs=_EXCLUDE_DIRS, respect_gitignore=True):
+        if md_file.name in _AI_RULE_NAMES:
+            _record_unique_file(md_file, seen, found)
     return found
 
 

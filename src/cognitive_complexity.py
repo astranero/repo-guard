@@ -181,7 +181,7 @@ class _TreeSitterCognitiveCalculator:
         for ch in parent.children:
             if node_key(ch) == target_key:
                 return saw_else
-            if not ch.is_named and ch.type == "else":
+            if ch.type == "else":
                 saw_else = True
         return False
 
@@ -192,6 +192,13 @@ class _TreeSitterCognitiveCalculator:
             self._visit_elif_clause(alt, nesting)
         elif alt.type in IF_TYPES:
             self._visit_if(alt, nesting, is_elif=True)
+        elif alt.type == "control_structure_body":
+            kids = named_children(alt)
+            if len(kids) == 1 and kids[0].type in IF_TYPES:
+                self._visit_if(kids[0], nesting, is_elif=True)
+            else:
+                self.score += 1
+                self._visit(alt, nesting + 1)
         else:
             self.score += 1
             self._visit(alt, nesting + 1)

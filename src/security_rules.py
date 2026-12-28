@@ -93,6 +93,20 @@ def _match_in_comment(
     return _offset_in_ranges(m_byte, comment_starts, comment_ranges)
 
 
+def _has_real_secret_match(
+    line: str, label: str, pattern: re.Pattern[str],
+    comment_ctx: tuple[int, list[int], list[tuple[int, int]] | None],
+) -> bool:
+    byte_offset, comment_starts, comment_ranges = comment_ctx
+    for match in pattern.finditer(line):
+        token = match.group(1) if match.lastindex else match.group(0)
+        if label != "Private Key Material" and is_placeholder_secret(token):
+            continue
+        if not _match_in_comment(line, match.start(), byte_offset, comment_starts, comment_ranges):
+            return True
+    return False
+
+
 def _match_provider_secret_line(
     line: str,
     byte_offset: int,
@@ -105,16 +119,10 @@ def _match_provider_secret_line(
     if not stripped or stripped.startswith(("#", "//", "/*", "*")):
         return None
     active = patterns if patterns is not None else security_feeds.get_provider_secret_patterns(_PROVIDER_SECRET_PATTERNS)
+    ctx = (byte_offset, comment_starts, comment_ranges)
     for label, cwe, pattern in active:
-        match = pattern.search(line)
-        if not match:
-            continue
-        token = match.group(1) if match.lastindex else match.group(0)
-        if label != "Private Key Material" and is_placeholder_secret(token):
-            continue
-        if _match_in_comment(line, match.start(), byte_offset, comment_starts, comment_ranges):
-            continue
-        return label, cwe
+        if _has_real_secret_match(line, label, pattern, ctx):
+            return label, cwe
     return None
 
 

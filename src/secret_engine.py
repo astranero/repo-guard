@@ -232,6 +232,20 @@ def _check_bpe_line(raw: str, rel_path: str, line_no: int, security_rules: Any) 
     return None
 
 
+_JS_LIKE_EXTS = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"})
+_INLINE_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/")
+
+
+def _strip_leading_block_comments(raw: str, is_js_like: bool) -> str:
+    cleaned = _INLINE_BLOCK_COMMENT_RE.sub(" ", raw) if "/*" in raw and "*/" in raw else raw
+    stripped = cleaned.strip()
+    if not stripped or stripped.startswith(("//", "/*", "*")):
+        return ""
+    if stripped.startswith("#") and not is_js_like:
+        return ""
+    return cleaned
+
+
 def scan_bpe_and_encoded_secrets(
     source: str,
     rel_path: str,
@@ -242,11 +256,14 @@ def scan_bpe_and_encoded_secrets(
 
     findings: list[SlopFinding] = []
     seen = set(existing_lines or ())
+    is_js_like = Path(rel_path).suffix.lower() in _JS_LIKE_EXTS
     for line_no, raw in enumerate(source.splitlines(), 1):
-        stripped = raw.strip()
-        if line_no in seen or not stripped or stripped.startswith(("#", "//", "/*", "*")):
+        if line_no in seen:
             continue
-        hit = _check_bpe_line(raw, rel_path, line_no, security_rules)
+        cleaned = _strip_leading_block_comments(raw, is_js_like)
+        if not cleaned:
+            continue
+        hit = _check_bpe_line(cleaned, rel_path, line_no, security_rules)
         if hit is not None:
             seen.add(line_no)
             findings.append(hit)

@@ -214,6 +214,68 @@ class TestReassessmentV2Regressions(unittest.TestCase):
             self.assertTrue(prop["available"], prop)
             self.assertIn("requests.get(build_url(a, b), timeout=30)", prop["new_text"])
 
+    def test_p11_core_analysis_engines(self) -> None:
+        import ai_appsec
+        import ai_guard
+        import drift_detector
+        import polyglot_taint
+        import secret_engine
+        import security_rules
+
+        # 1. ai_appsec: string "confirm" in docstring does NOT bypass excessive-agency; For/AugAssign propagate taint; non-memory .upsert() ignored
+        py_tool = (
+            "@tool\n"
+            "def delete_all(path: str):\n"
+            '    """Please confirm later."""\n'
+            "    os.remove(path)\n"
+        )
+        hits = ai_appsec._scan_python_file(py_tool, "tools.py")
+        self.assertTrue(any(h["rule_id"] == "repo-guard/ai-appsec/excessive-agency-tool" for h in hits), hits)
+
+        py_db_upsert = "db_repo.upsert(user_record)\n"
+        self.assertFalse(any(h["rule_id"] == "repo-guard/ai-appsec/memory-rag-poisoning" for h in ai_appsec._scan_python_file(py_db_upsert, "repo.py")))
+
+        py_for_taint = (
+            "def f(client):\n"
+            "    docs = fetch('https://x.test')\n"
+            "    prompt = 'sys:'\n"
+            "    for d in docs:\n"
+            "        prompt += d\n"
+            "    client.chat.completions.create(model='m', messages=[{'role':'user','content':prompt}], max_tokens=10, timeout=5)\n"
+        )
+        self.assertTrue(any(h["rule_id"] == "repo-guard/ai-appsec/indirect-prompt-injection" for h in ai_appsec._scan_python_file(py_for_taint, "a.py")))
+
+        # 2. polyglot_taint: JSON.parse does NOT strip SQLi taint
+        self.assertEqual(polyglot_taint._san_strips("JSON.parse", "typescript", {}), frozenset())
+        self.assertEqual(polyglot_taint._san_strips("ProfileSchema.parse", "typescript", {}), polyglot_taint.ALL_TAINT_KINDS)
+
+        # 3. security_rules: placeholder earlier on line does NOT mask real secret later on same line
+        real_tok = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz9876543210"
+        line = f'a = "ghp_example_placeholder_00000000000000000"; b = "{real_tok}"\n'
+        self.assertEqual(len(security_rules.scan_provider_secrets(line, "cfg.py")), 1)
+
+        # 4. secret_engine: inline /* ... */ comment and JS #privateField still scanned
+        js_src = f'/* note */ const api_key = "{real_tok}";\n#secret_token = "K9mQ7vR4pL8nT1wZ6cB3fH5jD0yGx2"\n'
+        sec_hits = secret_engine.scan_bpe_and_encoded_secrets(js_src, "cls.js")
+        self.assertGreaterEqual(len(sec_hits), 1)
+
+        # 5. ai_guard discovers nested SKILL.md and AGENTS.md; drift_detector skips empty analyzable scope
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "skills" / "demo").mkdir(parents=True)
+            (root / "skills" / "demo" / "SKILL.md").write_text("# Demo\n", encoding="utf-8")
+            (root / "sub").mkdir()
+            (root / "sub" / "AGENTS.md").write_text("# Sub\n", encoding="utf-8")
+            discovered = {p.relative_to(root).as_posix() for p in ai_guard._discover_ai_rule_files(root)}
+            self.assertIn("skills/demo/SKILL.md", discovered)
+            self.assertIn("sub/AGENTS.md", discovered)
+
+            (root / "notes.md").write_text("# doc only\n", encoding="utf-8")
+            (root / "dead.py").write_text("def _unused():\n    return 1\n", encoding="utf-8")
+            drep = drift_detector.DriftDetector(root).analyze_files([root / "notes.md"])
+            self.assertEqual(drep.files_analyzed, [])
+            self.assertEqual(drep.findings, [])
+
 
 if __name__ == "__main__":
     unittest.main()

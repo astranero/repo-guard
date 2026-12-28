@@ -104,10 +104,18 @@ def _resolve_rust(mpath: str, cur: str, cfg: dict[str, Any]) -> str:
     if not (segs := [s for s in mpath.split("::") if s]): return ""
     base, skip = _rust_base(segs[0], cur, cfg); rest = segs[skip:]; return next((c for cut in range(len(rest), 0, -1) for c in (f"{'/'.join(base + rest[:cut])}.rs", f"{'/'.join(base + rest[:cut])}/mod.rs") if c in cfg["known"]), "")
 def _san_imp(imp: tuple[str, str]) -> frozenset[str]: return hit if (hit := _SAN_STRIPS.get(f"{imp[0]}.{imp[1]}")) is not None else ((frozenset({"cmdi"}) if "shlex" in imp[0] else (frozenset({"xss", "ssrf"}) if "urllib" in imp[0] else frozenset())) if imp[1] == "quote" else frozenset())
+_NON_SAN_PARSE_RECVS = frozenset({"json", "date", "url", "qs", "querystring", "cookie", "yaml", "toml", "ini", "csv", "path", "semver", "xml", "html", "domparser"})
+def _is_js_schema_validator(cn: str, sh: str) -> bool:
+    if sh not in _JS_ZOD:
+        return False
+    recv = cn.rsplit(".", 1)[0].split(".")[-1].lower() if "." in cn else ""
+    if not recv or recv in _NON_SAN_PARSE_RECVS:
+        return False
+    return sh in ("safeParse", "safeParseAsync") or recv.endswith(("schema", "validator")) or recv == "z"
 def _san_strips(cn: str, lang: str, imps: dict[str, tuple[str, str]]) -> frozenset[str]:
     if cn in _SAN_STRIPS: return _SAN_STRIPS[cn]
     sh = cn.split(".")[-1].split("::")[-1]
-    if (lang in ("typescript", "javascript") and sh in _JS_ZOD) or (lang == "rust" and sh == "parse"): return ALL_TAINT_KINDS
+    if lang in ("typescript", "javascript") and _is_js_schema_validator(cn, sh): return ALL_TAINT_KINDS
     return _san_imp(imps[cn]) if cn in imps else (_SAN_STRIPS[sh] if lang == "python" and sh in ("escape", "basename") else frozenset())
 
 # ── Shared Taint State Helpers ────────────────────────────────────────────────
@@ -193,10 +201,25 @@ def _py_walk_ret(stmt: ast.Return | ast.Expr, st: dict[str, Any]) -> None:
     if (val := stmt.value.value if isinstance(stmt.value, ast.Yield) else stmt.value) is None: return
     for n in (x for x in ast.walk(val) if isinstance(x, ast.Call)): _py_rec_call(n, st)
     if isinstance(stmt, ast.Return) or isinstance(stmt.value, ast.Yield): _rec_ret(_py_eval(val, st), getattr(stmt, "lineno", 1), st)
+def _py_merge_bind(target: ast.AST, res: tuple[str | None, set[int], set[str]], st: dict[str, Any]) -> None:
+    path = _py_chain(target)
+    if not path or not res[2]: return
+    prev = _lookup_path(path, st)
+    _bind_path(path, (prev[0] or res[0], prev[1] | res[1], prev[2] | res[2]), st)
+def _py_bind_compound(stmt: ast.AST, st: dict[str, Any]) -> None:
+    if isinstance(stmt, (ast.For, ast.AsyncFor)):
+        _bind_path(_py_chain(stmt.target), _py_eval(stmt.iter, st), st)
+    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+        for item in stmt.items:
+            if item.optional_vars is not None: _bind_path(_py_chain(item.optional_vars), _py_eval(item.context_expr, st), st)
 def _py_walk(stmt: ast.AST, st: dict[str, Any]) -> None:
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)): return
     if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None: _py_walk_assign(stmt, st); return
+    if isinstance(stmt, ast.AugAssign):
+        for n in (x for x in ast.walk(stmt.value) if isinstance(x, ast.Call)): _py_rec_call(n, st)
+        _py_merge_bind(stmt.target, _py_eval(stmt.value, st), st); return
     if isinstance(stmt, (ast.Return, ast.Expr)): _py_walk_ret(stmt, st); return
+    _py_bind_compound(stmt, st)
     for ch in (n for n in ast.iter_child_nodes(stmt) if isinstance(n, ast.stmt)): _py_walk(ch, st)
 def _py_dep(dflt: ast.AST | None, ann: ast.AST | None) -> tuple[str, bool]:
     cands = ([dflt] if dflt else []) + (list(ast.walk(ann.slice)) if isinstance(ann, ast.Subscript) and _py_chain(ann.value).split(".")[-1] == "Annotated" else [])
@@ -471,8 +494,15 @@ def _count_call(caller: FunctionTaintSummary, ref: str, ln: int, callee: Functio
 def _apply_orig(caller: FunctionTaintSummary, idx: int, ctx: dict[str, Any]) -> None:
     for ai, pset in enumerate(caller.calls[idx][1]):
         if (o := caller.meta["orig"].get((idx, ai))) and (oc := _resolve_callee(caller, o[0], ctx)):
-            if oc.source_to_return: pset.add(SOURCE_MARKER); caller.meta["cs"][idx].setdefault(ai, f"{oc.symbol_id} return")
-            if oc.param_to_return: caller.meta["ck"][idx][ai] &= set().union(*oc.param_to_return.values())
+            stripped = set().union(*oc.sanitizers.values()) if oc.sanitizers else set()
+            if oc.source_to_return:
+                pset.add(SOURCE_MARKER)
+                caller.meta["cs"][idx].setdefault(ai, f"{oc.symbol_id} return")
+                caller.meta["ck"][idx][ai].update(ALL_TAINT_KINDS - stripped)
+            if oc.param_to_return:
+                caller.meta["ck"][idx][ai] &= set().union(*oc.param_to_return.values())
+            elif stripped and not oc.source_to_return:
+                caller.meta["ck"][idx][ai] -= stripped
 def _prop_sinks(caller: FunctionTaintSummary, idx: int, callee: FunctionTaintSummary, ctx: dict[str, Any]) -> bool:
     off, hop, chg = _off(callee), {"file": caller.file, "line": caller.calls[idx][2], "symbol": caller.symbol_id, "role": "propagator"}, False
     for ai, pset in enumerate(caller.calls[idx][1]):

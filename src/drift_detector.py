@@ -159,6 +159,10 @@ class DriftDetector:
             report.files_analyzed.append(str(filepath.relative_to(self.root)))
             self._analyze_file(filepath)
 
+        if not report.files_analyzed:
+            report.metadata = dict(scoring.severity_metadata(self.findings), skipped=self.skips.to_dict())
+            return report
+
         self._detect_clones()
         self._detect_architecture(report.files_analyzed)
         self._detect_dead_private_code(report.files_analyzed)

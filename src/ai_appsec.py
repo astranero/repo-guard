@@ -78,7 +78,9 @@ _JS_LLM_CALL_RE = re.compile(r"\b[\w.]*(?:chat\.completions\.create|responses\.c
 _JS_SINK_RE = re.compile(r"(?:\b(?:eval|execSync|exec)\s*\(|\.(?:innerHTML|outerHTML)\s*=|\bdangerouslySetInnerHTML\b|\.(?:query|execute)\s*\(\s*`[^`]*\$\{)")
 _JS_MEM_RE = re.compile(r"\.(?:upsert|addDocuments|addTexts|saveMemory)\s*\(([^)]{0,240})\)")
 _JS_SANITIZER_RE = re.compile(r"\b(?:safeParse|parse|DOMPurify\.sanitize|escapeHtml|sanitizePrompt|wrapUntrusted)\s*\(")
-_JS_AI_CALL_HINTS = ("completions.create", "messages.create", "responses.create", "generateText", ".invoke(", "callTool")
+_JS_PROMPT_SINK_RE = re.compile(r"(?:\b(?:prompt|system|messages|content|instruction|template)\b|completions\.create|messages\.create|responses\.create|generateText|\.invoke\s*\()", re.I)
+_MEM_RECEIVER_HINTS = ("mem", "vec", "rag", "chroma", "pinecone", "qdrant", "weaviate", "milvus", "faiss", "store", "index", "collection", "embed", "retriever", "knowledge", "kb")
+_GENERIC_MEM_METHODS = frozenset({"upsert", "add_records", "add_texts"})
 
 
 def _finding(rule_id: str, cwe: str, owasp: str, message: str, loc: tuple[str, int], **extra: Any) -> dict[str, Any]:
@@ -158,7 +160,7 @@ def _is_llm_attr_node(node: ast.AST) -> bool:
 
 def _call_taint_label(call: ast.Call, sanitizer_fn: Any, detect_llm_attr: bool) -> tuple[bool, str | None]:
     cname = _dotted(call.func)
-    if sanitizer_fn(cname) or cname == "getattr":
+    if sanitizer_fn(cname):
         return True, None
     if detect_llm_attr and _is_llm_call(cname):
         return True, cname
@@ -245,14 +247,20 @@ def _has_scope_dict_key(call: ast.Call) -> bool:
     return any(isinstance(k, ast.Constant) and str(k.value) in _SCOPE_KEYS for node in ast.walk(call) if isinstance(node, ast.Dict) for k in node.keys)
 
 
+def _has_memory_scope(call: ast.Call) -> bool:
+    has_kw = any(kw.arg in _SCOPE_KEYS and not (isinstance(kw.value, ast.Constant) and kw.value.value in (None, "")) for kw in call.keywords)
+    return has_kw or _has_scope_dict_key(call)
+
+
 def _check_memory_poisoning(call: ast.Call, rel: str) -> dict[str, Any] | None:
     cname = _dotted(call.func)
-    if (cname.split(".")[-1] if cname else "") not in _MEMORY_WRITE_METHODS:
+    short = cname.split(".")[-1] if cname else ""
+    if short not in _MEMORY_WRITE_METHODS:
         return None
-    has_scope_kw = any(kw.arg in _SCOPE_KEYS and not (isinstance(kw.value, ast.Constant) and kw.value.value in (None, "")) for kw in call.keywords)
-    if has_scope_kw or _has_scope_dict_key(call):
+    recv = cname.rsplit(".", 1)[0].lower() if "." in cname else ""
+    if (short in _GENERIC_MEM_METHODS and not any(h in recv for h in _MEM_RECEIVER_HINTS)) or _has_memory_scope(call):
         return None
-    if not any(not isinstance(a, ast.Constant) for a in list(call.args) + [kw.value for kw in call.keywords]):
+    if not any(not isinstance(a, ast.Constant) for a in (*call.args, *(kw.value for kw in call.keywords))):
         return None
     return _finding("repo-guard/ai-appsec/memory-rag-poisoning", "CWE-20", "ASI06:2026", f"Unscoped memory/RAG store write '{cname}()' lacks namespace/tenant_id/metadata isolation", (rel, getattr(call, "lineno", 0)), remediation="Pass explicit `namespace=`, `tenant_id=`, or provenance `metadata=` when persisting documents/memories.")
 
@@ -265,20 +273,40 @@ def _set_or_clear(mapping: dict[str, str], names: list[str], label: str | None) 
             mapping.pop(name, None)
 
 
-def _update_taint_for_assign(stmt: ast.Assign | ast.AnnAssign, state: dict[str, dict[str, str]]) -> None:
-    if stmt.value is None:
-        return
-    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
-    names = [n for t in targets for n in _extract_assigned_names(t)]
+def _merge_taint_names(names: list[str], llm_src: str | None, ext_src: str | None, state: dict[str, dict[str, str]]) -> None:
+    for n in names:
+        if llm_src:
+            state["llm"][n] = llm_src
+        if ext_src:
+            state["ext"][n] = state["interp"][n] = ext_src
+
+
+def _propagate_expr_to_names(val: ast.AST, names: list[str], state: dict[str, dict[str, str]], *, merge: bool = False) -> None:
     if not names:
         return
-    val = stmt.value
     llm_src = _expr_taint(val, state["llm"], sanitizer_fn=_is_output_sanitizer, detect_llm_attr=True)
     ext_src = _expr_taint(val, state["ext"], sanitizer_fn=_is_quarantine_call)
+    if merge:
+        _merge_taint_names(names, llm_src, ext_src, state)
+        return
     _set_or_clear(state["llm"], names, llm_src)
     _set_or_clear(state["ext"], names, ext_src)
     is_interp = bool(ext_src and (_is_interpolated_expr(val) or (isinstance(val, ast.Name) and val.id in state["interp"])))
     _set_or_clear(state["interp"], names, ext_src if is_interp else None)
+
+
+def _update_taint_for_stmt(stmt: ast.stmt, state: dict[str, dict[str, str]]) -> None:
+    if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+        _propagate_expr_to_names(stmt.value, [n for t in targets for n in _extract_assigned_names(t)], state)
+    elif isinstance(stmt, ast.AugAssign):
+        _propagate_expr_to_names(stmt.value, _extract_assigned_names(stmt.target), state, merge=True)
+    elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+        _propagate_expr_to_names(stmt.iter, _extract_assigned_names(stmt.target), state)
+    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+        for item in stmt.items:
+            if item.optional_vars is not None:
+                _propagate_expr_to_names(item.context_expr, _extract_assigned_names(item.optional_vars), state)
 
 
 def _clear_validated_vars(call: ast.Call, llm_tainted: dict[str, str]) -> None:
@@ -320,8 +348,7 @@ def _direct_calls(node: ast.AST) -> list[ast.Call]:
 
 def _analyze_stmt_block(stmts: list[ast.stmt], rel: str, findings: list[dict[str, Any]], state: dict[str, dict[str, str]]) -> None:
     for stmt in _iter_ordered_stmts(stmts):
-        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-            _update_taint_for_assign(stmt, state)
+        _update_taint_for_stmt(stmt, state)
         for sub in _direct_calls(stmt):
             _clear_validated_vars(sub, state["llm"])
             cname = _dotted(sub.func)
@@ -352,13 +379,32 @@ def _find_destructive_op(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[st
     return None
 
 
+def _dec_has_hitl_kw(dec: ast.AST) -> bool:
+    if not isinstance(dec, ast.Call):
+        return False
+    return any(kw.arg and any(t in kw.arg.lower() for t in _HITL_TOKENS) and not (isinstance(kw.value, ast.Constant) and kw.value.value is False) for kw in dec.keywords)
+
+
+def _node_is_guard(node: ast.AST, guard_tokens: tuple[str, ...]) -> bool:
+    if isinstance(node, ast.Call):
+        return any(t in _dotted(node.func).lower() for t in guard_tokens)
+    if isinstance(node, ast.If):
+        syms = [s.id.lower() for s in ast.walk(node.test) if isinstance(s, ast.Name)] + [s.attr.lower() for s in ast.walk(node.test) if isinstance(s, ast.Attribute)]
+        return any(t in sym for sym in syms for t in guard_tokens)
+    return False
+
+
+def _has_real_hitl_or_validation_guard(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    guard_tokens = _HITL_TOKENS + _VALIDATION_TOKENS
+    return any(_dec_has_hitl_kw(d) for d in fn.decorator_list) or any(_node_is_guard(n, guard_tokens) for n in ast.walk(fn))
+
+
 def _check_excessive_agency_tools(tree: ast.AST, rel: str) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not _is_tool_decorated(node):
             continue
-        low_src = ast.unparse(node).lower()
-        if any(tok in low_src for tok in _HITL_TOKENS) or any(tok in low_src for tok in _VALIDATION_TOKENS):
+        if _has_real_hitl_or_validation_guard(node):
             continue
         op = _find_destructive_op(node)
         if op:
@@ -475,13 +521,17 @@ def _scan_python_file(source: str, rel: str) -> list[dict[str, Any]]:
     return findings
 
 
+def _line_has_llm_var(line: str, llm_vars: set[str]) -> bool:
+    return ".choices[0].message.content" in line or ".output_text" in line or any(re.search(rf"\b{re.escape(v)}\b", line) for v in llm_vars)
+
+
 def _scan_js_taint_line(line: str, idx: int, rel: str, ctx: dict[str, Any]) -> list[dict[str, Any]]:
     if _JS_SANITIZER_RE.search(line):
         return []
     hits: list[dict[str, Any]] = []
-    if ctx["ext_vars"] and "`" in line and ctx["has_ai_call"]:
+    if ctx["ext_vars"] and "`" in line and ctx["has_ai_call"] and _JS_PROMPT_SINK_RE.search(line):
         hits.extend(_finding("repo-guard/ai-appsec/indirect-prompt-injection", "CWE-74", "LLM01:2025 / ASI01:2026", f"Indirect prompt injection: untrusted variable '{v}' interpolated into template literal", (rel, idx)) for v in ctx["ext_vars"] if f"${{{v}" in line)
-    if _JS_SINK_RE.search(line) and (".choices[0].message.content" in line or ".output_text" in line or any(re.search(rf"\b{re.escape(v)}\b", line) for v in ctx["llm_vars"])):
+    if _JS_SINK_RE.search(line) and _line_has_llm_var(line, ctx["llm_vars"]):
         hits.append(_finding("repo-guard/ai-appsec/improper-output-handling", "CWE-95", "LLM05:2025 / ASI05:2026", "Untrusted LLM output flows directly into JS/TS execution, DOM, or SQL sink", (rel, idx)))
     return hits
 
@@ -500,7 +550,7 @@ def _scan_js_ts_file(source: str, rel: str) -> list[dict[str, Any]]:
     findings = _scan_identity_abuse_text(source, rel)
     ctx = {
         "ext_vars": set(_JS_EXT_ASSIGN_RE.findall(source)), "llm_vars": set(_JS_LLM_ASSIGN_RE.findall(source)),
-        "has_ai_call": any(k in source for k in _JS_AI_CALL_HINTS),
+        "has_ai_call": any(k in source for k in ("completions.create", "messages.create", "responses.create", "generateText", ".invoke(", "callTool")),
         "has_loop_bound": any(k in source for k in ("maxIterations", "maxSteps", "recursionLimit", "max_iterations")),
     }
     for idx, line in enumerate(source.splitlines(), 1):
