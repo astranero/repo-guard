@@ -293,6 +293,12 @@ class TestCatalogIntegrity(_CatalogCase):
         self.assertFalse(rep["passed"])
         self.assertIn("catalog-parse-error", self.rule_names(rep))
 
+    def test_nonexistent_root_raises_file_not_found(self) -> None:
+        import contract_catalog as cc
+
+        with self.assertRaises(FileNotFoundError):
+            cc.discover_catalog(self.root / "does-not-exist")
+
 
 if __name__ == "__main__":
     unittest.main()

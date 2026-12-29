@@ -9,18 +9,13 @@ APIs, duplicate entity names, broken/escaping `$text` or `Location` references).
 """
 from __future__ import annotations
 
-import io
 import os
-import re
-import subprocess
-import tarfile
-import tempfile
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import date, datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
+import contract_catalog_diff as _ccd
 import contract_guard as _cg
 import gitignore_filter
 
@@ -49,31 +44,7 @@ class _ScanCtx:
     queue: deque[Path] = field(default_factory=deque)
 
 
-def _import_yaml() -> Any:
-    """Return PyYAML, else the API-compatible PyYAML-ft (`yaml_ft`) fork, else None."""
-    for mod_name in ("yaml", "yaml_ft"):
-        try:
-            return __import__(mod_name)
-        except ImportError:
-            continue
-    return None
-
-
-def _json_safe(value: Any) -> Any:
-    """Recursively convert YAML-native dates and non-string keys into JSON-safe values."""
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_json_safe(v) for v in value]
-    return value.isoformat() if isinstance(value, (date, datetime)) else value
-
-
-def _finding(rule: str, severity: str, rel: str, entity: str, message: str, remediation: str) -> dict[str, Any]:
-    return {
-        "severity": severity, "category": "contracts", "rule_id": _RULE + rule, "cwe": "CWE-710",
-        "message": message, "file": rel, "line": 1, "entity": entity, "confidence": 0.95,
-        "remediation": remediation,
-    }
+_finding = _ccd.make_contract_finding
 
 
 def _normalize_ref(raw: Any, default_ns: str = "default") -> str:
@@ -110,7 +81,7 @@ def has_catalog(root: Path | str) -> bool:
 
 
 def _load_yaml_docs(ctx: _ScanCtx, path: Path, rel: str) -> list[dict[str, Any]]:
-    yaml_mod = _import_yaml()
+    yaml_mod = _cg.import_yaml_module()
     if yaml_mod is None:
         raise ValueError(f"PyYAML (or PyYAML-ft) is required to parse catalog file: {rel}")
     try:
@@ -124,7 +95,7 @@ def _load_yaml_docs(ctx: _ScanCtx, path: Path, rel: str) -> list[dict[str, Any]]
         if item is None:
             continue
         if isinstance(item, dict):
-            docs.append(_json_safe(item))
+            docs.append(_cg.json_safe(item))
         else:
             ctx.findings.append(_finding("invalid-entity", "high", rel, "", f"Catalog document in `{rel}` must be a YAML mapping.",
                                          "Define Backstage entities as YAML mappings with `kind`, `metadata`, and `spec`."))
@@ -270,6 +241,8 @@ def _check_relations(ctx: _ScanCtx) -> tuple[dict[str, list[str]], dict[str, lis
 def discover_catalog(root: Path | str) -> dict[str, Any]:
     """Discover all `catalog-info.yaml` entities under `root` and run catalog integrity checks."""
     root_path = Path(root).expanduser().resolve()
+    if not root_path.is_dir():
+        raise FileNotFoundError(f"Catalog root directory does not exist: {root_path}")
     ctx = _ScanCtx(root=root_path, queue=deque(_walk_catalog_files(root_path)))
     visited: set[Path] = set()
     loaded_rels: list[str] = []
@@ -300,247 +273,19 @@ def discover_catalog(root: Path | str) -> dict[str, Any]:
     }
 
 
-_SEMVER_MAJOR_RE = re.compile(r"^\s*v?(\d+)(?:\.\d+){0,2}")
-_PROTO_PKG_VER_RE = re.compile(r"^\s*package\s+[A-Za-z0-9_.]*\.v(\d+)\s*;", re.M)
-
-
-def _validate_git_ref(git_root: Path, ref: str) -> None:
-    if not ref or ref.startswith("-") or any(c.isspace() for c in ref):
-        raise ValueError(f"Invalid git ref: {ref!r}")
-    res = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=git_root, capture_output=True, text=True, timeout=30, check=False)
-    if res.returncode != 0:
-        raise ValueError(f"Unknown git ref {ref!r}")
-
-
-def _resolve_git_root(root: Path) -> Path:
-    res = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, capture_output=True, text=True, timeout=30, check=False)
-    if res.returncode != 0 or not res.stdout.strip():
-        raise ValueError(f"Directory is not inside a git repository: {root}")
-    return Path(res.stdout.strip()).resolve()
-
-
-def _git_path_exists(git_root: Path, ref: str, git_rel: str) -> bool:
-    return subprocess.run(["git", "cat-file", "-e", f"{ref}:{git_rel}"], cwd=git_root, capture_output=True, timeout=30, check=False).returncode == 0
-
-
-def _extract_tar_safely(tar_bytes: bytes, dest: Path) -> None:
-    """Extract regular files from `git archive` tar bytes while blocking path traversal and links."""
-    dest_resolved = dest.resolve()
-    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
-        for member in tf.getmembers():
-            if not member.isfile():
-                continue
-            rel = PurePosixPath(member.name)
-            if rel.is_absolute() or ".." in rel.parts:
-                raise ValueError(f"Unsafe git archive member path: {member.name!r}")
-            target = (dest_resolved / Path(*rel.parts)).resolve()
-            if not target.is_relative_to(dest_resolved):
-                raise ValueError(f"Git archive member escapes temp directory: {member.name!r}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            extracted = tf.extractfile(member)
-            if extracted is not None:
-                target.write_bytes(extracted.read())
-
-
-def _materialize_dir(git_root: Path, ref: str, archive_dir: str, dest: Path, cache: set[str]) -> None:
-    """Materialize `archive_dir` at git `ref` into `dest` via list-form `git archive` + `tarfile`."""
-    if archive_dir in cache:
-        return
-    proc = subprocess.run(["git", "archive", "--format=tar", ref, "--", archive_dir], cwd=git_root, capture_output=True, timeout=60, check=False)
-    if proc.returncode != 0:
-        raise ValueError(f"git archive failed for {ref}:{archive_dir}: {proc.stderr.decode('utf-8', errors='replace').strip()[:300]}")
-    _extract_tar_safely(proc.stdout, dest)
-    cache.add(archive_dir)
-
-
-def _archive_dir_for_api(api: dict[str, Any], root: Path, git_root: Path) -> tuple[str, str]:
-    """Return `(git_rel_spec, git_rel_archive_dir)` so external `$ref`s and imports survive."""
-    spec_abs, cat_abs = (root / str(api["definition_path"])).resolve(), (root / str(api["catalog_file"])).resolve()
-    git_rel_spec = spec_abs.relative_to(git_root).as_posix()
-    for parent in (cat_abs.parent, spec_abs.parent):
-        if parent != git_root and parent.is_relative_to(git_root):
-            return git_rel_spec, parent.relative_to(git_root).as_posix()
-    return git_rel_spec, git_rel_spec
-
-
-def _contract_kind(api: dict[str, Any], def_path: str) -> str:
-    api_type, suffix = str(api.get("type") or "").lower(), PurePosixPath(def_path).suffix.lower()
-    if api_type in ("openapi", "rest", "http") or (not api_type and suffix in (".yaml", ".yml", ".json")):
-        return "openapi"
-    return "proto" if (api_type in ("grpc", "proto", "protobuf") or suffix == ".proto") else "other"
-
-
-def _major_version(raw: Any) -> int:
-    m = _SEMVER_MAJOR_RE.match(str(raw or ""))
-    return int(m.group(1)) if m else -1
-
-
-def _proto_version_label(text: str) -> tuple[str, int]:
-    m = _PROTO_PKG_VER_RE.search(text)
-    return (f"v{m.group(1)}", int(m.group(1))) if m else ("", -1)
-
-
-def _diff_contract_pair(kind: str, old_file: Path, new_file: Path, bridge_policy: Any) -> dict[str, Any]:
-    """Run real-path OpenAPI or Protobuf diff and extract version strings + major-bump flag."""
-    if kind == "openapi":
-        old_spec, new_spec = _cg.load_openapi_spec(old_file), _cg.load_openapi_spec(new_file)
-        old_v, new_v = str(_as_dict(old_spec.get("info")).get("version") or ""), str(_as_dict(new_spec.get("info")).get("version") or "")
-        diff = _cg.diff_openapi_specs(old_spec, new_spec, bridge_policy=bridge_policy, old_path=old_file, new_path=new_file)
-        old_m, new_m = _major_version(old_v), _major_version(new_v)
-        return {"tool": "oasdiff", "diff": diff, "old_version": old_v, "new_version": new_v, "major_bumped": old_m >= 0 and new_m > old_m}
-    old_txt, new_txt = old_file.read_text(encoding="utf-8"), new_file.read_text(encoding="utf-8")
-    diff = _cg.diff_proto_schemas(old_txt, new_txt, bridge_policy=bridge_policy, old_path=old_file, new_path=new_file)
-    old_v, old_m = _proto_version_label(old_txt)
-    new_v, new_m = _proto_version_label(new_txt)
-    return {"tool": "buf", "diff": diff, "old_version": old_v, "new_version": new_v, "major_bumped": old_m >= 0 and new_m > old_m}
-
-
-def _breaking_findings(api: dict[str, Any], info: dict[str, Any], adr: str, rel: str) -> list[dict[str, Any]]:
-    diff, consumers = info["diff"], list(api.get("consumers") or [])
-    missing = ([] if info["major_bumped"] else [f"MAJOR info.version bump ({info['old_version'] or '?'} -> {info['new_version'] or '?'})"])
-    if not adr:
-        missing.append(f"'agent-os.dev/adr' annotation on API '{api['name']}'")
-    req_note, out = " and ".join(missing), []
-    for brk in list(diff.get("breaking_changes") or []):
-        f = _finding("breaking-change", "high", rel, api["name"], f"Breaking change on API `{api['name']}` without {req_note}: {brk.get('detail') or brk.get('kind')}", "Make the change backwards-compatible (expand -> migrate -> remove), or bump MAJOR version and add `agent-os.dev/adr`.")
-        f.update({"api": api["name"], "api_ref": api["ref"], "consumers": consumers, "kind": str(brk.get("kind") or ""), "engine": str(brk.get("engine") or diff.get("engine") or ""), "old_version": info["old_version"], "new_version": info["new_version"], "major_bumped": info["major_bumped"], "adr": adr})
-        out.append(f)
-    return out
-
-
-def _degraded_finding(api: dict[str, Any], info: dict[str, Any], rel: str, allow_degraded: bool) -> dict[str, Any]:
-    f = _finding("strict-tool-unavailable", "medium" if allow_degraded else "high", rel, api["name"], f"Required contract diff tool `{info['tool']}` did not run for API `{api['name']}` (degraded to built-in fallback).", f"Install `{info['tool']}` on PATH or fix spec parse errors so catalog contract diffs run in strict mode.")
-    f.update({"api": api["name"], "tool": info["tool"], "degraded": True, "tool_error": str(info["diff"].get("tool_error") or "")})
-    return f
-
-
-def _governed_finding(api: dict[str, Any], info: dict[str, Any], adr: str, rel: str, count: int) -> dict[str, Any]:
-    f = _finding("breaking-change-governed", "info", rel, api["name"], f"API `{api['name']}` has {count} breaking change(s) governed by MAJOR bump ({info['old_version']} -> {info['new_version']}) and ADR `{adr}`.", "Coordinate consumer migration according to the referenced ADR.")
-    f.update({"api": api["name"], "consumers": list(api.get("consumers") or []), "adr": adr, "old_version": info["old_version"], "new_version": info["new_version"]})
-    return f
-
-
-def _governance_findings(api: dict[str, Any], info: dict[str, Any], adr: str, allow_degraded: bool) -> tuple[str, bool, list[dict[str, Any]]]:
-    """Apply strict-tool and MAJOR+ADR governance rules to one API diff outcome."""
-    degraded, breaks = bool(info["diff"].get("degraded")), list(info["diff"].get("breaking_changes") or [])
-    rel, strict_fail = str(api.get("definition_path") or api.get("catalog_file") or ""), degraded and not allow_degraded
-    findings = [_degraded_finding(api, info, rel, allow_degraded)] if degraded else []
-    if breaks and info["major_bumped"] and adr:
-        findings.append(_governed_finding(api, info, adr, rel, len(breaks)))
-        return ("degraded" if strict_fail else "breaking_governed"), True, findings
-    if breaks:
-        findings.extend(_breaking_findings(api, info, adr, rel))
-        return "breaking", False, findings
-    return ("degraded" if strict_fail else "compatible"), False, findings
-
-
-def _resolve_target_pair(api: dict[str, Any], diff_ctx: dict[str, Any]) -> tuple[Path, Path] | None:
-    git_root, base_ref, head_ref = diff_ctx["git_root"], diff_ctx["base"], diff_ctx["head"]
-    git_rel, arch_dir = _archive_dir_for_api(api, diff_ctx["root"], git_root)
-    if not _git_path_exists(git_root, base_ref, git_rel):
-        return None
-    _materialize_dir(git_root, base_ref, arch_dir, diff_ctx["base_dir"], diff_ctx["base_cache"])
-    old_file = diff_ctx["base_dir"] / git_rel
-    if head_ref is None:
-        return old_file, (diff_ctx["root"] / str(api["definition_path"])).resolve()
-    if not _git_path_exists(git_root, head_ref, git_rel):
-        return None
-    _materialize_dir(git_root, head_ref, arch_dir, diff_ctx["head_dir"], diff_ctx["head_cache"])
-    return old_file, diff_ctx["head_dir"] / git_rel
-
-
-def _base_api_record(api: dict[str, Any], status: str = "skipped") -> dict[str, Any]:
-    return {
-        "name": api["name"], "ref": api["ref"], "type": api.get("type") or "",
-        "catalog_file": api["catalog_file"], "definition_path": api.get("definition_path"),
-        "providers": list(api.get("providers") or []), "consumers": list(api.get("consumers") or []),
-        "status": status, "engine": "none", "degraded": False, "tool_error": "",
-        "old_version": "", "new_version": "", "major_bumped": False, "adr": "",
-        "waived": False, "breaking_changes": [], "expired_sunsets": [], "passed": True,
-    }
-
-
-def _evaluate_one_api(api: dict[str, Any], diff_ctx: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    def_path = api.get("definition_path")
-    kind = _contract_kind(api, str(def_path)) if def_path else "other"
-    if not def_path or kind == "other":
-        return _base_api_record(api), []
-    pair = _resolve_target_pair(api, diff_ctx)
-    if pair is None:
-        return _base_api_record(api, status="added"), []
-    info = _diff_contract_pair(kind, pair[0], pair[1], diff_ctx["bridge_policy"])
-    adr = str(_as_dict(api.get("annotations")).get("agent-os.dev/adr") or "").strip()
-    status, waived, findings = _governance_findings(api, info, adr, diff_ctx["allow_degraded"])
-    diff = info["diff"]
-    rec = {
-        **_base_api_record(api, status=status), "engine": str(diff.get("engine") or "builtin"),
-        "degraded": bool(diff.get("degraded")), "tool_error": str(diff.get("tool_error") or ""),
-        "old_version": info["old_version"], "new_version": info["new_version"], "major_bumped": info["major_bumped"],
-        "adr": adr, "waived": waived, "breaking_changes": list(diff.get("breaking_changes") or []),
-        "expired_sunsets": list(diff.get("expired_sunsets") or []),
-        "passed": not any(f["severity"] in ("critical", "high") for f in findings),
-    }
-    return rec, findings
-
-
-def _diff_catalog_apis(
-    root_path: Path, catalog: dict[str, Any], base: str, head: str | None, allow_degraded: bool, bridge_policy: Any,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    git_root = _resolve_git_root(root_path)
-    _validate_git_ref(git_root, base)
-    if head is not None:
-        _validate_git_ref(git_root, head)
-    if not catalog["has_catalog"]:
-        return [], []
-    records, extra_findings = [], []
-    with tempfile.TemporaryDirectory(prefix="rg-cat-base-") as b_tmp, tempfile.TemporaryDirectory(prefix="rg-cat-head-") as h_tmp:
-        diff_ctx = {
-            "root": root_path, "git_root": git_root, "base": base, "head": head,
-            "base_dir": Path(b_tmp), "head_dir": Path(h_tmp), "base_cache": set(), "head_cache": set(),
-            "allow_degraded": allow_degraded, "bridge_policy": bridge_policy,
-        }
-        for api in catalog["entities"]["apis"]:
-            rec, api_findings = _evaluate_one_api(api, diff_ctx)
-            records.append(rec)
-            extra_findings.extend(api_findings)
-    return records, extra_findings
-
-
-def _build_contract_summary(
-    catalog: dict[str, Any], api_records: list[dict[str, Any]], findings: list[dict[str, Any]], integrity_errors: int,
-) -> dict[str, int]:
-    cs = catalog["summary"]
-    return {
-        "catalog_files": cs["catalog_files"], "domains": cs["domains"], "systems": cs["systems"],
-        "components": cs["components"], "apis": cs["apis"], "apis_checked": len(api_records),
-        "breaking_apis": sum(1 for a in api_records if a["status"] == "breaking"),
-        "governed_breaking_apis": sum(1 for a in api_records if a["status"] == "breaking_governed"),
-        "degraded_apis": sum(1 for a in api_records if a.get("degraded")),
-        "integrity_errors": integrity_errors,
-        "high_findings": sum(1 for f in findings if f["severity"] in ("critical", "high")),
-        "medium_findings": sum(1 for f in findings if f["severity"] == "medium"),
-    }
+_extract_tar_safely = _ccd.extract_tar_safely
 
 
 def check_catalog_contracts(
     root: Path | str, *, base: str | None = None, head: str | None = None,
     allow_degraded: bool = False, bridge_policy: Any = None,
 ) -> dict[str, Any]:
-    """Discover catalog integrity and diff all cataloged contracts against git `base`."""
-    root_path = Path(root).expanduser().resolve()
-    catalog = discover_catalog(root_path)
-    findings = list(catalog["findings"])
-    integrity_errors = sum(1 for f in findings if f["severity"] in ("critical", "high"))
-    api_records: list[dict[str, Any]] = []
-    if base is not None:
-        api_records, diff_findings = _diff_catalog_apis(root_path, catalog, base, head, allow_degraded, bridge_policy)
-        findings.extend(diff_findings)
-    summary = _build_contract_summary(catalog, api_records, findings, integrity_errors)
-    return {
-        "root": str(root_path), "base": base or "", "head": head or ("WORKTREE" if base else ""),
-        "has_catalog": catalog["has_catalog"],
-        "strict_tools": bool(catalog["has_catalog"] and base and not allow_degraded),
-        "degraded": summary["degraded_apis"] > 0, "catalog_files": catalog["catalog_files"],
-        "summary": summary, "apis": api_records, "findings": findings,
-        "passed": summary["high_findings"] == 0,
-    }
+    """Discover catalog integrity (at worktree or `head`) and diff contracts against git `base`."""
+    return _ccd.run_catalog_diff(
+        Path(root).expanduser().resolve(),
+        discover_catalog,
+        base=base,
+        head=head,
+        allow_degraded=allow_degraded,
+        bridge_policy=bridge_policy,
+    )

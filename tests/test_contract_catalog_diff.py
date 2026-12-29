@@ -121,54 +121,30 @@ class TestBuiltinOpenApiRefAndRequestBody(unittest.TestCase):
         import contract_guard as cg
 
         old_spec = {
-            "openapi": "3.0.3",
-            "info": {"title": "Orders", "version": "1.0.0"},
+            "openapi": "3.0.3", "info": {"title": "Orders", "version": "1.0.0"},
             "components": {
                 "schemas": {
                     "OrderResp": {"type": "object", "properties": {"id": {"type": "string"}, "total": {"type": "number"}}},
                     "OrderReq": {"type": "object", "required": ["item"], "properties": {"item": {"type": "string"}}},
                 },
-                "requestBodies": {
-                    "CreateOrder": {
-                        "required": False,
-                        "content": {
-                            "application/json": {"schema": {"$ref": "#/components/schemas/OrderReq"}},
-                            "application/xml": {"schema": {"type": "object"}},
-                        },
-                    },
-                },
+                "requestBodies": {"CreateOrder": {"required": False, "content": {
+                    "application/json": {"schema": {"$ref": "#/components/schemas/OrderReq"}},
+                    "application/xml": {"schema": {"type": "object"}},
+                }}},
             },
-            "paths": {
-                "/orders": {
-                    "post": {
-                        "requestBody": {"$ref": "#/components/requestBodies/CreateOrder"},
-                        "responses": {
-                            "200": {"content": {"application/json": {"schema": {"allOf": [{"$ref": "#/components/schemas/OrderResp"}]}}}},
-                        },
-                    },
-                },
-            },
+            "paths": {"/orders": {"post": {
+                "requestBody": {"$ref": "#/components/requestBodies/CreateOrder"},
+                "responses": {"200": {"content": {"application/json": {"schema": {"allOf": [{"$ref": "#/components/schemas/OrderResp"}]}}}}},
+            }}},
         }
         new_spec = {
-            "openapi": "3.0.3",
-            "info": {"title": "Orders", "version": "1.0.0"},
+            "openapi": "3.0.3", "info": {"title": "Orders", "version": "1.0.0"},
             "components": {
                 "schemas": {
                     "OrderResp": {"type": "object", "properties": {"id": {"type": "string"}}},
-                    "OrderReq": {
-                        "type": "object",
-                        "required": ["item", "currency"],
-                        "properties": {"item": {"type": "string"}, "currency": {"type": "string"}},
-                    },
+                    "OrderReq": {"type": "object", "required": ["item", "currency"], "properties": {"item": {"type": "string"}, "currency": {"type": "string"}}},
                 },
-                "requestBodies": {
-                    "CreateOrder": {
-                        "required": True,
-                        "content": {
-                            "application/json": {"schema": {"$ref": "#/components/schemas/OrderReq"}},
-                        },
-                    },
-                },
+                "requestBodies": {"CreateOrder": {"required": True, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OrderReq"}}}}},
             },
             "paths": old_spec["paths"],
         }
@@ -439,6 +415,167 @@ class TestCatalogContractDiff(_RepoBase := unittest.TestCase):
             cc._extract_tar_safely(_make_tar([("ok/link", None, "/etc/passwd"), ("ok/file.yaml", b"a: 1\n", None)]), dest)
             self.assertFalse((dest / "ok" / "link").exists())
             self.assertEqual((dest / "ok" / "file.yaml").read_text(encoding="utf-8"), "a: 1\n")
+
+    def test_head_ref_ignores_uncommitted_worktree_adr_and_catalog_edits(self) -> None:
+        # Commit breaking change with MAJOR bump but WITHOUT ADR at HEAD
+        self.write("services/accounts/contracts/openapi.yaml", _OPENAPI_TMPL.format(version="2.0.0"))
+        self.write("services/accounts/contracts/schemas/account.yaml", _SCHEMA_V2_BREAKING)
+        _git(self.root, "commit", "-qam", "breaking without adr")
+        # Add ADR only in dirty working tree (not in HEAD!)
+        adr_block = "  annotations:\n    agent-os.dev/adr: docs/adr/002.md\n"
+        self.write("services/accounts/catalog-info.yaml", _ACCOUNTS_CAT_TMPL.format(annotations=adr_block))
+        code, out, _ = self.run_cli([str(self.root), "--catalog", "--base", "HEAD~1", "--head", "HEAD", "--json"])
+        self.assertEqual(code, 1)
+        cat = json.loads(out)["catalog"]
+        self.assertFalse(cat["passed"])
+        self.assertEqual(cat["apis"][0]["status"], "breaking")
+        self.assertEqual(cat["apis"][0]["adr"], "")
+
+    def test_text_path_rename_does_not_bypass_breaking_check(self) -> None:
+        (self.root / "services/accounts/contracts/openapi.yaml").unlink()
+        self.write("services/accounts/contracts/api.yaml", _OPENAPI_TMPL.format(version="1.0.0"))
+        self.write("services/accounts/contracts/schemas/account.yaml", _SCHEMA_V2_BREAKING)
+        self.write(
+            "services/accounts/catalog-info.yaml",
+            _ACCOUNTS_CAT_TMPL.format(annotations="").replace("./contracts/openapi.yaml", "./contracts/api.yaml"),
+        )
+        code, out, _ = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
+        self.assertEqual(code, 1)
+        cat = json.loads(out)["catalog"]
+        self.assertFalse(cat["passed"])
+        self.assertEqual(cat["apis"][0]["status"], "breaking")
+
+    def test_deleted_api_entity_vs_base_is_high_breaking(self) -> None:
+        self.write(
+            "services/accounts/catalog-info.yaml",
+            "apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata:\n  name: accounts\nspec:\n  type: service\n",
+        )
+        self.write(
+            "services/billing/catalog-info.yaml",
+            "apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata:\n  name: billing\nspec:\n  type: service\n",
+        )
+        (self.root / "services/accounts/contracts/openapi.yaml").unlink()
+        code, out, _ = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
+        self.assertEqual(code, 1)
+        cat = json.loads(out)["catalog"]
+        self.assertFalse(cat["passed"])
+        self.assertEqual(cat["apis"][0]["status"], "removed")
+        self.assertEqual(cat["apis"][0]["consumers"], ["billing"])
+        rules = {f["rule_id"].rsplit("/", 1)[-1] for f in cat["findings"] if f["severity"] == "high"}
+        self.assertIn("api-removed", rules)
+
+    def test_cross_dir_shared_ref_and_external_text_and_boolean_adr(self) -> None:
+        # 1. Shared schema in ../../../shared/schemas/money.yaml works with real oasdiff + builtin
+        self.write(
+            "shared/schemas/money.yaml",
+            "Money:\n  type: object\n  required: [amount, currency]\n  properties:\n    amount: {type: integer}\n    currency: {type: string}\n",
+        )
+        self.write(
+            "services/accounts/contracts/openapi.yaml",
+            _OPENAPI_TMPL.format(version="1.0.0").replace(
+                "./schemas/account.yaml#/Account", "../../../shared/schemas/money.yaml#/Money",
+            ),
+        )
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "shared ref")
+        code_ok, out_ok, err_ok = self.run_cli([str(self.root), "--catalog", "--base", "HEAD", "--json"])
+        self.assertEqual(code_ok, 0, err_ok)
+        self.assertFalse(json.loads(out_ok)["catalog"]["degraded"])
+
+        # Remove required field in shared schema -> real oasdiff AND builtin catch it
+        self.write("shared/schemas/money.yaml", "Money:\n  type: object\n  required: [amount]\n  properties:\n    amount: {type: integer}\n")
+        # Boolean agent-os.dev/adr: true must NOT waive breaking changes even with MAJOR bump
+        self.write("services/accounts/contracts/openapi.yaml", _OPENAPI_TMPL.format(version="2.0.0").replace(
+            "./schemas/account.yaml#/Account", "../../../shared/schemas/money.yaml#/Money",
+        ))
+        self.write("services/accounts/catalog-info.yaml", _ACCOUNTS_CAT_TMPL.format(annotations="  annotations:\n    agent-os.dev/adr: true\n"))
+        code_brk, out_brk, _ = self.run_cli([str(self.root), "--catalog", "--base", "HEAD", "--json"])
+        self.assertEqual(code_brk, 1)
+        cat_brk = json.loads(out_brk)["catalog"]
+        self.assertFalse(cat_brk["degraded"])
+        self.assertEqual(cat_brk["apis"][0]["status"], "breaking")
+
+        # 2. $text pointing outside catalog-info.yaml dir (../../shared/contracts/ext.yaml) works
+        self.write("shared/contracts/ext.yaml", _OPENAPI_TMPL.format(version="1.0.0").replace(
+            "./schemas/account.yaml#/Account", "../schemas/money.yaml#/Money",
+        ))
+        self.write(
+            "services/accounts/catalog-info.yaml",
+            _ACCOUNTS_CAT_TMPL.format(annotations="").replace("./contracts/openapi.yaml", "../../shared/contracts/ext.yaml"),
+        )
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "external text")
+        code_ext, out_ext, err_ext = self.run_cli([str(self.root), "--catalog", "--base", "HEAD", "--json"])
+        self.assertEqual(code_ext, 0, err_ext)
+        self.assertFalse(json.loads(out_ext)["catalog"]["degraded"])
+
+    def test_inline_api_definition_is_diffed_and_mcp_handles_empty_refs(self) -> None:
+        import mcp_ext_tools
+
+        inline_v1 = (
+            "apiVersion: backstage.io/v1alpha1\nkind: API\nmetadata:\n  name: inline-http\n"
+            "spec:\n  type: openapi\n  definition: |\n"
+            "    openapi: 3.0.3\n    info:\n      title: Inline\n      version: 1.0.0\n"
+            "    paths:\n      /ping:\n        get:\n          responses:\n            '200':\n              description: ok\n"
+        )
+        inline_v2 = inline_v1.replace("/ping:\n        get:\n          responses:\n            '200':\n              description: ok\n", "{}\n").replace("paths:\n      {}", "paths: {}")
+        self.write("services/inline/catalog-info.yaml", inline_v1)
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "add inline")
+        self.write("services/inline/catalog-info.yaml", inline_v2)
+        code, out, _ = self.run_cli([str(self.root), "--catalog", "--base", "HEAD", "--json"])
+        self.assertEqual(code, 1)
+        by_name = {a["name"]: a for a in json.loads(out)["catalog"]["apis"]}
+        self.assertEqual(by_name["inline-http"]["status"], "breaking")
+
+        # Empty string base/head in MCP args should not crash with Invalid git ref ''
+        res = mcp_ext_tools.EXT_MCP_HANDLERS["rg_contract_impact"](
+            {"path": str(self.root), "catalog": True, "base": "", "head": ""}, self.root,
+        )
+        self.assertTrue(res["catalog"]["has_catalog"])
+
+    def test_merge_preserves_multiple_same_kind_breaks_array_items_and_buf_compile_error(self) -> None:
+        import bridge_registry as br
+        import contract_guard as cg
+
+        # 1. Built-in resolves array items $ref and reports BOTH removed properties (not collapsed)
+        old_arr = {
+            "openapi": "3.0.3", "info": {"title": "A", "version": "1.0.0"},
+            "components": {"schemas": {"Acc": {"type": "object", "properties": {"id": {"type": "string"}, "email": {"type": "string"}, "phone": {"type": "string"}}}}},
+            "paths": {"/items": {"post": {
+                "requestBody": {"required": False, "content": {
+                    "application/json": {"schema": {"type": "object", "required": ["a"], "properties": {"a": {"type": "string"}}}},
+                    "application/xml": {"schema": {"type": "object"}},
+                }},
+                "responses": {"200": {"description": "ok", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Acc"}}}}}},
+            }}},
+        }
+        new_arr = {
+            "openapi": "3.0.3", "info": {"title": "A", "version": "1.0.0"},
+            "components": {"schemas": {"Acc": {"type": "object", "properties": {"id": {"type": "string"}}}}},
+            "paths": {"/items": {"post": {
+                "requestBody": {"required": True, "content": {
+                    "application/json": {"schema": {"type": "object", "required": ["a", "b", "c"], "properties": {"a": {"type": "string"}, "b": {"type": "string"}, "c": {"type": "string"}}}},
+                }},
+                "responses": {"200": {"description": "ok", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Acc"}}}}}},
+            }}},
+        }
+        rep_b = cg.diff_openapi_specs(old_arr, new_arr, bridge_policy=br.BridgePolicy(mode="builtin"))
+        removed_details = [b["detail"] for b in rep_b["breaking_changes"] if b["kind"] == "removed_response_field"]
+        self.assertEqual(len(removed_details), 2, removed_details)
+
+        rep_oas = cg.diff_openapi_specs(old_arr, new_arr)
+        req_added = [b for b in rep_oas["breaking_changes"] if b["kind"] == "added_required_request_field"]
+        self.assertEqual(len(req_added), 2, req_added)
+        media_removed = [b for b in rep_oas["breaking_changes"] if "application/xml" in b["detail"]]
+        self.assertEqual(len(media_removed), 1, media_removed)
+
+        # 2. buf COMPILE error surfaces actual diagnostic text in tool_error
+        old_proto = 'syntax = "proto3";\npackage acme.v1;\nmessage M { string id = 1; }\n'
+        new_proto = 'syntax = "proto3";\npackage acme.v1;\nimport "missing.proto";\nmessage M { string id = 1; }\n'
+        prep = cg.diff_proto_schemas(old_proto, new_proto)
+        self.assertTrue(prep["degraded"])
+        self.assertIn("does not exist", prep["tool_error"])
 
 
 if __name__ == "__main__":

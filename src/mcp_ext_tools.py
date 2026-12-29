@@ -122,6 +122,13 @@ def _run_explicit_contract_diffs(args: dict[str, Any], root: Path, out: dict[str
         )
 
 
+def _opt_str(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    return cleaned or None
+
+
 def _mcp_contract_impact(args: dict[str, Any], default_root: Path) -> dict[str, Any]:
     """Run cross-repo contract, catalog diff & IfThisThenThat tandem-edit impact check for `rg_contract_impact`."""
     import contract_catalog as cc
@@ -131,12 +138,10 @@ def _mcp_contract_impact(args: dict[str, Any], default_root: Path) -> dict[str, 
     changed = [str(f) for f in (args.get("changed_files") or [])]
     out: dict[str, Any] = {"if_this_then_that": cg.check_if_this_then_that(root, changed)}
     _run_explicit_contract_diffs(args, root, out)
-    if args.get("catalog") or (args.get("base") and len(out) == 1):
+    base_ref, head_ref = _opt_str(args.get("base")), _opt_str(args.get("head"))
+    if args.get("catalog") or (base_ref and len(out) == 1):
         out["catalog"] = cc.check_catalog_contracts(
-            root,
-            base=str(args["base"]) if args.get("base") is not None else None,
-            head=str(args["head"]) if args.get("head") is not None else None,
-            allow_degraded=bool(args.get("allow_degraded")),
+            root, base=base_ref, head=head_ref, allow_degraded=bool(args.get("allow_degraded")),
         )
     out["passed"] = all(bool(v.get("passed", True)) for v in out.values() if isinstance(v, dict))
     return out

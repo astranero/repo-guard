@@ -33,33 +33,27 @@ _IF_CHANGE_RE = re.compile(r"LINT\.IfChange(?:\(([^)]*)\))?")
 _THEN_CHANGE_RE = re.compile(r"LINT\.ThenChange\(([^)]+)\)")
 
 
-def _import_yaml_module() -> Any:
+def import_yaml_module() -> Any:
     """Return PyYAML, else the API-compatible PyYAML-ft (`yaml_ft`) fork, else None."""
-    try:
-        import yaml
-        return yaml
-    except ImportError:
-        pass
-    try:
-        import yaml_ft
-        return yaml_ft
-    except ImportError:
-        return None
+    for mod_name in ("yaml", "yaml_ft"):
+        try:
+            return __import__(mod_name)
+        except ImportError:
+            continue
+    return None
 
 
-def _json_safe(value: Any) -> Any:
+def json_safe(value: Any) -> Any:
     """Recursively convert YAML-native dates and non-string keys into JSON-safe values."""
     if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
+        return {str(k): json_safe(v) for k, v in value.items()}
     if isinstance(value, list):
-        return [_json_safe(v) for v in value]
-    if isinstance(value, (date, datetime)):
-        return value.isoformat()
-    return value
+        return [json_safe(v) for v in value]
+    return value.isoformat() if isinstance(value, (date, datetime)) else value
 
 
 def _load_yaml_text(raw: str, path: Path) -> Any:
-    yaml_mod = _import_yaml_module()
+    yaml_mod = import_yaml_module()
     if yaml_mod is None:
         raise ValueError(f"PyYAML (or PyYAML-ft) is required to parse YAML OpenAPI file: {path.name}")
     try:
@@ -75,28 +69,47 @@ def load_openapi_spec(path: Path) -> dict[str, Any]:
         loaded = _load_yaml_text(raw, path)
     else:
         loaded = json.loads(raw)
-    return _json_safe(loaded) if isinstance(loaded, dict) else {}
+    return json_safe(loaded) if isinstance(loaded, dict) else {}
+
+
+_RefCtx = tuple[dict[str, Any], Path | None]
+_BACKTICK_RE = re.compile(r"`([^`]+)`")
+_SINGLETON_KINDS = frozenset({"removed_path", "removed_method", "request_body_became_required"})
 
 
 def _pointer_lookup(doc: Any, pointer: str) -> Any:
     """Resolve an RFC 6901 JSON Pointer (`a/b/c`) inside `doc`, returning `{}` if absent."""
     cur = doc
     for raw in pointer.lstrip("/").split("/"):
-        if raw:
-            key = raw.replace("~1", "/").replace("~0", "~")
-            if not isinstance(cur, dict) or key not in cur:
-                return {}
+        if not raw:
+            continue
+        key = raw.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict) and key in cur:
             cur = cur[key]
+        elif isinstance(cur, list) and key.isdigit() and int(key) < len(cur):
+            cur = cur[int(key)]
+        else:
+            return {}
     return cur
+
+
+def _ref_anchor(base_dir: Path) -> Path:
+    resolved = base_dir.resolve()
+    cur = resolved
+    for _ in range(8):
+        if cur.name.startswith(("rg-cat-base-", "rg-cat-head-")) or (cur / ".git").exists():
+            return cur
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return resolved.parent if resolved.name in ("contracts", "openapi", "specs", "api") else resolved
 
 
 def _load_external_ref(file_part: str, frag: str, base_dir: Path | None) -> tuple[Any, dict[str, Any], Path | None]:
     if base_dir is None:
         return {}, {}, None
-    resolved = base_dir.resolve()
-    anchor = resolved.parent if resolved.name in ("contracts", "openapi", "specs", "api") else resolved
     cand = (base_dir / file_part).resolve()
-    if not cand.is_relative_to(anchor) or not cand.is_file():
+    if not cand.is_relative_to(_ref_anchor(base_dir)) or not cand.is_file():
         return {}, {}, base_dir
     try:
         ext_doc = load_openapi_spec(cand)
@@ -105,9 +118,7 @@ def _load_external_ref(file_part: str, frag: str, base_dir: Path | None) -> tupl
     return (_pointer_lookup(ext_doc, frag) if frag else ext_doc), ext_doc, cand.parent
 
 
-def _resolve_ref(
-    node: Any, ctx: tuple[dict[str, Any], Path | None], seen: frozenset[str] = frozenset(),
-) -> tuple[Any, tuple[dict[str, Any], Path | None]]:
+def _resolve_ref(node: Any, ctx: _RefCtx, seen: frozenset[str] = frozenset()) -> tuple[Any, _RefCtx]:
     """Resolve local `#/...` and safe relative external `$ref` objects with cycle protection."""
     if not isinstance(node, dict) or "$ref" not in node or len(seen) >= 12:
         return node, ctx
@@ -121,23 +132,41 @@ def _resolve_ref(
     return _resolve_ref(target, (ext_doc, ext_dir), seen | {ref})
 
 
-def _schema_fields(
-    schema: Any, ctx: tuple[dict[str, Any], Path | None], seen: frozenset[str] = frozenset(),
+def _subschema_fields(
+    resolved: dict[str, Any], rctx: _RefCtx, seen: frozenset[str],
 ) -> tuple[set[str], set[str]]:
-    """Return `(property_names, required_property_names)` after `$ref` and `allOf` resolution."""
+    props, req = set(), set()
+    if isinstance(resolved.get("items"), dict):
+        ip, ir = _schema_fields(resolved["items"], rctx, seen | {"items"})
+        props.update(ip)
+        req.update(ir)
+    for kw in ("allOf", "oneOf", "anyOf"):
+        subs = resolved.get(kw)
+        if not isinstance(subs, list):
+            continue
+        for idx, sub in enumerate(subs):
+            sp, sr = _schema_fields(sub, rctx, seen | {f"{kw}:{idx}"})
+            props.update(sp)
+            if kw == "allOf":
+                req.update(sr)
+    return props, req
+
+
+def _schema_fields(schema: Any, ctx: _RefCtx, seen: frozenset[str] = frozenset()) -> tuple[set[str], set[str]]:
+    """Return `(property_names, required_property_names)` after `$ref`, `allOf`, `items` and union resolution."""
     resolved, rctx = _resolve_ref(schema, ctx, seen)
     if not isinstance(resolved, dict):
         return set(), set()
     props = {str(k) for k in resolved["properties"]} if isinstance(resolved.get("properties"), dict) else set()
     req = {str(k) for k in resolved["required"] if k} if isinstance(resolved.get("required"), list) else set()
-    for idx, sub in enumerate(resolved.get("allOf") or ()) if len(seen) < 12 and isinstance(resolved.get("allOf"), list) else ():
-        sp, sr = _schema_fields(sub, rctx, seen | {f"allOf:{idx}"})
+    if len(seen) < 12:
+        sp, sr = _subschema_fields(resolved, rctx, seen)
         props.update(sp)
         req.update(sr)
     return props, req
 
 
-def _req_params(op: dict[str, Any], ctx: tuple[dict[str, Any], Path | None], path_params: list[Any]) -> set[tuple[str, str]]:
+def _req_params(op: dict[str, Any], ctx: _RefCtx, path_params: list[Any]) -> set[tuple[str, str]]:
     out: set[tuple[str, str]] = set()
     for raw_p in [*path_params, *(op.get("parameters") or [])]:
         p, _ = _resolve_ref(raw_p, ctx)
@@ -146,7 +175,7 @@ def _req_params(op: dict[str, Any], ctx: tuple[dict[str, Any], Path | None], pat
     return out
 
 
-def _resp_props(op: dict[str, Any], ctx: tuple[dict[str, Any], Path | None]) -> set[str]:
+def _resp_props(op: dict[str, Any], ctx: _RefCtx) -> set[str]:
     props: set[str] = set()
     for raw_resp in (op.get("responses") or {}).values():
         resp, rctx = _resolve_ref(raw_resp, ctx)
@@ -157,7 +186,7 @@ def _resp_props(op: dict[str, Any], ctx: tuple[dict[str, Any], Path | None]) -> 
     return props
 
 
-def _req_body_info(op: dict[str, Any], ctx: tuple[dict[str, Any], Path | None]) -> tuple[bool, dict[str, set[str]]]:
+def _req_body_info(op: dict[str, Any], ctx: _RefCtx) -> tuple[bool, dict[str, set[str]]]:
     rb, rctx = _resolve_ref(op.get("requestBody"), ctx)
     if not isinstance(rb, dict):
         return False, {}
@@ -178,8 +207,8 @@ def _diff_request_body(
 
 def _diff_openapi_operation(
     path_key: str, method: str,
-    old_bundle: tuple[dict[str, Any], tuple[dict[str, Any], Path | None], list[Any]],
-    new_bundle: tuple[dict[str, Any], tuple[dict[str, Any], Path | None], list[Any]],
+    old_bundle: tuple[dict[str, Any], _RefCtx, list[Any]],
+    new_bundle: tuple[dict[str, Any], _RefCtx, list[Any]],
 ) -> list[dict[str, Any]]:
     old_op, old_ctx, old_pp = old_bundle
     new_op, new_ctx, new_pp = new_bundle
@@ -204,8 +233,7 @@ def _check_sunset_expiry(new_paths: dict[str, Any], today_iso: str) -> list[dict
 
 
 def _diff_openapi_path(
-    path_key: str, old_item: Any, new_item: Any,
-    old_ctx: tuple[dict[str, Any], Path | None], new_ctx: tuple[dict[str, Any], Path | None],
+    path_key: str, old_item: Any, new_item: Any, old_ctx: _RefCtx, new_ctx: _RefCtx,
 ) -> list[dict[str, Any]]:
     old_map, old_rctx = _resolve_ref(old_item, old_ctx)
     new_raw, new_rctx = _resolve_ref(new_item, new_ctx)
@@ -227,20 +255,17 @@ def _diff_openapi_path(
 
 
 _OASDIFF_CANONICAL_KIND = {
-    "endpoint-path-removed": "removed_path",
-    "api-path-removed": "removed_path",
-    "api-path-removed-without-deprecation": "removed_path",
-    "endpoint-method-removed": "removed_method",
-    "api-removed-without-deprecation": "removed_method",
-    "request-parameter-became-required": "added_required_param",
-    "new-required-request-header-property": "added_required_param",
-    "new-required-request-parameter": "added_required_param",
-    "request-body-became-required": "request_body_became_required",
-    "request-property-became-required": "added_required_request_field",
-    "new-required-request-property": "added_required_request_field",
-    "request-media-type-removed": "removed_request_media_type",
-    "response-property-removed": "removed_response_field",
-    "response-required-property-removed": "removed_response_field",
+    raw_id: canon
+    for canon, raw_ids in (
+        ("removed_path", ("endpoint-path-removed", "api-path-removed", "api-path-removed-without-deprecation", "api-path-removed-before-sunset")),
+        ("removed_method", ("endpoint-method-removed", "api-removed-without-deprecation", "api-removed-before-sunset")),
+        ("added_required_param", ("request-parameter-became-required", "request-header-property-became-required", "new-required-request-header-property", "new-required-request-parameter", "new-required-request-default-parameter-to-existing-path")),
+        ("request_body_became_required", ("request-body-became-required", "request-body-added-required")),
+        ("added_required_request_field", ("request-property-became-required", "new-required-request-property", "new-required-request-property-with-default")),
+        ("removed_request_media_type", ("request-media-type-removed", "request-body-media-type-removed")),
+        ("removed_response_field", ("response-property-removed", "response-required-property-removed", "response-required-property-removed-before-sunset")),
+    )
+    for raw_id in raw_ids
 }
 
 
@@ -294,26 +319,37 @@ def _run_oasdiff_breaking(
     return bridge_registry.BridgeResult(tool="oasdiff", domain="contracts", available=True, used=True, mode="oss", findings=_parse_oasdiff_items(run.stdout), elapsed_ms=run.elapsed_ms)
 
 
+def _item_sig(item: dict[str, Any], kind: str) -> tuple[str, str, str, str]:
+    return (str(item.get("path") or "*"), str(item.get("method") or "*").lower(), kind, str(item.get("detail") or ""))
+
+
+def _is_covered_by_external(sig: tuple[str, str, str, str], ext_covered: dict[tuple[str, str, str], set[str]]) -> bool:
+    tokens = ext_covered.get(sig[:3])
+    if tokens is None:
+        return False
+    return sig[2] in _SINGLETON_KINDS or bool(tokens & set(_BACKTICK_RE.findall(sig[3])))
+
+
 def _merge_openapi_breaks(
     external: list[dict[str, Any]], builtin: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Union `oasdiff` (primary) and built-in OpenAPI breaking changes without dropping unique findings."""
+    """Union `oasdiff` (primary) and built-in OpenAPI breaking changes without dropping distinct findings."""
     merged: list[dict[str, Any]] = []
-    seen_keys: set[tuple[str, str, str]] = set()
+    seen_exact: set[tuple[str, str, str, str]] = set()
+    ext_covered: dict[tuple[str, str, str], set[str]] = {}
     for item in external:
         raw_kind = str(item.get("kind") or "")
         canon = _OASDIFF_CANONICAL_KIND.get(raw_kind, raw_kind)
-        norm_item = {**item, "kind": canon, **({"oasdiff_id": raw_kind} if canon != raw_kind else {})}
-        key = (str(item.get("path") or "*"), str(item.get("method") or "*").lower(), canon)
-        if key not in seen_keys:
-            seen_keys.add(key)
-            merged.append(norm_item)
+        sig = _item_sig(item, canon)
+        ext_covered.setdefault(sig[:3], set()).update(_BACKTICK_RE.findall(sig[3]))
+        if sig not in seen_exact:
+            seen_exact.add(sig)
+            merged.append({**item, "kind": canon, **({"oasdiff_id": raw_kind} if canon != raw_kind else {})})
     for item in builtin:
-        tagged = {**item, "engine": "builtin"}
-        key = (str(tagged.get("path") or "*"), str(tagged.get("method") or "*").lower(), str(tagged.get("kind") or ""))
-        if key not in seen_keys:
-            seen_keys.add(key)
-            merged.append(tagged)
+        sig = _item_sig(item, str(item.get("kind") or ""))
+        if not _is_covered_by_external(sig, ext_covered) and sig not in seen_exact:
+            seen_exact.add(sig)
+            merged.append({**item, "engine": "builtin"})
     return merged
 
 
@@ -326,8 +362,8 @@ def diff_openapi_specs(
     today = now_iso or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     old_paths = old_spec.get("paths") if isinstance(old_spec.get("paths"), dict) else {}
     new_paths = new_spec.get("paths") if isinstance(new_spec.get("paths"), dict) else {}
-    old_ctx = (old_spec, old_path.parent if old_path else None)
-    new_ctx = (new_spec, new_path.parent if new_path else None)
+    old_ctx: _RefCtx = (old_spec, old_path.parent if old_path else None)
+    new_ctx: _RefCtx = (new_spec, new_path.parent if new_path else None)
     builtin_breaks: list[dict[str, Any]] = []
     for path_key, old_item in old_paths.items():
         if path_key not in new_paths:
@@ -400,10 +436,10 @@ def _diff_proto_messages(old_msgs: dict[str, dict[int, tuple[str, str]]], new_ms
     return breaks
 
 
-def _parse_buf_ndjson(stdout: str) -> tuple[list[dict[str, Any]], bool]:
-    """Parse `buf breaking --error-format json` NDJSON, filtering `COMPILE` diagnostics."""
+def _parse_buf_ndjson(stdout: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """Parse `buf breaking --error-format json` NDJSON, separating `COMPILE` diagnostics."""
     out: list[dict[str, Any]] = []
-    had_compile_err = False
+    compile_errs: list[str] = []
     for raw in (stdout or "").splitlines():
         try:
             ev = json.loads(raw)
@@ -413,13 +449,13 @@ def _parse_buf_ndjson(stdout: str) -> tuple[list[dict[str, Any]], bool]:
             continue
         ev_type = str(ev.get("type") or "buf_breaking")
         if ev_type.upper() == "COMPILE":
-            had_compile_err = True
+            compile_errs.append(str(ev["message"]))
         else:
             out.append({
                 "kind": ev_type, "symbol": str(ev.get("path") or "schema.proto"),
                 "detail": str(ev["message"]), "engine": "buf",
             })
-    return out, had_compile_err
+    return out, compile_errs
 
 
 def _exec_buf(
@@ -449,9 +485,9 @@ def _run_buf_breaking(
     run = _exec_buf(old_text, new_text, bridge_registry.bridge_timeout(eff_policy, "buf", fallback=15), old_path, new_path)
     if not run.available or run.error:
         return bridge_registry.BridgeResult(tool="buf", domain="contracts", available=run.available, mode="fallback", elapsed_ms=run.elapsed_ms, error=run.error)
-    out, had_compile_err = _parse_buf_ndjson(run.stdout)
-    if (had_compile_err or run.returncode not in (0, 100)) and not out:
-        err = (run.stderr or f"buf exited with code {run.returncode}").strip()[:300]
+    out, compile_errs = _parse_buf_ndjson(run.stdout)
+    if (compile_errs or run.returncode not in (0, 100)) and not out:
+        err = ("; ".join(compile_errs) or run.stderr or f"buf exited with code {run.returncode}").strip()[:300]
         return bridge_registry.BridgeResult(tool="buf", domain="contracts", available=True, used=False, mode="fallback", elapsed_ms=run.elapsed_ms, error=err)
     return bridge_registry.BridgeResult(tool="buf", domain="contracts", available=True, used=True, mode="oss", findings=out, elapsed_ms=run.elapsed_ms)
 
@@ -462,27 +498,18 @@ def _merge_proto_breaks(
     """Union `buf` (primary) and built-in Protobuf breaking changes without dropping unique findings."""
     merged: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
-    for item in external:
+    for item in [*external, *({**it, "engine": "builtin"} for it in builtin)]:
         key = (str(item.get("kind") or ""), str(item.get("symbol") or ""), str(item.get("detail") or ""))
         if key not in seen:
             seen.add(key)
             merged.append(item)
-    for item in builtin:
-        tagged = {**item, "engine": "builtin"}
-        key = (str(tagged.get("kind") or ""), str(tagged.get("symbol") or ""), str(tagged.get("detail") or ""))
-        if key not in seen:
-            seen.add(key)
-            merged.append(tagged)
     return merged
 
 
 def diff_proto_schemas(
-    old_text: str,
-    new_text: str,
-    *,
+    old_text: str, new_text: str, *,
     bridge_policy: bridge_registry.BridgePolicy | None = None,
-    old_path: Path | None = None,
-    new_path: Path | None = None,
+    old_path: Path | None = None, new_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compare two Protobuf/gRPC `.proto` definitions for wire-breaking schema changes."""
     old_p, new_p = _parse_proto(old_text), _parse_proto(new_text)
@@ -498,13 +525,9 @@ def diff_proto_schemas(
     buf_res = _run_buf_breaking(old_text, new_text, policy=bridge_policy, old_path=old_path, new_path=new_path)
     breaks = _merge_proto_breaks(buf_res.findings, builtin_breaks)
     return {
-        "passed": len(breaks) == 0,
-        "buf_available": buf_res.available,
-        "buf_used": buf_res.used,
-        "engine": "buf" if buf_res.used else "builtin",
-        "degraded": not buf_res.used,
-        "tool_error": buf_res.error,
-        "breaking_changes": breaks,
+        "passed": len(breaks) == 0, "buf_available": buf_res.available, "buf_used": buf_res.used,
+        "engine": "buf" if buf_res.used else "builtin", "degraded": not buf_res.used,
+        "tool_error": buf_res.error, "breaking_changes": breaks,
     }
 
 
