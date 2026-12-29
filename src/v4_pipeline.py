@@ -457,6 +457,7 @@ def run_v4_enrichment(
     )
     if "testing" not in disabled:
         v4_findings.extend({**hit, "_from": "test_integrity"} for hit in vs_rep.get("findings", []))
+    boundary_count = _run_service_boundaries_stage(tpath, disabled, v4_findings, ai_meta)
     state["value_stream"] = {k: v for k, v in vs_rep.items() if k != "findings"}
     ai_meta["v4"] = {
         "iac_findings": len(sec_rep["iac"].get("findings", [])),
@@ -465,8 +466,26 @@ def run_v4_enrichment(
         "polyglot_taint_findings": len(taint_added),
         "malware_findings": len(sc_data["malware_findings"]),
         "arch_findings": len(arch_rep.get("findings", [])),
+        "boundary_findings": boundary_count,
         "arch_score": arch_summary["score"],
         "flow_score": vs_rep.get("flow_score"),
         "primary_bottleneck": (vs_rep.get("primary_bottleneck") or {}).get("id", ""),
     }
     return v4_findings, arch_summary
+
+
+def _run_service_boundaries_stage(
+    tpath: Path, disabled: set[str], v4_findings: list[dict[str, Any]], ai_meta: dict[str, Any],
+) -> int:
+    """Run static service-boundary checks when a Backstage catalog exists."""
+    if "contracts" in disabled:
+        return 0
+    import contract_catalog
+    if not contract_catalog.has_catalog(tpath):
+        return 0
+    import service_boundaries
+    rep = service_boundaries.analyze_service_boundaries(tpath)
+    hits = list(rep.get("findings") or [])
+    v4_findings.extend({**hit, "_from": "service_boundaries"} for hit in hits)
+    ai_meta["service_boundaries"] = rep.get("summary", {})
+    return len(hits)

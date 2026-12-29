@@ -123,6 +123,7 @@ py-modules = [
     "security_rule_catalog",
     "security_rules",
     "security_updater",
+    "service_boundaries",
     "slop_detector",
     "slop_models",
     "slop_python",

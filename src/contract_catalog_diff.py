@@ -449,6 +449,8 @@ def _evaluate_one_api(api: dict[str, Any], ctx: dict[str, Any]) -> tuple[dict[st
     old_file = _resolve_base_file(api, ctx["base_by_ref"].get(api["ref"]), kind, ctx)
     if new_file is None or old_file is None:
         return _base_api_record(api, status="added"), []
+    if kind == "openapi":
+        ctx["openapi_pairs"].append((api, old_file, new_file))
     info = _diff_contract_pair(kind, old_file, new_file, ctx["bridge_policy"])
     adr = _adr_annotation(api)
     status, waived, findings = _governance_findings(api, info, adr, ctx["allow_degraded"])
@@ -501,19 +503,25 @@ def _diff_catalog_pair(
     return records, extra
 
 
+def _run_boundaries(source_root: Path, head_cat: dict[str, Any], pairs: list[Any]) -> dict[str, Any]:
+    import service_boundaries as _sb
+    return _sb.analyze_service_boundaries(source_root, catalog=head_cat, openapi_diffs=pairs)
+
+
 def _format_catalog_report(
     root_path: Path, head_catalog: dict[str, Any], api_records: list[dict[str, Any]],
     findings: list[dict[str, Any]], opts: dict[str, Any],
 ) -> dict[str, Any]:
     integrity_errors = sum(1 for f in head_catalog["findings"] if f["severity"] in ("critical", "high"))
-    has_cat = bool(head_catalog["has_catalog"] or opts["base_has_cat"])
-    summary = _build_contract_summary(head_catalog, api_records, findings, integrity_errors)
+    has_cat, bounds = bool(head_catalog["has_catalog"] or opts["base_has_cat"]), opts["boundaries"]
+    summary = {**_build_contract_summary(head_catalog, api_records, findings, integrity_errors), "boundary_findings": len(bounds["findings"])}
     base, head = opts["base"], opts["head"]
     return {
         "root": str(root_path), "base": base or "", "head": head or ("WORKTREE" if base else ""),
         "has_catalog": has_cat, "strict_tools": bool(has_cat and base and not opts["allow_degraded"]),
         "degraded": summary["degraded_apis"] > 0, "catalog_files": head_catalog["catalog_files"],
-        "summary": summary, "apis": api_records, "findings": findings, "passed": summary["high_findings"] == 0,
+        "summary": summary, "apis": api_records, "boundaries": bounds, "findings": findings,
+        "passed": summary["high_findings"] == 0,
     }
 
 
@@ -521,36 +529,48 @@ def _scope_dir(base_dir: Path, scope_rel: str) -> Path:
     return base_dir / scope_rel if scope_rel else base_dir
 
 
+def _load_head_catalog(
+    git_root: Path, scope_rel: str, head: str | None, h_dir: Path, discover_fn: Callable[[Path], dict[str, Any]],
+) -> tuple[dict[str, Any], Path]:
+    if head is None:
+        return discover_fn(_scope_dir(git_root, scope_rel)), _scope_dir(git_root, scope_rel)
+    head_cat, h_tracked, h_cache = _materialize_catalog_at_ref(git_root, scope_rel, head, h_dir, discover_fn)
+    svc_dirs = [d for c in head_cat["entities"]["components"] if (d := posixpath.dirname(posixpath.join(scope_rel, c["catalog_file"]) if scope_rel else c["catalog_file"])) and any(p.startswith(d + "/") for p in h_tracked)]
+    if svc_dirs:
+        _materialize_paths(git_root, head, svc_dirs, h_dir, h_cache)
+    return head_cat, _scope_dir(h_dir, scope_rel)
+
+
 def _run_git_diff(
     root_path: Path, discover_fn: Callable[[Path], dict[str, Any]], opts: dict[str, Any],
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], bool]:
-    git_root = _resolve_git_root(root_path)
-    base, head = opts["base"], opts["head"]
+    git_root, base, head = _resolve_git_root(root_path), opts["base"], opts["head"]
     for ref in (base, head):
         if ref is not None:
             _validate_git_ref(git_root, ref)
     scope_rel = "" if root_path == git_root else root_path.relative_to(git_root).as_posix()
     with tempfile.TemporaryDirectory(prefix="rg-cat-base-") as b_tmp, tempfile.TemporaryDirectory(prefix="rg-cat-head-") as h_tmp:
         b_dir, h_dir = Path(b_tmp), Path(h_tmp)
-        head_scope = _scope_dir(h_dir, scope_rel) if head is not None else root_path
-        head_cat = _materialize_catalog_at_ref(git_root, scope_rel, head, h_dir, discover_fn)[0] if head is not None else discover_fn(root_path)
+        head_cat, head_scope = _load_head_catalog(git_root, scope_rel, head, h_dir, discover_fn)
         findings = list(head_cat["findings"])
         if base is None:
-            return head_cat, [], findings, False
+            opts["boundaries"] = _run_boundaries(head_scope, head_cat, [])
+            return head_cat, [], findings + list(opts["boundaries"]["findings"]), False
         base_cat, base_tracked, base_cache = _materialize_catalog_at_ref(git_root, scope_rel, base, b_dir, discover_fn)
         base_has_cat = bool(base_cat["has_catalog"])
         if not (head_cat["has_catalog"] or base_has_cat):
+            opts["boundaries"] = _run_boundaries(head_scope, head_cat, [])
             return head_cat, [], findings, False
         ctx = {
-            "git_root": git_root, "scope_rel": scope_rel, "base": base,
-            "base_dir": b_dir, "head_dir": h_dir, "base_scope_root": _scope_dir(b_dir, scope_rel),
-            "head_scope_root": head_scope, "base_by_ref": {a["ref"]: a for a in base_cat["entities"]["apis"]},
-            "base_tracked": base_tracked, "base_cache": base_cache,
-            "allow_degraded": opts["allow_degraded"], "bridge_policy": opts["bridge_policy"],
+            "git_root": git_root, "scope_rel": scope_rel, "base": base, "base_dir": b_dir, "head_dir": h_dir,
+            "base_scope_root": _scope_dir(b_dir, scope_rel), "head_scope_root": head_scope,
+            "base_by_ref": {a["ref"]: a for a in base_cat["entities"]["apis"]}, "base_tracked": base_tracked,
+            "base_cache": base_cache, "openapi_pairs": [], "allow_degraded": opts["allow_degraded"],
+            "bridge_policy": opts["bridge_policy"],
         }
         api_records, diff_findings = _diff_catalog_pair(head_cat, base_cat, ctx)
-        findings.extend(diff_findings)
-        return head_cat, api_records, findings, base_has_cat
+        opts["boundaries"] = _run_boundaries(head_scope, head_cat, ctx["openapi_pairs"])
+        return head_cat, api_records, findings + diff_findings + list(opts["boundaries"]["findings"]), base_has_cat
 
 
 def run_catalog_diff(
@@ -564,7 +584,8 @@ def run_catalog_diff(
     opts = {"base": base, "head": head, "allow_degraded": allow_degraded, "bridge_policy": bridge_policy, "base_has_cat": False}
     if base is None and head is None:
         head_cat = discover_fn(root_path)
-        return _format_catalog_report(root_path, head_cat, [], list(head_cat["findings"]), opts)
+        opts["boundaries"] = _run_boundaries(root_path, head_cat, [])
+        return _format_catalog_report(root_path, head_cat, [], list(head_cat["findings"]) + list(opts["boundaries"]["findings"]), opts)
     head_cat, api_records, findings, base_has_cat = _run_git_diff(root_path, discover_fn, opts)
     opts["base_has_cat"] = base_has_cat
     return _format_catalog_report(root_path, head_cat, api_records, findings, opts)
