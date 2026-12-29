@@ -140,15 +140,26 @@ def _run_module(module: str, args: Sequence[str]) -> int:
         return int(exc.code) if isinstance(exc.code, int) else (0 if exc.code is None else 1)
 
 
+def _run_inproc_json(module: str, args: Sequence[str]) -> dict[str, Any] | None:
+    if module == "slop_detector":
+        import slop_detector as mod
+    elif module == "drift_detector":
+        import drift_detector as mod
+    elif module == "structure_detector":
+        import structure_detector as mod
+    else:
+        return None
+    return mod.run_json_report([*args, "--json"])
+
+
 def _run_module_json(module: str, args: Sequence[str]) -> dict[str, Any]:
     """Run a core detector in-process (zero subprocess fork) or fall back to `-m`."""
     if module in _INPROC_JSON_MODULES:
         try:
-            mod = __import__(module)
-            runner = getattr(mod, "run_json_report", None)
-            if runner is not None:
-                return runner([*args, "--json"])
-        except Exception:
+            res = _run_inproc_json(module, args)
+            if res is not None:
+                return res
+        except (Exception, SystemExit):
             return {}
     env = os.environ.copy()
     src_dir = str(Path(__file__).resolve().parent)

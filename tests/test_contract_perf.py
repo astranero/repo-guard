@@ -22,7 +22,6 @@ import contract_catalog
 import contract_catalog_diff
 import contract_guard
 import contract_perf
-import service_boundaries
 import test_tampering
 
 
@@ -241,3 +240,113 @@ def test_ai_repo_cli_lazy_exports_and_inprocess_detectors(tmp_path: Path) -> Non
         data = ai_repo_cli._run_module_json(mod, [str(tmp_path), "--json"])
         assert isinstance(data, dict) and bool(data)
         assert any(k in data for k in ("score", "summary", "issues", "files", "findings"))
+
+
+def test_deleted_ref_file_in_worktree_catches_breaking_and_consumer_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("REPO_GUARD_CACHE_DIR", str(tmp_path / "cache"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_min_catalog(repo, schema_prop="id: {type: string}\n        nick: {type: string}")
+    (repo / "catalog-info.yaml").write_text(
+        (repo / "catalog-info.yaml").read_text(encoding="utf-8") + "    - ./services/billing/catalog-info.yaml\n",
+        encoding="utf-8",
+    )
+    bdir = repo / "services" / "billing"
+    (bdir / "src").mkdir(parents=True)
+    (bdir / "catalog-info.yaml").write_text(
+        "apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata:\n  name: billing\n"
+        "spec:\n  type: service\n  lifecycle: production\n  owner: team\n  system: core\n"
+        "  consumesApis: [orders-api]\n",
+        encoding="utf-8",
+    )
+    (bdir / "src" / "app.py").write_text("def read_nick(order):\n    return order.nick\n", encoding="utf-8")
+    _git_init_commit(repo)
+    # Delete shared $ref target without touching openapi.yaml or catalog-info.yaml
+    (repo / "shared" / "common.yaml").unlink()
+    pol = bridge_registry.BridgePolicy(mode="builtin")
+    rep = contract_catalog_diff.run_catalog_diff(
+        repo, contract_catalog.discover_catalog, base="HEAD", allow_degraded=True, bridge_policy=pol,
+    )
+    rules = {f["rule_id"] for f in rep["findings"]}
+    assert rep["passed"] is False
+    assert "repo-guard/contracts/breaking-change" in rules
+    assert "repo-guard/contracts/consumer-optional-field-removed" in rules
+
+
+def test_sibling_proto_break_caught_in_worktree_and_warm_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("REPO_GUARD_CACHE_DIR", str(tmp_path / "cache"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "catalog-info.yaml").write_text(
+        "apiVersion: backstage.io/v1alpha1\nkind: System\nmetadata:\n  name: core\nspec:\n  owner: team\n---\n"
+        "apiVersion: backstage.io/v1alpha1\nkind: Location\nmetadata:\n  name: locs\nspec:\n  targets:\n"
+        "    - ./services/orders/catalog-info.yaml\n",
+        encoding="utf-8",
+    )
+    sdir = repo / "services" / "orders"
+    (sdir / "proto").mkdir(parents=True)
+    (sdir / "catalog-info.yaml").write_text(
+        "apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata:\n  name: orders\n"
+        "spec:\n  type: service\n  lifecycle: production\n  owner: team\n  system: core\n"
+        "  providesApis: [orders-grpc]\n---\n"
+        "apiVersion: backstage.io/v1alpha1\nkind: API\nmetadata:\n  name: orders-grpc\n"
+        "spec:\n  type: grpc\n  lifecycle: production\n  owner: team\n  system: core\n"
+        "  definition:\n    $text: ./proto/orders.proto\n",
+        encoding="utf-8",
+    )
+    (sdir / "proto" / "orders.proto").write_text('syntax = "proto3";\npackage orders.v1;\nmessage Order { string id = 1; }\n', encoding="utf-8")
+    (sdir / "proto" / "extra.proto").write_text('syntax = "proto3";\npackage orders.v1;\nmessage Extra { string code = 1; string name = 2; }\n', encoding="utf-8")
+    _git_init_commit(repo)
+    # Prime cache with clean state first
+    clean = contract_catalog_diff.run_catalog_diff(repo, contract_catalog.discover_catalog, base="HEAD")
+    assert clean["passed"] is True
+    # Now break sibling proto file without editing orders.proto
+    (sdir / "proto" / "extra.proto").write_text('syntax = "proto3";\npackage orders.v1;\nmessage Extra { string code = 1; }\n', encoding="utf-8")
+    wt_rep = contract_catalog_diff.run_catalog_diff(repo, contract_catalog.discover_catalog, base="HEAD")
+    # Closure hash MUST change when sibling proto changes
+    h_before = contract_perf.compute_contract_closure_hash(sdir / "proto" / "orders.proto", "proto", repo)[0]
+    (sdir / "proto" / "extra.proto").write_text('syntax = "proto3";\npackage orders.v1;\nmessage Extra { string code = 1; string name = 2; }\n', encoding="utf-8")
+    h_restored = contract_perf.compute_contract_closure_hash(sdir / "proto" / "orders.proto", "proto", repo)[0]
+    assert h_before != h_restored
+    if wt_rep["apis"][0].get("engine") == "buf":
+        assert wt_rep["passed"] is False
+        assert any(f["rule_id"] == "repo-guard/contracts/breaking-change" for f in wt_rep["findings"])
+
+
+def test_resolve_git_root_rejects_decoy_and_dotgit_subdirs(tmp_path: Path) -> None:
+    decoy = tmp_path / "decoy"
+    (decoy / ".git").mkdir(parents=True)
+    with pytest.raises(ValueError):
+        contract_perf.resolve_git_root(decoy)
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "a.txt").write_text("hi\n", encoding="utf-8")
+    _git_init_commit(real)
+    with pytest.raises(ValueError):
+        contract_perf.resolve_git_root(real / ".git" / "objects")
+
+
+def test_check_diff_json_does_not_leak_inproc_stderr(tmp_path: Path) -> None:
+    repo = tmp_path / "clean_repo"
+    repo.mkdir()
+    (repo / "AGENTS.md").write_text("# Agents\n- keep clean\n", encoding="utf-8")
+    (repo / "app.py").write_text("def inc(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+    _git_init_commit(repo)
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(ROOT / "src")}
+    proc = subprocess.run(
+        [sys.executable, "-m", "ai_repo_cli", "check", str(repo), "--diff", "HEAD", "--no-sca", "--no-security", "--format", "json"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert "Loaded taste profile" not in proc.stderr
+    assert "no changed files in diff" not in proc.stderr
+    parsed = json.loads(proc.stdout)
+    assert "scores" in parsed
+
+
+def test_run_module_json_catches_inproc_system_exit(tmp_path: Path) -> None:
+    with mock.patch.object(ai_repo_cli, "_run_inproc_json", side_effect=SystemExit(1)):
+        assert ai_repo_cli._run_module_json("slop_detector", [str(tmp_path)]) == {}

@@ -540,7 +540,9 @@ def run_json_report(argv: list[str] | tuple[str, ...]) -> dict[str, Any]:
     single_file: Path | None = target if target.is_file() else None
     root = target.parent if single_file is not None else target
     try:
-        files, explicit_files = drift_clones.discover_drift_files(args, root, single_file, ANALYZABLE_EXTS)
+        files, explicit_files = drift_clones.discover_drift_files(
+            args, root, single_file, ANALYZABLE_EXTS, quiet=True,
+        )
     except SystemExit:
         return {}
     report = DriftDetector(root).analyze_files(files, respect_gitignore=not explicit_files)

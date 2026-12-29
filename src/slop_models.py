@@ -184,7 +184,7 @@ def _display_baseline_path(baseline_path: Path, root: Path) -> str:
     return str(baseline_path)
 
 
-def _load_taste_baseline(root: Path, explicit_baseline: str | None) -> dict[str, Any]:
+def _load_taste_baseline(root: Path, explicit_baseline: str | None, *, quiet: bool = False) -> dict[str, Any]:
     """Load an explicit or auto-discovered taste profile safely."""
     baseline_path: Path | None = None
     if explicit_baseline:
@@ -205,8 +205,9 @@ def _load_taste_baseline(root: Path, explicit_baseline: str | None) -> dict[str,
     if baseline_path is None or not baseline_path.exists():
         return {}
     profile = TasteProfileLoader.load(baseline_path)
-    label = _display_baseline_path(baseline_path, root)
-    print(f"  Loaded taste profile from {label}", file=sys.stderr)
+    if not quiet:
+        label = _display_baseline_path(baseline_path, root)
+        print(f"  Loaded taste profile from {label}", file=sys.stderr)
     return profile
 
 

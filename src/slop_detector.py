@@ -115,17 +115,24 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _fail_discover(message: str, quiet: bool) -> None:
+    if not quiet:
+        print(message, file=sys.stderr)
+    sys.exit(1)
+
+
 def _discover_target_files(
     args: argparse.Namespace,
     root: Path,
     single_file: Path | None,
+    *,
+    quiet: bool = False,
 ) -> list[Path]:
     """Resolve the list of existing source files to analyze."""
     if args.diff:
         files = get_changed_files(root, args.diff)
         if not files:
-            print(f"Error: no changed files in diff '{args.diff}'", file=sys.stderr)
-            sys.exit(1)
+            _fail_discover(f"Error: no changed files in diff '{args.diff}'", quiet)
     elif args.files:
         files = [root / f for f in args.files]
     elif single_file is not None:
@@ -138,8 +145,7 @@ def _discover_target_files(
 
     files = [f for f in files if f.exists()]
     if not files and (args.diff or args.files):
-        print("Error: No files to analyze", file=sys.stderr)
-        sys.exit(1)
+        _fail_discover("Error: No files to analyze", quiet)
     return files
 
 
@@ -298,9 +304,9 @@ def run_json_report(argv: list[str] | tuple[str, ...]) -> dict[str, Any]:
         return {}
     single_file: Path | None = target if target.is_file() else None
     root = target.parent if single_file is not None else target
-    taste_profile = _load_taste_baseline(root, args.baseline)
+    taste_profile = _load_taste_baseline(root, args.baseline, quiet=True)
     try:
-        files = _discover_target_files(args, root, single_file)
+        files = _discover_target_files(args, root, single_file, quiet=True)
     except SystemExit:
         return {}
     report = _run_analysis(root, single_file, files, taste_profile, args)

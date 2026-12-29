@@ -127,27 +127,13 @@ def _scan_catalog_doc(cat_rel: str, doc: dict[str, Any], scope_prefix: str, trac
     return [], None
 
 
-def _collect_yaml_refs(node: Any, out: list[str]) -> None:
-    if isinstance(node, dict):
-        ref = node.get("$ref")
-        if isinstance(ref, str):
-            file_part = ref.partition("#")[0].strip()
-            if file_part and not file_part.startswith(("http://", "https://")):
-                out.append(file_part)
-        for v in node.values():
-            _collect_yaml_refs(v, out)
-    elif isinstance(node, list):
-        for item in node:
-            _collect_yaml_refs(item, out)
-
-
 def _extract_yaml_refs(cur_rel: str, fp: Path, tracked: set[str]) -> list[str]:
     try:
         doc = _cg.load_openapi_spec(fp)
     except (OSError, ValueError):
         return []
     raw_refs: list[str] = []
-    _collect_yaml_refs(doc, raw_refs)
+    _cp.collect_yaml_file_refs(doc, raw_refs)
     base_dir = posixpath.dirname(cur_rel)
     return [c for r in raw_refs if (c := _norm_repo_rel(base_dir, r)) and c in tracked]
 
@@ -385,11 +371,13 @@ def _materialize_one_base_spec(git_rel: str, ctx: dict[str, Any], seed_rels: lis
 
 def _resolve_base_file(api: dict[str, Any], base_api: dict[str, Any] | None, kind: str, ctx: dict[str, Any], new_file: Path) -> tuple[Path | None, Path, str | None]:
     if ctx.get("fast_unchanged_cats") and base_api is not None and api.get("definition_path") and base_api.get("definition_path") == api.get("definition_path"):
-        unchanged, new_hash, dep_rels = _cp.inspect_worktree_api_closure(new_file, kind, ctx["git_root"], ctx["changed_paths"])
+        unchanged, new_hash, dep_rels = _cp.inspect_worktree_api_closure(
+            new_file, kind, ctx["git_root"], ctx["changed_paths"], base_tracked=ctx["base_tracked"],
+        )
         if unchanged:
-            return new_file, ctx["git_root"], new_hash
+            return new_file, ctx["git_root"], new_hash or None
         git_rel = posixpath.join(ctx["scope_rel"], str(base_api["definition_path"])) if ctx["scope_rel"] else str(base_api["definition_path"])
-        return _materialize_one_base_spec(git_rel, ctx, dep_rels), ctx["base_dir"], new_hash
+        return _materialize_one_base_spec(git_rel, ctx, dep_rels), ctx["base_dir"], new_hash or None
     if base_api is not None:
         return _resolve_api_file(base_api, kind, ctx["base_scope_root"], ctx["base_dir"]), ctx["base_dir"], None
     if not api.get("definition_path"):

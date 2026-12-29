@@ -398,12 +398,15 @@ def discover_drift_files(
     root: Path,
     single_file: Path | None,
     analyzable_exts: set[str],
+    *,
+    quiet: bool = False,
 ) -> tuple[list[Path], bool]:
     """Return `(files, explicit_files)` for drift analysis."""
     if args.diff:
         files = get_changed_files(root, args.diff)
         if not files:
-            print(f"Error: no changed files in diff '{args.diff}'", file=sys.stderr)
+            if not quiet:
+                print(f"Error: no changed files in diff '{args.diff}'", file=sys.stderr)
             sys.exit(1)
         return files, False
     if args.files:
