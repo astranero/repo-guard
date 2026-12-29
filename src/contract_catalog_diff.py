@@ -302,7 +302,10 @@ def _materialize_catalog_at_ref(
 
 
 def _contract_kind(api: dict[str, Any], def_path: str) -> str:
-    api_type, suffix = str(api.get("type") or "").lower(), PurePosixPath(def_path).suffix.lower()
+    api_type, p = str(api.get("type") or "").lower(), PurePosixPath(def_path)
+    suffix = p.suffix.lower()
+    if api_type in ("asyncapi", "events", "event") or (not api_type and "asyncapi" in p.name.lower()):
+        return "asyncapi"
     if api_type in ("openapi", "rest", "http") or (not api_type and suffix in (".yaml", ".yml", ".json")):
         return "openapi"
     return "proto" if (api_type in ("grpc", "proto", "protobuf") or suffix == ".proto") else "other"
@@ -325,6 +328,13 @@ def _diff_contract_pair(kind: str, old_file: Path, new_file: Path, bridge_policy
         diff = _cg.diff_openapi_specs(old_spec, new_spec, bridge_policy=bridge_policy, old_path=old_file, new_path=new_file)
         old_m, new_m = _major_version(old_v), _major_version(new_v)
         return {"tool": "oasdiff", "diff": diff, "old_version": old_v, "new_version": new_v, "major_bumped": old_m >= 0 and new_m > old_m}
+    if kind == "asyncapi":
+        import asyncapi_guard as _ag
+        old_spec, new_spec = _ag.load_asyncapi_spec(old_file), _ag.load_asyncapi_spec(new_file)
+        old_v, new_v = str(_as_dict(old_spec.get("info")).get("version") or ""), str(_as_dict(new_spec.get("info")).get("version") or "")
+        diff = _ag.diff_asyncapi_specs(old_spec, new_spec, bridge_policy=bridge_policy, old_path=old_file, new_path=new_file)
+        old_m, new_m = _major_version(old_v), _major_version(new_v)
+        return {"tool": str(diff.get("tool") or "asyncapi"), "diff": diff, "old_version": old_v, "new_version": new_v, "major_bumped": old_m >= 0 and new_m > old_m}
     old_txt, new_txt = old_file.read_text(encoding="utf-8"), new_file.read_text(encoding="utf-8")
     diff = _cg.diff_proto_schemas(old_txt, new_txt, bridge_policy=bridge_policy, old_path=old_file, new_path=new_file)
     old_v, old_m = _proto_version_label(old_txt)
@@ -383,7 +393,8 @@ def _base_api_record(api: dict[str, Any], status: str = "skipped") -> dict[str, 
 
 def _write_inline_spec(api: dict[str, Any], kind: str, tmp_dir: Path) -> Path:
     safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", api["ref"])
-    target = tmp_dir / "__rg_inline__" / safe_id / ("schema.proto" if kind == "proto" else "openapi.yaml")
+    fname = "schema.proto" if kind == "proto" else ("asyncapi.yaml" if kind == "asyncapi" else "openapi.yaml")
+    target = tmp_dir / "__rg_inline__" / safe_id / fname
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(str(api.get("definition_inline") or ""), encoding="utf-8")
     return target

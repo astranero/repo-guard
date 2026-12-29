@@ -44,6 +44,7 @@ py-modules = [
     "ai_repo_cli",
     "analysis_cache",
     "arch_health",
+    "asyncapi_guard",
     "autofix_codemods",
     "autofix_proofs",
     "autofix_test_runner",

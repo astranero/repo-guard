@@ -122,6 +122,8 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec("guarddog", "malware", "Apache-2.0", ("--version",), 45, "uv tool install guarddog", opt_in_network=True),
     ToolSpec("oasdiff", "contracts", "AGPL-3.0", ("--version",), 20, "brew install oasdiff"),
     ToolSpec("buf", "contracts", "Apache-2.0", ("--version",), 20, "brew install buf"),
+    ToolSpec("asyncapi", "contracts", "Apache-2.0", ("--version",), 25, "npm install -g @asyncapi/cli"),
+    ToolSpec("api-smart-diff", "contracts", "Apache-2.0", ("--version",), 25, "npm install -g api-smart-diff"),
     ToolSpec("ruff", "linter", "MIT", ("--version",), 30, "uv tool install ruff"),
     ToolSpec("biome", "linter", "MIT", ("--version",), 30, "brew install biome"),
 )
