@@ -29,6 +29,8 @@ Before drafting an implementation plan or making non-trivial edits in a reposito
 ## 3. Mandatory Pre-Handoff Verification & Remaining Fix Plan
 
 - **Run `repo-guard` after the FINAL code edit:** Execute `repo-guard check` (or `repo-guard check --diff <base>`) alongside the project's automated tests. Do not declare code complete from prose inspection alone.
+- **Contract Drift & Service Boundaries:** When the repo has `catalog-info.yaml`, run `repo-guard contracts . --catalog --base <ref>` (or MCP `rg_contract_impact`) to verify OpenAPI/Protobuf/AsyncAPI breaking diffs, MAJOR+ADR governance, and cross-service boundary isolation.
+- **Diff-Aware Test Tampering:** Run `repo-guard test-tampering --base <ref>` on diffs touching tests to block deleted tests, new skips/xfails, and net-removed assertions.
 - **No new blockers:** Never hand back code with newly introduced CRITICAL/HIGH findings or a newly broken Release Gate. Fix them in-loop first.
 - **Report the Receipt & Remaining Fix Plan:** Include a concise `repo-guard` status line in every coding handoff (Gate, scores, tests run). If pre-existing issues remain outside the task's scope, summarize the remaining `repo-guard` Fix Plan (issue counts, top blockers, and follow-up command) so follow-up work stays tracked.
 - **Never weaken checks:** Do not silence rules, raise complexity thresholds, delete failing tests, or add blanket ignores to force a green gate. Fix the root cause or record an explicit, justified baseline/OpenVEX attestation.

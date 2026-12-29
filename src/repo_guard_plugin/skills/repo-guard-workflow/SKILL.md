@@ -24,6 +24,8 @@ Always prefer the local `repo-guard` MCP server tools (`call_mcp_tool` on `Serve
 | Minimal Repair Slice | `repo_guard_get_repair_slice` | — | AST-anchored minimal context for fixing a single finding |
 | 4-Gate Verified Patch | `repo_guard_apply_and_verify` | — | Shadow oracle: syntax, security delta, typecheck, unit tests + atomic commit |
 | Agent & MCP Security | `rg_audit_mcp` | `repo-guard audit-agent-env .` | Audit MCP configs, SHA-256 pin drift, hooks, OWASP ASI01–ASI10 |
+| Contract Drift & Service Boundaries | `rg_contract_impact` | `repo-guard contracts . --catalog --base <ref>` | Catalog OpenAPI/Protobuf/AsyncAPI breaking diffs, MAJOR+ADR gate & service boundaries |
+| Diff-Aware Test Tampering | — | `repo-guard test-tampering --base <ref>` | Flag deleted tests, newly added skips/xfails, and net-removed assertions vs git base |
 | IaC / CI Security | `rg_audit_iac` | `repo-guard iac . --json` | Audit Dockerfile, Terraform, K8s, GitHub Actions without Docker |
 | Compliance Artifacts | `rg_generate_sbom` | `repo-guard sbom . --profile eu-cra` | CycloneDX 1.6 (EU CRA/BSI), SPDX 3.0.1, OpenVEX 0.2.0, CSAF 2.0 |
 

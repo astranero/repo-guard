@@ -63,6 +63,20 @@ class TestPackagingCompleteness(unittest.TestCase):
             "src/repo_guard_ui/dist/index.html missing — run `npm run build` in frontend/",
         )
 
+    def test_plugin_docs_cover_contracts_and_test_tampering(self):
+        plugin = SRC / "repo_guard_plugin"
+        rules = (plugin / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+        skill = (plugin / "skills" / "repo-guard-workflow" / "SKILL.md").read_text(encoding="utf-8")
+        for doc_name, text, max_lines in (
+            ("AGENTS.md", rules, 50),
+            ("SKILL.md", skill, 90),
+        ):
+            with self.subTest(doc=doc_name):
+                self.assertLessEqual(len(text.splitlines()), max_lines, f"{doc_name} exceeded lean line budget")
+                self.assertIn("repo-guard contracts . --catalog --base", text)
+                self.assertIn("rg_contract_impact", text)
+                self.assertIn("repo-guard test-tampering --base", text)
+
 
 class TestDeclaredDependencies(unittest.TestCase):
     """Runtime imports must be covered by `dependencies`, or a clean install
