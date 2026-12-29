@@ -98,6 +98,13 @@ DEFAULTS = {
         "enabled": True,
         "protected_paths": [],
     },
+    "bridges": {
+        # External OSS CLI bridge policy: auto | builtin | strict.
+        "mode": "auto",
+        "enabled": [],
+        "disabled": [],
+        "timeouts": {},
+    },
     "custom_rules": [],         # promotable project-local regex/glob rules (`repo-guard rule add`)
     "disabled": [],             # finding categories to suppress project-wide
 }
