@@ -395,7 +395,7 @@ class TestSecurityBridgeAndUpdaterCli(unittest.TestCase):
             with mock.patch.dict(os.environ, {"REPO_GUARD_CACHE_DIR": tmp}, clear=False):
                 # Never-run state -> doctor check warns cleanly (ok=True overall).
                 doc_warn = slopsquat_guard.run_doctor(REPO_ROOT)
-                self.assertEqual(len(doc_warn["checks"]), 8)
+                self.assertEqual(len(doc_warn["checks"]), 9)
                 fresh_chk = doc_warn["checks"][-1]
                 self.assertEqual(fresh_chk["name"], "Security Feeds & Scanner Freshness")
                 self.assertEqual(fresh_chk["status"], "warn")

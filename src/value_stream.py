@@ -8,11 +8,13 @@ and a Theory-of-Constraints Primary Bottleneck diagnosis — 100% locally with z
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
 import context_scaffold
 import git_forensics
+import state_paths
 import test_integrity as _test_integrity
 import workbench_ops
 
@@ -61,37 +63,67 @@ def _has_active_guardrails(root: Path) -> tuple[bool, str]:
     return False, "No pre-commit, MCP, or agent lifecycle hooks found"
 
 
-def _cap_item(cap_id: str, label: str, passed: bool, detail: str) -> dict[str, Any]:
-    return {"id": cap_id, "label": label, "passed": passed, "detail": detail}
+def load_org_telemetry(root: Path) -> dict[str, Any]:
+    """Load optional `.repo-guard/org-telemetry.json` for production DORA & DX/SPACE perception data."""
+    p = state_paths.resolve_read_path(root, "org-telemetry.json")
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
-def _test_capability(test_rep: dict[str, Any]) -> dict[str, Any]:
-    tests_n = int(test_rep.get("tests_analyzed", 0))
-    t_score = float(test_rep.get("score", 0.0))
-    passed = tests_n > 0 and t_score >= 80.0
-    detail = f"{tests_n} tests · integrity {t_score:.0f}/100" if tests_n > 0 else "No automated tests detected"
-    return _cap_item("automated_tests", "Automated Test Integrity", passed, detail)
+def _cap_item(cap_id: str, label: str, passed: bool, detail: str, *, source: str = "local_proxy") -> dict[str, Any]:
+    return {"id": cap_id, "label": label, "passed": passed, "detail": detail, "source": source}
 
 
-def _supply_chain_capability(sbom_summary: dict[str, Any]) -> dict[str, Any]:
+def _small_batches_capability(forensics: dict[str, Any], org: dict[str, Any]) -> dict[str, Any]:
+    if "small_batches_ok" in org:
+        ok = bool(org["small_batches_ok"])
+        return _cap_item("working_in_small_batches", "Working in Small Batches", ok, str(org.get("small_batches_detail") or "From org telemetry"), source="org_telemetry")
+    dora = forensics.get("dora", {}) if isinstance(forensics, dict) else {}
+    med = float(dora.get("median_batch_loc", 0.0))
+    passed = med <= 400.0
+    detail = f"Median batch {med:.0f} LOC (target <= 400)" if med > 0 else "No oversized commits detected"
+    return _cap_item("working_in_small_batches", "Working in Small Batches", passed, detail, source="local_proxy")
+
+
+def _user_centric_capability(org: dict[str, Any]) -> dict[str, Any]:
+    score = org.get("user_centric_score")
+    if isinstance(score, (int, float)):
+        passed = float(score) >= 70.0
+        return _cap_item("user_centric_focus", "User-Centric Focus", passed, f"Org telemetry score {float(score):.0f}/100", source="org_telemetry")
+    return _cap_item("user_centric_focus", "User-Centric Focus", False, "Requires org/DX telemetry (.repo-guard/org-telemetry.json)", source="unconfigured")
+
+
+def _data_ecosystem_capability(test_rep: dict[str, Any], sbom_summary: dict[str, Any], org: dict[str, Any]) -> dict[str, Any]:
+    if "healthy_data_ecosystems" in org:
+        ok = bool(org["healthy_data_ecosystems"])
+        return _cap_item("healthy_data_ecosystems", "Healthy Data Ecosystems", ok, str(org.get("data_ecosystem_detail") or "From org telemetry"), source="org_telemetry")
+    tests_n, t_score = int(test_rep.get("tests_analyzed", 0)), float(test_rep.get("score", 0.0))
     locks = sbom_summary.get("lockfiles", [])
-    manifests = sbom_summary.get("manifests", [])
+    passed = tests_n > 0 and t_score >= 80.0 and (bool(locks) or not sbom_summary.get("manifests"))
+    detail = f"{tests_n} verified tests (integrity {t_score:.0f}/100) · lockfile-pinned schemas" if passed else "Add verified tests and pinned dependency manifests"
+    return _cap_item("healthy_data_ecosystems", "Healthy Data Ecosystems", passed, detail, source="local_proxy")
+
+
+def _version_control_capability(sbom_summary: dict[str, Any], ci_ok: bool) -> dict[str, Any]:
+    locks, manifests = sbom_summary.get("lockfiles", []), sbom_summary.get("manifests", [])
     mal_hits = int(sbom_summary.get("malware", {}).get("findings_count", 0))
     reach_vulns = int(sbom_summary.get("transitive_summary", {}).get("reachable_vulns", 0))
     pinned = bool(locks) or not bool(manifests)
-    passed = pinned and mal_hits == 0 and reach_vulns == 0
-    if locks:
-        detail = f"{len(locks)} lockfile(s) · {reach_vulns} reachable CVE(s)"
-    else:
-        detail = "No dependency manifests" if passed else "Unpinned dependencies or reachable CVEs"
-    return _cap_item("supply_chain_pinning", "Pinned Supply Chain", passed, detail)
+    passed = ci_ok and pinned and mal_hits == 0 and reach_vulns == 0
+    detail = f"CI={'yes' if ci_ok else 'no'} · {len(locks)} lockfile(s) · {reach_vulns} reachable CVE(s)"
+    return _cap_item("strong_version_control", "Strong Version Control Practices", passed, detail, source="local_proxy")
 
 
-def _arch_capability(arch_health: dict[str, Any]) -> dict[str, Any]:
+def _platform_capability(arch_health: dict[str, Any], guard_ok: bool, guard_detail: str) -> dict[str, Any]:
     arch_score = float(arch_health.get("score", 100.0))
     god_cnt = sum(1 for c in arch_health.get("top_classes", []) if c.get("is_god_class"))
-    passed = arch_score >= 75.0 and god_cnt == 0
-    return _cap_item("modular_architecture", "Modular Architecture", passed, f"Score {arch_score:.1f}/100 · {god_cnt} God-Class(es)")
+    passed = guard_ok and arch_score >= 75.0 and god_cnt == 0
+    return _cap_item("quality_internal_platforms", "Quality Internal Platforms", passed, f"Arch {arch_score:.1f}/100 · {guard_detail}", source="local_proxy")
 
 
 def evaluate_foundational_capabilities(
@@ -100,24 +132,34 @@ def evaluate_foundational_capabilities(
     arch_health: dict[str, Any],
     sbom_summary: dict[str, Any],
     test_rep: dict[str, Any],
+    forensics: dict[str, Any] | None = None,
+    org_telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Audit the 6 DORA AI-era foundational capabilities deterministically on `root`."""
+    """Audit all 7 official DORA 2025 AI Capabilities (tagging local_proxy vs org_telemetry)."""
+    org = org_telemetry if org_telemetry is not None else load_org_telemetry(root)
     ci_ok = _has_ci_workflow(root)
     ctx_ok, ctx_detail = _agent_context_status(root)
     guard_ok, guard_detail = _has_active_guardrails(root)
+    ai_stance_ok = bool(org.get("clear_ai_stance")) if "clear_ai_stance" in org else ctx_ok
+    ai_stance_src = "org_telemetry" if "clear_ai_stance" in org else "local_proxy"
     items = [
-        _test_capability(test_rep),
-        _cap_item("ci_quality_gate", "Automated CI Gate", ci_ok, "CI pipeline found" if ci_ok else "No CI workflow detected"),
-        _supply_chain_capability(sbom_summary),
-        _cap_item("scoped_agent_context", "Scoped Agent Context", ctx_ok, ctx_detail),
-        _cap_item("active_guardrails", "In-Loop Agent Guardrails", guard_ok, guard_detail),
-        _arch_capability(arch_health),
+        _cap_item("clear_ai_stance", "Clear & Communicated AI Stance", ai_stance_ok, ctx_detail, source=ai_stance_src),
+        _data_ecosystem_capability(test_rep, sbom_summary, org),
+        _cap_item("ai_accessible_internal_data", "AI-Accessible Internal Data", ctx_ok and guard_ok, f"{ctx_detail} · {guard_detail}", source="local_proxy"),
+        _version_control_capability(sbom_summary, ci_ok),
+        _small_batches_capability(forensics or {}, org),
+        _user_centric_capability(org),
+        _platform_capability(arch_health, guard_ok, guard_detail),
     ]
+    measured = [it for it in items if it["source"] != "unconfigured"]
     passed_cnt = sum(1 for item in items if item["passed"])
+    score = round((passed_cnt / max(1, len(measured))) * 100.0, 1)
     return {
+        "model": "DORA 2025 (7 AI Capabilities)",
         "passed_count": passed_cnt,
+        "measured_count": len(measured),
         "total_count": len(items),
-        "score": round((passed_cnt / len(items)) * 100.0, 1),
+        "score": score,
         "items": items,
     }
 
@@ -391,7 +433,8 @@ def _compute_flow_score(
 ) -> float:
     """Compute a 0-100 DORA Delivery Flow & AI-Readiness score."""
     penalty = _dora_flow_penalty(forensics.get("dora", {}))
-    missing_caps = int(capabilities["total_count"]) - int(capabilities["passed_count"])
+    measured_caps = int(capabilities.get("measured_count", capabilities["total_count"]))
+    missing_caps = max(0, measured_caps - int(capabilities["passed_count"]))
     penalty += missing_caps * 5.0
     if int(test_rep.get("tests_analyzed", 0)) == 0:
         penalty += 15.0
@@ -420,8 +463,10 @@ def analyze_value_stream(
     diff_scope = workbench_ops.get_git_diff_scope(root_path, base="working")
     changed = list((diff_scope.get("changed_files") or {}).keys()) if diff_scope.get("available") else []
     test_rep = _test_integrity.analyze_test_integrity(root_path, changed_files=changed)
+    org_telemetry = load_org_telemetry(root_path)
     capabilities = evaluate_foundational_capabilities(
         root_path, arch_health=arch_rep, sbom_summary=sbom_rep, test_rep=test_rep,
+        forensics=forensics_rep, org_telemetry=org_telemetry,
     )
     friction = evaluate_guardrail_friction(
         root_path, forensics=forensics_rep, findings=base_findings, rule_feedback=rule_feedback,
@@ -451,6 +496,7 @@ def analyze_value_stream(
         "dx_core4": dx_core4,
         "test_integrity": compact_test,
         "capabilities": capabilities,
+        "org_telemetry_loaded": bool(org_telemetry),
         "friction": friction,
         "primary_bottleneck": primary,
         "secondary_bottlenecks": secondary,

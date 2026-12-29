@@ -121,20 +121,37 @@ def _load_json_dict(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def pin_mcp_tools(
-    root: Path | str, server_id: str, tools: list[dict[str, Any]], *,
-    package_version: str = "", credential_scope: str = "default", reviewer: str = "local",
-) -> dict[str, Any]:
-    """Pin full MCP tool definitions for `server_id` atomically into `.repo-guard/mcp-lock.json`."""
+from toolchain_cli import check_server_binary_drift as _check_server_binary_drift
+from toolchain_cli import compute_server_binary_digest
+
+
+def _build_pinned_tool_map(tools: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        str(t["name"]).strip(): {"sha256": canonical_tool_digest(t), "definition": _canonical_record(t)}
+        for t in tools if str(t.get("name") or "").strip()
+    }
+
+
+def pin_mcp_tools(root: Path | str, server_id: str, tools: list[dict[str, Any]], **opts: Any) -> dict[str, Any]:
+    """Pin MCP tool definitions and optional server binary/script SHA-256 into `.repo-guard/mcp-lock.json`."""
     root_path = Path(root).resolve()
     lock_path = state_paths.state_path(root_path, "mcp-lock.json")
     existing = _load_json_dict(state_paths.resolve_read_path(root_path, "mcp-lock.json")) or {}
     servers = existing.get("servers") if isinstance(existing.get("servers"), dict) else {}
-    pinned = {str(t["name"]).strip(): {"sha256": canonical_tool_digest(t), "definition": _canonical_record(t)} for t in tools if str(t.get("name") or "").strip()}
+    pinned = _build_pinned_tool_map(tools)
     pinned_at = datetime.now(timezone.utc).isoformat()
-    servers[server_id] = {"pinned_at": pinned_at, "package_version": package_version, "credential_scope": credential_scope, "reviewer": reviewer, "tools": pinned}
-    _atomic_write_json(lock_path, {**existing, "schema_version": 1, "servers": servers})
-    return {"lock_path": str(lock_path), "server_id": server_id, "pinned_at": pinned_at, "pinned_count": len(pinned), "tools": {k: v["sha256"] for k, v in pinned.items()}}
+    srv_cmd, srv_args = str(opts.get("server_command") or ""), tuple(opts.get("server_args") or ())
+    bin_info = compute_server_binary_digest(srv_cmd, srv_args, root_path) if srv_cmd else {}
+    entry: dict[str, Any] = {
+        "pinned_at": pinned_at, "package_version": str(opts.get("package_version") or ""),
+        "credential_scope": str(opts.get("credential_scope") or "default"),
+        "reviewer": str(opts.get("reviewer") or "local"), "tools": pinned,
+    }
+    if bin_info:
+        entry["server_binary"] = bin_info
+    servers[server_id] = entry
+    _atomic_write_json(lock_path, {**existing, "schema_version": 2 if bin_info else 1, "servers": servers})
+    return {"lock_path": str(lock_path), "server_id": server_id, "pinned_at": pinned_at, "pinned_count": len(pinned), "server_binary": bin_info, "tools": {k: v["sha256"] for k, v in pinned.items()}}
 
 
 def _summarize_field_change(field: str, expected: Any, actual: Any) -> str:
@@ -171,9 +188,23 @@ def _format_pin_diffs(added: list[str], removed: list[str], dups: list[str], mod
     return diffs
 
 
-def verify_mcp_pins(root: Path | str, server_id: str, live_tools: list[dict[str, Any]]) -> dict[str, Any]:
-    """Verify live `tools/list` against `.repo-guard/mcp-lock.json`, failing closed on any drift."""
-    lock_doc = _load_json_dict(state_paths.resolve_read_path(Path(root).resolve(), "mcp-lock.json"))
+def _compare_tool_sets(pinned: dict[str, dict[str, Any]], live_map: dict[str, dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    modified, verified = [], []
+    for name in sorted(set(pinned) & set(live_map)):
+        if canonical_tool_digest(live_map[name]) != pinned[name].get("sha256"):
+            modified.append(_diff_tool(name, pinned[name], live_map[name]))
+        else:
+            verified.append(name)
+    return modified, verified
+
+
+def verify_mcp_pins(
+    root: Path | str, server_id: str, live_tools: list[dict[str, Any]], *,
+    server_command: str = "", server_args: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Verify live `tools/list` and optional server binary SHA-256 against `.repo-guard/mcp-lock.json`."""
+    root_path = Path(root).resolve()
+    lock_doc = _load_json_dict(state_paths.resolve_read_path(root_path, "mcp-lock.json"))
     servers = lock_doc.get("servers") if isinstance(lock_doc, dict) else None
     entry = servers.get(server_id) if isinstance(servers, dict) else None
     if not isinstance(entry, dict) or not isinstance(entry.get("tools"), dict):
@@ -181,14 +212,12 @@ def verify_mcp_pins(root: Path | str, server_id: str, live_tools: list[dict[str,
     pinned: dict[str, dict[str, Any]] = entry["tools"]
     live_map, dups = _index_live_tools(live_tools)
     added, removed = sorted(set(live_map) - set(pinned)), sorted(set(pinned) - set(live_map))
-    modified, verified = [], []
-    for name in sorted(set(pinned) & set(live_map)):
-        if canonical_tool_digest(live_map[name]) != pinned[name].get("sha256"):
-            modified.append(_diff_tool(name, pinned[name], live_map[name]))
-        else:
-            verified.append(name)
-    passed = not (added or removed or modified or dups)
-    return {"passed": passed, "server_id": server_id, "status": "verified" if passed else "drift", "added": added, "removed": removed, "modified": modified, "diffs": _format_pin_diffs(added, removed, dups, modified), "verified_tools": verified}
+    modified, verified = _compare_tool_sets(pinned, live_map)
+    bin_drifts = _check_server_binary_drift(entry, root_path, server_command, server_args)
+    meta_drift = bool(added or removed or modified or dups)
+    passed = not (meta_drift or bin_drifts)
+    status = "verified" if passed else ("binary_drift" if (bin_drifts and not meta_drift) else "drift")
+    return {"passed": passed, "server_id": server_id, "status": status, "added": added, "removed": removed, "modified": modified, "binary_drifts": bin_drifts, "diffs": _format_pin_diffs(added, removed, dups, modified) + bin_drifts, "verified_tools": verified}
 
 
 def _read_jsonrpc_response(stdout_pipe: Any, target_id: int, deadline: float) -> dict[str, Any]:

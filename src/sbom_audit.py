@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any
 
 from sbom_parsers import SbomComponent
@@ -194,64 +195,112 @@ def find_typosquat_match(ecosystem: str, name: str) -> str | None:
     return _first_edit_one(norm, base_pool) or _first_edit_one(norm, extra_pool)
 
 
-def audit_supply_chain(inventory: Any, cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Run offline supply-chain hygiene, anti-slopsquatting, and license-policy checks."""
+def _cooldown_finding(rule_id: str, file_name: str, msg: str, remediation: str) -> dict[str, Any]:
+    return {
+        "severity": "low", "category": "supply_chain", "rule_id": rule_id,
+        "cwe": "CWE-829", "owasp": "A03:2025 Software Supply Chain Failures",
+        "message": msg, "file": file_name, "line": 0, "confidence": 0.90, "remediation": remediation,
+    }
+
+
+def _read_text_quiet(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+    except OSError:
+        return ""
+
+
+_COOLDOWN_CHECKS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], str, str, str, str], ...] = (
+    (
+        ("uv.lock", "pyproject.toml"), ("pyproject.toml", "uv.toml"), ("exclude-newer",),
+        "repo-guard/supply-chain/missing-uv-cooldown", "pyproject.toml",
+        "Python project missing native uv release-age cooldown (`[tool.uv] exclude-newer = \"3 days\"`).",
+        'Add `exclude-newer = "3 days"` under `[tool.uv]` in pyproject.toml or uv.toml.',
+    ),
+    (
+        ("pnpm-lock.yaml", "pnpm-workspace.yaml"), ("pnpm-workspace.yaml", ".npmrc"),
+        ("minimumReleaseAge", "minimum-release-age"),
+        "repo-guard/supply-chain/missing-pnpm-cooldown", "pnpm-workspace.yaml",
+        "pnpm project missing native release-age cooldown (`minimumReleaseAge`).",
+        "Set `minimumReleaseAge: 4320` (3 days in minutes) in pnpm-workspace.yaml.",
+    ),
+    (
+        ("yarn.lock", ".yarnrc.yml"), (".yarnrc.yml",), ("npmMinimalAgeGate",),
+        "repo-guard/supply-chain/missing-yarn-cooldown", ".yarnrc.yml",
+        "Yarn project missing native release-age cooldown (`npmMinimalAgeGate`).",
+        "Configure `npmMinimalAgeGate: 4320` in .yarnrc.yml.",
+    ),
+)
+
+
+def audit_release_cooldowns(root: Path | str) -> list[dict[str, Any]]:
+    """Audit native package-manager release-age cooldown and binary-only supply-chain settings."""
+    tpath = Path(root)
+    findings: list[dict[str, Any]] = []
+    for triggers, cfg_files, tokens, rule_id, fname, msg, rem in _COOLDOWN_CHECKS:
+        if any((tpath / f).is_file() for f in triggers):
+            blob = "\n".join(_read_text_quiet(tpath / f) for f in cfg_files)
+            if not any(tok in blob for tok in tokens):
+                findings.append(_cooldown_finding(rule_id, fname, msg, rem))
+    if (tpath / "requirements.txt").is_file() and not (tpath / "uv.lock").is_file():
+        reqs = _read_text_quiet(tpath / "requirements.txt") + "\n" + _read_text_quiet(tpath / "pip.conf")
+        if "--only-binary" not in reqs and "--require-hashes" not in reqs:
+            findings.append(_cooldown_finding(
+                "repo-guard/supply-chain/missing-pip-binary-guard", "requirements.txt",
+                "pip requirements lack `--only-binary=:all:` or `--require-hashes` install-time execution guard.",
+                "Add `--only-binary=:all:` or `--require-hashes` (or migrate to uv.lock with exclude-newer).",
+            ))
+    return findings
+
+
+def _audit_component(comp: Any, denied: set[str], flag_copyleft: bool) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if suspect := find_typosquat_match(comp.ecosystem, comp.name):
+        out.append({
+            "severity": "high", "category": "supply_chain", "rule_id": "repo-guard/supply-chain/slopsquatting",
+            "cwe": "CWE-829", "owasp": "A03:2025 Software Supply Chain Failures",
+            "message": f"Potential slopsquatting/typosquatting package '{comp.name}' ({comp.ecosystem}) — 1 edit from popular package '{suspect}'",
+            "file": comp.manifest, "line": 0, "confidence": 0.85,
+            "remediation": f"Verify '{comp.name}' is intentional and legitimate; if hallucinated, replace with '{suspect}'.",
+        })
+    for lic in comp.licenses:
+        up = lic.upper()
+        if up in denied or (flag_copyleft and up.startswith(_COPYLEFT_PREFIXES)):
+            out.append({
+                "severity": "medium", "category": "license", "rule_id": "repo-guard/sbom/license-policy",
+                "cwe": "CWE-1357", "owasp": "A03:2025 Software Supply Chain Failures",
+                "message": f"Dependency '{comp.name}@{comp.version}' uses restricted license '{lic}'",
+                "file": comp.manifest, "line": 0, "confidence": 0.95,
+                "remediation": "Review legal compatibility or replace with a permissively licensed alternative (MIT/Apache-2.0/BSD).",
+            })
+    return out
+
+
+def audit_supply_chain(
+    inventory: Any, cfg: dict[str, Any] | None = None, *, root: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Run offline supply-chain hygiene, anti-slopsquatting, cooldown, and license-policy checks."""
     findings: list[dict[str, Any]] = []
     scfg = (cfg or {}).get("sbom") or {}
     denied = {lic.upper() for lic in (scfg.get("denied_licenses") or [])}
     flag_copyleft = bool(scfg.get("flag_copyleft", False))
-
     for manifest in inventory.missing_lockfiles:
         findings.append({
-            "severity": "medium",
-            "category": "supply_chain",
-            "rule_id": "repo-guard/supply-chain/missing-lockfile",
-            "cwe": "CWE-829",
-            "owasp": "A03:2025 Software Supply Chain Failures",
+            "severity": "medium", "category": "supply_chain", "rule_id": "repo-guard/supply-chain/missing-lockfile",
+            "cwe": "CWE-829", "owasp": "A03:2025 Software Supply Chain Failures",
             "message": f"Manifest '{manifest}' has dependencies without a committed lockfile — builds are non-reproducible",
-            "file": manifest,
-            "line": 0,
-            "confidence": 0.90,
+            "file": manifest, "line": 0, "confidence": 0.90,
             "remediation": "Generate and commit a lockfile (uv.lock, package-lock.json, pnpm-lock.yaml, or Cargo.lock) with integrity hashes.",
         })
-
     for comp in inventory.components:
-        suspect = find_typosquat_match(comp.ecosystem, comp.name)
-        if suspect:
-            findings.append({
-                "severity": "high",
-                "category": "supply_chain",
-                "rule_id": "repo-guard/supply-chain/slopsquatting",
-                "cwe": "CWE-829",
-                "owasp": "A03:2025 Software Supply Chain Failures",
-                "message": (
-                    f"Potential slopsquatting/typosquatting package '{comp.name}' ({comp.ecosystem}) "
-                    f"— 1 edit from popular package '{suspect}'"
-                ),
-                "file": comp.manifest,
-                "line": 0,
-                "confidence": 0.85,
-                "remediation": f"Verify '{comp.name}' is intentional and legitimate; if hallucinated, replace with '{suspect}'.",
-            })
-        for lic in comp.licenses:
-            up = lic.upper()
-            if up in denied or (flag_copyleft and up.startswith(_COPYLEFT_PREFIXES)):
-                findings.append({
-                    "severity": "medium",
-                    "category": "license",
-                    "rule_id": "repo-guard/sbom/license-policy",
-                    "cwe": "CWE-1357",
-                    "owasp": "A03:2025 Software Supply Chain Failures",
-                    "message": f"Dependency '{comp.name}@{comp.version}' uses restricted license '{lic}'",
-                    "file": comp.manifest,
-                    "line": 0,
-                    "confidence": 0.95,
-                    "remediation": "Review legal compatibility or replace with a permissively licensed alternative (MIT/Apache-2.0/BSD).",
-                })
+        findings.extend(_audit_component(comp, denied, flag_copyleft))
+    if root is not None and bool(scfg.get("audit_cooldowns", False)):
+        findings.extend(audit_release_cooldowns(root))
     return findings
 
 
 __all__ = [
+    "audit_release_cooldowns",
     "audit_supply_chain",
     "find_typosquat_match",
     "score_sbom_quality",

@@ -502,13 +502,16 @@ def _doctor_check_repo_context(tpath: Path) -> dict[str, Any]:
 
 
 def run_doctor(root: Path | str = ".") -> dict[str, Any]:
-    """Run an 8-point operational & security health check of the local repo-guard setup."""
+    """Run a 9-point operational & security health check including External OSS Bridges."""
     import security_updater
+    import toolchain_cli
 
     tpath = Path(root).expanduser().resolve()
+    bridge_check, bridge_rows = toolchain_cli.doctor_check_bridges()
     checks = [
         _doctor_check_ast_engines(),
         _doctor_check_semgrep(),
+        bridge_check,
         _doctor_check_sqlite_cache(),
         _doctor_check_spa_bundle(),
         _doctor_check_agent_hooks(tpath),
@@ -517,12 +520,14 @@ def run_doctor(root: Path | str = ".") -> dict[str, Any]:
         security_updater.doctor_check_freshness(),
     ]
     failed = [c for c in checks if c["status"] == "fail"]
-    return {"ok": len(failed) == 0, "root": str(tpath), "checks": checks}
+    return {"ok": len(failed) == 0, "root": str(tpath), "checks": checks, "bridges": bridge_rows}
 
 
 def cmd_doctor(argv: list[str]) -> int:
     """CLI handler for `repo-guard doctor [path] [--json]`."""
-    parser = argparse.ArgumentParser(prog="repo-guard doctor", description="Diagnose local repo-guard engines, cache, hooks, and MCP setup.")
+    import toolchain_cli
+
+    parser = argparse.ArgumentParser(prog="repo-guard doctor", description="Diagnose local repo-guard engines, cache, hooks, MCP & OSS bridges.")
     parser.add_argument("path", nargs="?", default=".", help="Repository path (default: .)")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON diagnostic output")
     args = parser.parse_args(argv)
@@ -534,4 +539,5 @@ def cmd_doctor(argv: list[str]) -> int:
     print(f"repo-guard doctor — {rep['root']}")
     for c in rep["checks"]:
         print(f"  [{icons.get(c['status'], 'INFO')}] {c['name']}: {c['detail']}")
+    print(toolchain_cli.format_bridge_matrix(rep.get("bridges")))
     return 0 if rep["ok"] else 1

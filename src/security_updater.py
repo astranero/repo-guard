@@ -27,7 +27,9 @@ FEED_INTERVAL_SECONDS = 24 * 3600
 TOOL_INTERVAL_SECONDS = 7 * 24 * 3600
 STALE_WARNING_SECONDS = 7 * 24 * 3600
 MANAGED_TOOLS: tuple[str, ...] = (
-    "opengrep", "semgrep", "zizmor", "guarddog", "osv-scanner", "cargo-audit", "govulncheck",
+    "opengrep", "semgrep", "betterleaks", "gitleaks", "kingfisher",
+    "syft", "cdxgen", "grype", "sbomqs", "zizmor", "guarddog",
+    "osv-scanner", "cargo-audit", "govulncheck", "oasdiff", "buf", "ruff", "souffle",
 )
 
 _LAUNCHD_WRAPPER = (
@@ -379,8 +381,9 @@ def _atomic_write_plist(path: Path, data: dict[str, Any]) -> None:
 def install_launchd_schedule(*, cadence: str = "daily", hour: int = 9, minute: int = 0, repo_guard_bin: str = "") -> dict[str, Any]:
     """Install and bootstrap the macOS LaunchAgent (or return cron/systemd hints elsewhere)."""
     if sys.platform != "darwin":
-        cron_expr = f"{minute} {hour} * * {'1' if cadence == 'weekly' else '*'}"
-        return {"supported": False, "platform": sys.platform, "cron_example": f"{cron_expr} PYTHONDONTWRITEBYTECODE=1 repo-guard update --all"}
+        import toolchain_cli
+        hints = toolchain_cli.render_schedule_hints(cadence=cadence, hour=hour, minute=minute)
+        return {"supported": False, "platform": sys.platform, **hints}
     plist_file = launchd_plist_path()
     _atomic_write_plist(plist_file, build_launchd_plist(cadence=cadence, hour=hour, minute=minute, repo_guard_bin=repo_guard_bin))
     domain = f"gui/{os.getuid()}"
@@ -506,6 +509,7 @@ def doctor_check_freshness() -> dict[str, Any]:
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="repo-guard update", description="Refresh threat-intel feeds, upgrade installed security scanners, and manage periodic schedules.")
     p.add_argument("--feeds-only", action="store_true", help="Refresh threat-intel & catalog feeds only")
+    p.add_argument("--sast-rules", action="store_true", help="Sync pinned SHA-256 open-source Opengrep YAML rules into offline cache")
     p.add_argument("--tools", action="store_true", help="Upgrade installed external security scanner CLIs")
     p.add_argument("--all", dest="run_all", action="store_true", help="Refresh feeds, upgrade installed tools, and run read-only self-SCA (default)")
     p.add_argument("--check-only", action="store_true", help="Report feed/tool staleness without modifying disk")
@@ -534,20 +538,30 @@ def _print_update_text(rep: dict[str, Any]) -> None:
         print(f"  self-sca               status={sca_info.get('status', '-')} advisories={sca_info.get('advisories', 0)}")
 
 
+def _emit_cli(as_json: bool, payload: dict[str, Any], text_line: str) -> None:
+    print(json.dumps(payload, indent=2) if as_json else text_line)
+
+
 def _handle_schedule_flags(args: argparse.Namespace) -> int | None:
-    """Handle `--schedule`, `--unschedule`, or `--schedule-status` if set, else return None."""
+    """Handle `--schedule`, `--unschedule`, `--schedule-status`, or `--sast-rules`, else None."""
     if args.schedule is not None:
         res = install_launchd_schedule(cadence=args.schedule, hour=args.hour)
-        print(json.dumps(res, indent=2) if args.as_json else f"Schedule ({args.schedule} @ {args.hour:02d}:00): loaded={res.get('loaded')} plist={res.get('plist_path', res.get('cron_example', ''))}")
+        loc = res.get("plist_path") or res.get("cron_example") or ""
+        _emit_cli(args.as_json, res, f"Schedule ({args.schedule} @ {args.hour:02d}:00): loaded={res.get('loaded')} plist={loc}")
         return 0 if (not res.get("supported") or res.get("loaded")) else 1
     if args.unschedule:
         res = uninstall_launchd_schedule()
-        print(json.dumps(res, indent=2) if args.as_json else f"Schedule removed={res['removed']} unloaded={res['unloaded']}")
+        _emit_cli(args.as_json, res, f"Schedule removed={res['removed']} unloaded={res['unloaded']}")
         return 0
     if args.schedule_status:
         res = launchd_schedule_status(check_launchctl=True)
-        print(json.dumps(res, indent=2) if args.as_json else f"Schedule: installed={res['installed']} loaded={res['loaded']} cadence={res['cadence'] or 'none'} plist={res['plist_path']}")
+        _emit_cli(args.as_json, res, f"Schedule: installed={res['installed']} loaded={res['loaded']} cadence={res['cadence'] or 'none'} plist={res['plist_path']}")
         return 0
+    if args.sast_rules:
+        import sast_rules_sync
+        sres = sast_rules_sync.sync_sast_rules()
+        _emit_cli(args.as_json, sres, f"SAST rules: status={sres.get('status')} count={sres.get('count', 0)} path={sres.get('path')}")
+        return 0 if sres.get("ok") else 1
     return None
 
 
