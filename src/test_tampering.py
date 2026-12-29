@@ -19,16 +19,19 @@ from typing import Any
 from test_integrity import is_test_path
 
 _RULE = "repo-guard/testing/"
-_SKIP_DECORATORS = frozenset({"skip", "skipif", "skipunless", "xfail"})
-_VERIFY_PREFIXES = ("assert", "check_", "verify_", "expect_", "validate_")
+_SKIP_DECORATORS = frozenset({"skip", "skipif", "skipunless", "xfail", "expectedfailure"})
+_VERIFY_PREFIXES = ("assert", "check_", "verify_", "expect_", "validate_", "_assert", "_check", "_verify")
 _VERIFY_EXACT = frozenset({"raises", "warns", "fail", "approx", "expect"})
+_C_COMMENT_OR_STR_RE = re.compile(
+    r"""'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`|//[^\n]*|/\*[\s\S]*?\*/"""
+)
 _JS_CASE_RE = re.compile(r"\b(x?)(it|test)(?:\.(skip|todo|only))?\s*\(\s*(['\"`])(.{1,160}?)\4")
 _CASE_RE = {
     "go": re.compile(r"\bfunc\s+(Test\w+|Fuzz\w+)\s*\("),
     "rs": re.compile(r"#\[(?:[\w:]+::)?test\]\s*(?:#\[[^\]]+\]\s*)*(?:async\s+)?fn\s+(\w+)"),
 }
 _SKIP_MARK_RE = {
-    "js": re.compile(r"\b(?:xit|xtest|xdescribe)\s*\(|\b(?:it|test|describe)\.(?:skip|todo)\s*\("),
+    "js": re.compile(r"\b(?:xit|xtest|xdescribe|fit|fdescribe)\s*\(|\b(?:it|test|describe)\.(?:skip|todo|only)(?:\.each)?\s*\("),
     "go": re.compile(r"\b(?:t|b|f)\.(?:Skip|Skipf|SkipNow)\s*\("),
     "rs": re.compile(r"#\[ignore"),
 }
@@ -77,33 +80,85 @@ def _call_name(node: ast.AST) -> str:
     return target.id if isinstance(target, ast.Name) else ""
 
 
-def _is_imperative_skip(node: ast.AST) -> bool:
+def _collect_skip_aliases(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """Return `(pytest_aliases, direct_skip_names)` imported in a Python test module."""
+    pytest_aliases, direct = {"pytest"}, set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "pytest":
+                    pytest_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module in ("pytest", "unittest"):
+            for alias in node.names:
+                if alias.name in ("skip", "xfail", "SkipTest"):
+                    direct.add(alias.asname or alias.name)
+    return pytest_aliases, direct
+
+
+def _is_imperative_skip(node: ast.AST, pytest_aliases: set[str], direct: set[str]) -> bool:
     if isinstance(node, ast.Raise) and node.exc is not None:
-        return _call_name(node.exc) == "SkipTest"
-    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+        return _call_name(node.exc) in ({"SkipTest"} | direct)
+    if not isinstance(node, ast.Call):
+        return False
+    if isinstance(node.func, ast.Name):
+        return node.func.id in direct
+    if not isinstance(node.func, ast.Attribute):
         return False
     owner = node.func.value
-    is_pytest = isinstance(owner, ast.Name) and owner.id == "pytest"
+    is_pytest = isinstance(owner, ast.Name) and owner.id in pytest_aliases
     return node.func.attr == "skipTest" or (is_pytest and node.func.attr in ("skip", "xfail"))
+
+
+def _same_trivial_operand(left: ast.AST, right: ast.AST) -> bool:
+    if isinstance(left, ast.Constant) and isinstance(right, ast.Constant):
+        return left.value == right.value and type(left.value) is type(right.value)
+    return isinstance(left, ast.Name) and isinstance(right, ast.Name) and left.id == right.id
+
+
+def _is_tautology(expr: ast.AST) -> bool:
+    if isinstance(expr, ast.Constant) and expr.value is True:
+        return True
+    if not isinstance(expr, ast.Compare) or len(expr.ops) != 1 or len(expr.comparators) != 1:
+        return False
+    return isinstance(expr.ops[0], (ast.Eq, ast.Is)) and _same_trivial_operand(expr.left, expr.comparators[0])
+
+
+def _is_tautology_call(node: ast.Call, name: str) -> bool:
+    if name == "assertTrue" and len(node.args) == 1:
+        return isinstance(node.args[0], ast.Constant) and node.args[0].value is True
+    if name in ("assertEqual", "assertIs") and len(node.args) >= 2:
+        return _same_trivial_operand(node.args[0], node.args[1])
+    return False
 
 
 def _count_asserts(fn: ast.AST) -> int:
     count = 0
     for node in ast.walk(fn):
         if isinstance(node, ast.Assert):
-            count += 1
+            count += int(not _is_tautology(node.test))
         elif isinstance(node, ast.Call):
             name = _call_name(node)
-            count += int(bool(name) and (name in _VERIFY_EXACT or name.lower().startswith(_VERIFY_PREFIXES)))
+            if name and (name in _VERIFY_EXACT or name.lower().startswith(_VERIFY_PREFIXES)):
+                count += int(not _is_tautology_call(node, name))
     return count
 
 
+def _decorator_has_skip_mark(dec: ast.AST) -> bool:
+    if _call_name(dec).lower() in _SKIP_DECORATORS:
+        return True
+    for node in ast.walk(dec):
+        if isinstance(node, ast.keyword) and node.arg == "marks":
+            if any(_call_name(sub).lower() in _SKIP_DECORATORS for sub in ast.walk(node.value)):
+                return True
+    return False
+
+
 def _has_skip_decorator(node: ast.AST) -> bool:
-    return any(_call_name(d).lower() in _SKIP_DECORATORS for d in getattr(node, "decorator_list", []))
+    return any(_decorator_has_skip_mark(d) for d in getattr(node, "decorator_list", []))
 
 
-def _module_skipped(tree: ast.Module) -> bool:
-    for node in tree.body:
+def _body_has_pytestmark_skip(body: list[ast.stmt]) -> bool:
+    for node in body:
         if isinstance(node, ast.Assign) and any(_call_name(t) == "pytestmark" for t in node.targets):
             if any(_call_name(n).lower() in _SKIP_DECORATORS for n in ast.walk(node.value)):
                 return True
@@ -116,17 +171,32 @@ def _py_tests(source: str) -> dict[str, dict[str, Any]]:
         tree = ast.parse(source)
     except SyntaxError:
         return {}
+    pytest_aliases, direct = _collect_skip_aliases(tree)
     out: dict[str, dict[str, Any]] = {}
-    scopes: list[tuple[str, list[ast.stmt], bool]] = [("", tree.body, _module_skipped(tree))]
+    scopes: list[tuple[str, list[ast.stmt], bool]] = [("", tree.body, _body_has_pytestmark_skip(tree.body))]
     while scopes:
         prefix, body, inherited = scopes.pop()
         for node in body:
             if isinstance(node, ast.ClassDef):
-                scopes.append((f"{prefix}{node.name}.", node.body, inherited or _has_skip_decorator(node)))
+                cls_skip = inherited or _has_skip_decorator(node) or _body_has_pytestmark_skip(node.body)
+                scopes.append((f"{prefix}{node.name}.", node.body, cls_skip))
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
-                skipped = inherited or _has_skip_decorator(node) or any(_is_imperative_skip(n) for n in ast.walk(node))
+                skipped = (
+                    inherited
+                    or _has_skip_decorator(node)
+                    or any(_is_imperative_skip(n, pytest_aliases, direct) for n in ast.walk(node))
+                )
                 out[prefix + node.name] = {"line": node.lineno, "asserts": _count_asserts(node), "skipped": skipped}
     return out
+
+
+def _strip_c_comments(source: str) -> str:
+    """Replace `//` and `/* ... */` comments with spaces while preserving strings and line numbers."""
+    def _repl(match: re.Match[str]) -> str:
+        text = match.group(0)
+        return re.sub(r"[^\n]", " ", text) if text.startswith(("//", "/*")) else text
+
+    return _C_COMMENT_OR_STR_RE.sub(_repl, source)
 
 
 def _regex_tests(source: str, lang: str) -> dict[str, dict[str, Any]]:
@@ -134,7 +204,7 @@ def _regex_tests(source: str, lang: str) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     if lang == "js":
         for m in _JS_CASE_RE.finditer(source):
-            skipped = bool(m.group(1)) or m.group(3) in ("skip", "todo")
+            skipped = bool(m.group(1)) or m.group(3) in ("skip", "todo", "only")
             out[m.group(5)] = {"line": source.count("\n", 0, m.start()) + 1, "skipped": skipped}
         return out
     for m in _CASE_RE[lang].finditer(source):
@@ -146,11 +216,12 @@ def _parse(source: str, lang: str) -> dict[str, Any]:
     if lang == "py":
         tests = _py_tests(source)
         return {"lang": lang, "tests": tests, "asserts": sum(t["asserts"] for t in tests.values()), "skip_marks": 0}
+    cleaned = _strip_c_comments(source)
     return {
         "lang": lang,
-        "tests": _regex_tests(source, lang),
-        "asserts": len(_ASSERT_RE[lang].findall(source)),
-        "skip_marks": len(_SKIP_MARK_RE[lang].findall(source)),
+        "tests": _regex_tests(cleaned, lang),
+        "asserts": len(_ASSERT_RE[lang].findall(cleaned)),
+        "skip_marks": len(_SKIP_MARK_RE[lang].findall(cleaned)),
     }
 
 
@@ -204,24 +275,64 @@ def _finding(rule: str, severity: str, rel: str, line: int, test: str, message: 
     }
 
 
-def _compare_file(rel: str, old: dict[str, Any], new: dict[str, Any], moved: set[str], base: str) -> list[dict[str, Any]]:
+def _check_missing_test(
+    rel: str, name: str, info: dict[str, Any], moved: dict[str, list[dict[str, Any]]], base: str,
+) -> dict[str, Any] | None:
+    cands = moved.get(name.rsplit(".", 1)[-1]) or []
+    if "asserts" not in info:
+        return None if cands else _finding("test-deleted", "high", rel, info["line"], name, f"Test `{name}` was deleted since {base}.", base)
+    valid = [c for c in cands if info["asserts"] == 0 or c.get("asserts", 0) > 0]
+    if not valid:
+        return _finding("test-deleted", "high", rel, info["line"], name, f"Test `{name}` was deleted since {base}.", base)
+    best = max(c.get("asserts", 0) for c in valid)
+    if best < info["asserts"]:
+        return _finding("assertions-removed", "medium", rel, info["line"], name, f"Moved test `{name}` lost assertions ({info['asserts']} -> {best}).", base)
+    return None
+
+
+def _compare_file(
+    rel: str, old: dict[str, Any], new: dict[str, Any],
+    moved: dict[str, list[dict[str, Any]]], deleted_shorts: set[str], base: str,
+) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for name, info in old["tests"].items():
         cur = new["tests"].get(name)
         if cur is None:
-            if name.rsplit(".", 1)[-1] not in moved:
-                out.append(_finding("test-deleted", "high", rel, info["line"], name, f"Test `{name}` was deleted since {base}.", base))
+            finding = _check_missing_test(rel, name, info, moved, base)
+            if finding is not None:
+                out.append(finding)
         elif cur["skipped"] and not info["skipped"]:
             out.append(_finding("test-newly-skipped", "high", rel, cur["line"], name, f"Test `{name}` is newly skipped/xfailed.", base))
         elif "asserts" in info and cur["asserts"] < info["asserts"]:
-            out.append(_finding("assertions-removed", "medium", rel, cur["line"], name,
-                                f"Test `{name}` lost assertions ({info['asserts']} -> {cur['asserts']}).", base))
+            out.append(_finding("assertions-removed", "medium", rel, cur["line"], name, f"Test `{name}` lost assertions ({info['asserts']} -> {cur['asserts']}).", base))
+    for name, cur in new["tests"].items():
+        if name not in old["tests"] and cur.get("skipped") and name.rsplit(".", 1)[-1] not in deleted_shorts:
+            out.append(_finding("test-newly-skipped", "high", rel, cur["line"], name, f"Newly added test `{name}` is skipped/xfailed.", base))
     has_skip = any(f["rule_id"].endswith("test-newly-skipped") for f in out)
     if new["skip_marks"] > old["skip_marks"] and not has_skip:
-        out.append(_finding("test-newly-skipped", "high", rel, 1, "", f"New skip/ignore markers ({old['skip_marks']} -> {new['skip_marks']}).", base))
+        out.append(_finding("test-newly-skipped", "high", rel, 1, "", f"New skip/ignore/focus markers ({old['skip_marks']} -> {new['skip_marks']}).", base))
     if old["lang"] != "py" and new["asserts"] < old["asserts"]:
         out.append(_finding("assertions-removed", "medium", rel, 1, "", f"Net assertions removed ({old['asserts']} -> {new['asserts']}).", base))
     return out
+
+
+def _index_moves(parsed: list[tuple[Any, ...]]) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
+    moved: dict[str, list[dict[str, Any]]] = {}
+    deleted_shorts: set[str] = set()
+    for *_, old_p, new_p in parsed:
+        for n in set(new_p["tests"]) - set(old_p["tests"]):
+            info = new_p["tests"][n]
+            if not info.get("skipped"):
+                moved.setdefault(n.rsplit(".", 1)[-1], []).append(info)
+        for n in set(old_p["tests"]) - set(new_p["tests"]):
+            deleted_shorts.add(n.rsplit(".", 1)[-1])
+    return moved, deleted_shorts
+
+
+def _is_valid_moved_test(info: dict[str, Any], cands: list[dict[str, Any]]) -> bool:
+    if not cands:
+        return False
+    return True if "asserts" not in info else any(info["asserts"] == 0 or c.get("asserts", 0) > 0 for c in cands)
 
 
 def analyze_test_tampering(root: Path | str, *, base: str = "HEAD", head: str | None = None) -> dict[str, Any]:
@@ -238,22 +349,21 @@ def analyze_test_tampering(root: Path | str, *, base: str = "HEAD", head: str | 
         old_p = _parse(_read(git_root, base, old_rel), old_lang) if old_lang else _empty_parsed(fallback_lang)
         new_p = _parse(_read(git_root, head, new_rel), new_lang) if new_lang else _empty_parsed(fallback_lang)
         parsed.append((status, old_rel, new_rel, old_lang, new_lang, old_p, new_p))
-    moved = {
-        n.rsplit(".", 1)[-1]
-        for *_, old_p, new_p in parsed
-        for n in set(new_p["tests"]) - set(old_p["tests"])
-        if not new_p["tests"][n].get("skipped")
-    }
+    moved, deleted_shorts = _index_moves(parsed)
     findings: list[dict[str, Any]] = []
     for status, old_rel, new_rel, old_lang, new_lang, old_p, new_p in parsed:
         if old_lang and (status == "D" or not new_lang):
-            lost = [n for n in old_p["tests"] if n.rsplit(".", 1)[-1] not in moved]
+            lost = [n for n, info in old_p["tests"].items() if not _is_valid_moved_test(info, moved.get(n.rsplit(".", 1)[-1]) or [])]
             if lost:
-                findings.append(_finding("test-file-deleted", "high", str(old_rel), 1, ", ".join(lost[:20]),
-                                         f"Test file deleted with {len(lost)} test(s) since {base}.", base))
+                findings.append(_finding("test-file-deleted", "high", str(old_rel), 1, ", ".join(lost[:20]), f"Test file deleted with {len(lost)} test(s) since {base}.", base))
                 findings[-1]["deleted_tests"] = len(lost)
-        elif old_lang and new_lang:
-            findings.extend(_compare_file(str(new_rel), old_p, new_p, moved, base))
+            for n, info in old_p["tests"].items():
+                if n not in lost and "asserts" in info:
+                    finding = _check_missing_test(str(old_rel), n, info, moved, base)
+                    if finding is not None:
+                        findings.append(finding)
+        elif new_lang:
+            findings.extend(_compare_file(str(new_rel), old_p, new_p, moved, deleted_shorts, base))
     return _summarize(base, head, len(parsed), findings)
 
 

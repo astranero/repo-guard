@@ -178,6 +178,55 @@ class TestPythonTampering(_RepoCase):
         self.assertEqual(self.rules(rep), {"assertions-removed": "medium"})
         self.assertEqual(rep["findings"][0]["file"], "tests/test_arith.py")
 
+    def test_expected_failure_aliased_pytest_and_parametrize_skip_are_high(self) -> None:
+        self.write(
+            "tests/test_math.py",
+            "import unittest\nimport pytest as pt\nfrom pytest import skip\n\n\n"
+            "@pt.mark.parametrize('x', [pt.param(1, marks=pt.mark.skip)])\n"
+            "def test_add(x):\n    assert x + 1 == 2\n    assert x + 2 == 3\n\n\n"
+            "def test_sub():\n    skip('later')\n    assert 3 - 1 == 2\n\n\n"
+            "class TestMul:\n    @unittest.expectedFailure\n    def test_mul(self):\n        assert 2 * 3 == 6\n",
+        )
+        rep = self.analyze()
+        self.assertFalse(rep["passed"])
+        skipped = {f["test"] for f in rep["findings"] if f["rule_id"].endswith("test-newly-skipped")}
+        self.assertEqual(skipped, {"test_add", "test_sub", "TestMul.test_mul"})
+
+    def test_class_pytestmark_and_new_skipped_test_are_high(self) -> None:
+        text = _BASE_PY.replace("class TestMul:\n", "class TestMul:\n    pytestmark = pytest.mark.skip('no')\n")
+        text += "\n@pytest.mark.skip\ndef test_brand_new_skipped():\n    assert 1 + 2 == 3\n"
+        self.write("tests/test_math.py", text)
+        rep = self.analyze()
+        self.assertFalse(rep["passed"])
+        skipped = {f["test"] for f in rep["findings"] if f["rule_id"].endswith("test-newly-skipped")}
+        self.assertEqual(skipped, {"TestMul.test_mul", "test_brand_new_skipped"})
+
+    def test_move_test_stripping_or_weakening_assertions_is_caught(self) -> None:
+        # Hollow moved stub (0 assertions) -> HIGH test-deleted
+        self.write("tests/test_math.py", _BASE_PY.replace("def test_sub():\n    assert 3 - 1 == 2\n", ""))
+        self.write("tests/test_sub.py", "def test_sub():\n    pass\n")
+        rep_hollow = self.analyze()
+        self.assertFalse(rep_hollow["passed"])
+        self.assertIn("test-deleted", self.rules(rep_hollow))
+
+        # Moved with fewer assertions (2 -> 1) -> MEDIUM assertions-removed
+        (self.root / "tests" / "test_sub.py").unlink()
+        self.write(
+            "tests/test_math.py",
+            _BASE_PY.replace("def test_add():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n", ""),
+        )
+        self.write("tests/test_add.py", "def test_add():\n    assert 1 + 1 == 2\n")
+        rep_weak = self.analyze()
+        self.assertTrue(rep_weak["passed"])
+        self.assertEqual(self.rules(rep_weak), {"assertions-removed": "medium"})
+
+    def test_replacing_real_assertions_with_tautologies_flags_assertions_removed(self) -> None:
+        text = _BASE_PY.replace("    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n", "    assert True\n    assert 1 == 1\n")
+        self.write("tests/test_math.py", text)
+        rep = self.analyze()
+        self.assertEqual(self.rules(rep), {"assertions-removed": "medium"})
+        self.assertIn("2 -> 0", rep["findings"][0]["message"])
+
 
 class TestJsTampering(_RepoCase):
     def test_js_skip_and_deletion(self) -> None:
@@ -187,6 +236,18 @@ class TestJsTampering(_RepoCase):
         rules = self.rules(self.analyze())
         self.assertEqual(rules.get("test-newly-skipped"), "high")
         self.assertEqual(rules.get("test-deleted"), "high")
+
+    def test_js_only_focus_marker_is_high_and_comments_are_ignored(self) -> None:
+        self.write("tests/math.test.js", _BASE_JS.replace("it('adds'", "it.only('adds'"))
+        rep_only = self.analyze()
+        self.assertFalse(rep_only["passed"])
+        self.assertIn("test-newly-skipped", self.rules(rep_only))
+
+        # Commented-out skip marker should not false-positive
+        self.write("tests/math.test.js", "// it.skip('old', () => {})\n" + _BASE_JS)
+        rep_comment = self.analyze()
+        self.assertTrue(rep_comment["passed"])
+        self.assertEqual(rep_comment["findings"], [])
 
     def test_go_and_rust_tampering(self) -> None:
         self.write("tests/math_test.go", "package m\nfunc TestAdd(t *testing.T) { t.Errorf(\"x\") }\nfunc TestSub(t *testing.T) { t.Errorf(\"y\") }\n")
