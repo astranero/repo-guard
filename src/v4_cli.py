@@ -360,25 +360,37 @@ def _cli_contract_path(raw: str | None, root: Path) -> str | None:
 
 
 def _cmd_contracts(argv: list[str]) -> int:
-    """Run cross-repo contract impact checks (OpenAPI, Protobuf, SCIP, LINT.IfChange)."""
+    """Run cross-repo contract impact checks (catalog, OpenAPI, Protobuf, SCIP, LINT.IfChange)."""
     import mcp_ext_tools
 
     p = argparse.ArgumentParser(prog="repo-guard contracts")
     p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--catalog", action="store_true", help="Discover Backstage catalog-info.yaml contracts")
+    p.add_argument("--base", default=None, help="Git base ref to diff catalog contracts against")
+    p.add_argument("--head", default=None, help="Optional git head ref (default: working tree)")
+    p.add_argument("--allow-degraded", action="store_true", help="Downgrade missing oasdiff/buf from HIGH to MEDIUM")
     p.add_argument("--changed", action="append", default=[])
     for name in _CONTRACT_SPEC_ARGS:
         p.add_argument("--" + name.replace("_", "-"), dest=name, default=None)
     p.add_argument("--json", dest="as_json", action="store_true")
     args = p.parse_args(argv)
     root = Path(args.path).expanduser().resolve()
-    payload: dict[str, Any] = {"path": str(root), "changed_files": args.changed}
+    payload: dict[str, Any] = {
+        "path": str(root), "changed_files": args.changed, "catalog": args.catalog,
+        "base": args.base, "head": args.head, "allow_degraded": args.allow_degraded,
+    }
     try:
         payload.update({name: _cli_contract_path(getattr(args, name), root) for name in _CONTRACT_SPEC_ARGS})
         rep = mcp_ext_tools.EXT_MCP_HANDLERS["rg_contract_impact"](payload, root)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"repo-guard contracts: error: {exc}", file=sys.stderr)
         return 2
-    _emit_json_or_summary(rep, args.as_json, f"Contracts: {'PASS' if rep.get('passed') else 'BREAKING CHANGES DETECTED'}")
+    cat = rep.get("catalog")
+    headline = f"Contracts: {'PASS' if rep.get('passed') else 'BREAKING CHANGES DETECTED'}"
+    if isinstance(cat, dict):
+        s = cat["summary"]
+        headline += f" (catalog: {s['apis_checked']}/{s['apis']} APIs, {s['breaking_apis']} breaking, degraded={cat['degraded']})"
+    _emit_json_or_summary(rep, args.as_json, headline)
     return 0 if rep.get("passed") else 1
 
 

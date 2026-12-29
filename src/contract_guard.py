@@ -78,36 +78,114 @@ def load_openapi_spec(path: Path) -> dict[str, Any]:
     return _json_safe(loaded) if isinstance(loaded, dict) else {}
 
 
-def _req_params(op: dict[str, Any]) -> set[tuple[str, str]]:
+def _pointer_lookup(doc: Any, pointer: str) -> Any:
+    """Resolve an RFC 6901 JSON Pointer (`a/b/c`) inside `doc`, returning `{}` if absent."""
+    cur = doc
+    for raw in pointer.lstrip("/").split("/"):
+        if raw:
+            key = raw.replace("~1", "/").replace("~0", "~")
+            if not isinstance(cur, dict) or key not in cur:
+                return {}
+            cur = cur[key]
+    return cur
+
+
+def _load_external_ref(file_part: str, frag: str, base_dir: Path | None) -> tuple[Any, dict[str, Any], Path | None]:
+    if base_dir is None:
+        return {}, {}, None
+    resolved = base_dir.resolve()
+    anchor = resolved.parent if resolved.name in ("contracts", "openapi", "specs", "api") else resolved
+    cand = (base_dir / file_part).resolve()
+    if not cand.is_relative_to(anchor) or not cand.is_file():
+        return {}, {}, base_dir
+    try:
+        ext_doc = load_openapi_spec(cand)
+    except (OSError, ValueError):
+        return {}, {}, base_dir
+    return (_pointer_lookup(ext_doc, frag) if frag else ext_doc), ext_doc, cand.parent
+
+
+def _resolve_ref(
+    node: Any, ctx: tuple[dict[str, Any], Path | None], seen: frozenset[str] = frozenset(),
+) -> tuple[Any, tuple[dict[str, Any], Path | None]]:
+    """Resolve local `#/...` and safe relative external `$ref` objects with cycle protection."""
+    if not isinstance(node, dict) or "$ref" not in node or len(seen) >= 12:
+        return node, ctx
+    ref = str(node.get("$ref") or "").strip()
+    if not ref or ref in seen or ref.startswith(("http://", "https://")):
+        return {}, ctx
+    file_part, _, frag = ref.partition("#")
+    if not file_part:
+        return _resolve_ref(_pointer_lookup(ctx[0], frag), ctx, seen | {ref})
+    target, ext_doc, ext_dir = _load_external_ref(file_part, frag, ctx[1])
+    return _resolve_ref(target, (ext_doc, ext_dir), seen | {ref})
+
+
+def _schema_fields(
+    schema: Any, ctx: tuple[dict[str, Any], Path | None], seen: frozenset[str] = frozenset(),
+) -> tuple[set[str], set[str]]:
+    """Return `(property_names, required_property_names)` after `$ref` and `allOf` resolution."""
+    resolved, rctx = _resolve_ref(schema, ctx, seen)
+    if not isinstance(resolved, dict):
+        return set(), set()
+    props = {str(k) for k in resolved["properties"]} if isinstance(resolved.get("properties"), dict) else set()
+    req = {str(k) for k in resolved["required"] if k} if isinstance(resolved.get("required"), list) else set()
+    for idx, sub in enumerate(resolved.get("allOf") or ()) if len(seen) < 12 and isinstance(resolved.get("allOf"), list) else ():
+        sp, sr = _schema_fields(sub, rctx, seen | {f"allOf:{idx}"})
+        props.update(sp)
+        req.update(sr)
+    return props, req
+
+
+def _req_params(op: dict[str, Any], ctx: tuple[dict[str, Any], Path | None], path_params: list[Any]) -> set[tuple[str, str]]:
     out: set[tuple[str, str]] = set()
-    for p in op.get("parameters") or []:
+    for raw_p in [*path_params, *(op.get("parameters") or [])]:
+        p, _ = _resolve_ref(raw_p, ctx)
         if isinstance(p, dict) and p.get("required") and p.get("name"):
             out.add((str(p.get("in") or "query"), str(p["name"])))
     return out
 
 
-def _resp_props(op: dict[str, Any]) -> set[str]:
+def _resp_props(op: dict[str, Any], ctx: tuple[dict[str, Any], Path | None]) -> set[str]:
     props: set[str] = set()
-    for resp in (op.get("responses") or {}).values():
-        if not isinstance(resp, dict):
-            continue
-        for media in (resp.get("content") or {}).values():
-            if not isinstance(media, dict):
-                continue
-            schema = media.get("schema") or {}
-            if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
-                props.update(str(k) for k in schema["properties"].keys())
+    for raw_resp in (op.get("responses") or {}).values():
+        resp, rctx = _resolve_ref(raw_resp, ctx)
+        if isinstance(resp, dict):
+            for media in (resp.get("content") or {}).values():
+                if isinstance(media, dict) and media.get("schema"):
+                    props.update(_schema_fields(media["schema"], rctx)[0])
     return props
 
 
-def _diff_openapi_operation(
-    path_key: str, method: str, old_op: dict[str, Any], new_op: dict[str, Any],
+def _req_body_info(op: dict[str, Any], ctx: tuple[dict[str, Any], Path | None]) -> tuple[bool, dict[str, set[str]]]:
+    rb, rctx = _resolve_ref(op.get("requestBody"), ctx)
+    if not isinstance(rb, dict):
+        return False, {}
+    return bool(rb.get("required")), {
+        str(mt): _schema_fields(m.get("schema"), rctx)[1] for mt, m in (rb.get("content") or {}).items() if isinstance(m, dict)
+    }
+
+
+def _diff_request_body(
+    path_key: str, method: str, old_rb: tuple[bool, dict[str, set[str]]], new_rb: tuple[bool, dict[str, set[str]]],
 ) -> list[dict[str, Any]]:
-    breaks: list[dict[str, Any]] = []
-    for loc, pname in sorted(_req_params(new_op) - _req_params(old_op)):
-        breaks.append({"kind": "added_required_param", "path": path_key, "method": method, "detail": f"Added required {loc} parameter `{pname}`."})
-    for field_name in sorted(_resp_props(old_op) - _resp_props(new_op)):
-        breaks.append({"kind": "removed_response_field", "path": path_key, "method": method, "detail": f"Removed response property `{field_name}`."})
+    breaks = [{"kind": "request_body_became_required", "path": path_key, "method": method, "detail": "Request body became required."}] if (not old_rb[0] and new_rb[0]) else []
+    breaks.extend({"kind": "removed_request_media_type", "path": path_key, "method": method, "detail": f"Removed request body media type `{mt}`."} for mt in sorted(set(old_rb[1]) - set(new_rb[1])))
+    for mt in sorted(set(old_rb[1]) & set(new_rb[1])):
+        breaks.extend({"kind": "added_required_request_field", "path": path_key, "method": method, "detail": f"Added required request body field `{fld}` ({mt})."} for fld in sorted(new_rb[1][mt] - old_rb[1][mt]))
+    return breaks
+
+
+def _diff_openapi_operation(
+    path_key: str, method: str,
+    old_bundle: tuple[dict[str, Any], tuple[dict[str, Any], Path | None], list[Any]],
+    new_bundle: tuple[dict[str, Any], tuple[dict[str, Any], Path | None], list[Any]],
+) -> list[dict[str, Any]]:
+    old_op, old_ctx, old_pp = old_bundle
+    new_op, new_ctx, new_pp = new_bundle
+    breaks = [{"kind": "added_required_param", "path": path_key, "method": method, "detail": f"Added required {loc} parameter `{pname}`."} for loc, pname in sorted(_req_params(new_op, new_ctx, new_pp) - _req_params(old_op, old_ctx, old_pp))]
+    breaks.extend({"kind": "removed_response_field", "path": path_key, "method": method, "detail": f"Removed response property `{f}`."} for f in sorted(_resp_props(old_op, old_ctx) - _resp_props(new_op, new_ctx)))
+    breaks.extend(_diff_request_body(path_key, method, _req_body_info(old_op, old_ctx), _req_body_info(new_op, new_ctx)))
     return breaks
 
 
@@ -125,12 +203,18 @@ def _check_sunset_expiry(new_paths: dict[str, Any], today_iso: str) -> list[dict
     return expired
 
 
-def _diff_openapi_path(path_key: str, old_item: Any, new_item: Any) -> list[dict[str, Any]]:
-    if not isinstance(old_item, dict):
+def _diff_openapi_path(
+    path_key: str, old_item: Any, new_item: Any,
+    old_ctx: tuple[dict[str, Any], Path | None], new_ctx: tuple[dict[str, Any], Path | None],
+) -> list[dict[str, Any]]:
+    old_map, old_rctx = _resolve_ref(old_item, old_ctx)
+    new_raw, new_rctx = _resolve_ref(new_item, new_ctx)
+    if not isinstance(old_map, dict):
         return []
-    new_map = new_item if isinstance(new_item, dict) else {}
+    new_map = new_raw if isinstance(new_raw, dict) else {}
+    old_pp, new_pp = list(old_map.get("parameters") or []), list(new_map.get("parameters") or [])
     breaks: list[dict[str, Any]] = []
-    for method, old_op in old_item.items():
+    for method, old_op in old_map.items():
         m_low = method.lower()
         if m_low not in _HTTP_METHODS or not isinstance(old_op, dict):
             continue
@@ -138,7 +222,7 @@ def _diff_openapi_path(path_key: str, old_item: Any, new_item: Any) -> list[dict
         if not isinstance(new_op, dict):
             breaks.append({"kind": "removed_method", "path": path_key, "method": m_low, "detail": f"Removed `{m_low.upper()} {path_key}`."})
         else:
-            breaks.extend(_diff_openapi_operation(path_key, m_low, old_op, new_op))
+            breaks.extend(_diff_openapi_operation(path_key, m_low, (old_op, old_rctx, old_pp), (new_op, new_rctx, new_pp)))
     return breaks
 
 
@@ -151,6 +235,10 @@ _OASDIFF_CANONICAL_KIND = {
     "request-parameter-became-required": "added_required_param",
     "new-required-request-header-property": "added_required_param",
     "new-required-request-parameter": "added_required_param",
+    "request-body-became-required": "request_body_became_required",
+    "request-property-became-required": "added_required_request_field",
+    "new-required-request-property": "added_required_request_field",
+    "request-media-type-removed": "removed_request_media_type",
     "response-property-removed": "removed_response_field",
     "response-required-property-removed": "removed_response_field",
 }
@@ -176,30 +264,34 @@ def _parse_oasdiff_items(stdout: str) -> list[dict[str, Any]]:
     ]
 
 
-def _run_oasdiff_breaking(
-    old_spec: dict[str, Any],
-    new_spec: dict[str, Any],
-    policy: bridge_registry.BridgePolicy | None = None,
-) -> bridge_registry.BridgeResult:
-    """Invoke optional `oasdiff breaking` via `bridge_registry` and return a typed `BridgeResult`."""
-    eff_policy = policy if policy is not None else bridge_registry.BridgePolicy()
-    if not bridge_registry.should_run_bridge(eff_policy, "oasdiff"):
-        return bridge_registry.BridgeResult(tool="oasdiff", domain="contracts", available=bool(shutil.which("oasdiff")), mode="skipped")
-    timeout = bridge_registry.bridge_timeout(eff_policy, "oasdiff", fallback=15)
+def _exec_oasdiff(
+    old_spec: dict[str, Any], new_spec: dict[str, Any], timeout: int,
+    old_path: Path | None, new_path: Path | None,
+) -> bridge_registry.CliRunOutcome:
+    if old_path and new_path and old_path.is_file() and new_path.is_file():
+        return bridge_registry.run_cli_tool("oasdiff", ["breaking", str(old_path), str(new_path), "--format", "json"], timeout=timeout)
     with tempfile.TemporaryDirectory(prefix="rg-oasdiff-") as tmp:
         old_p, new_p = Path(tmp) / "old.json", Path(tmp) / "new.json"
         old_p.write_text(json.dumps(old_spec), encoding="utf-8")
         new_p.write_text(json.dumps(new_spec), encoding="utf-8")
-        run = bridge_registry.run_cli_tool("oasdiff", ["breaking", str(old_p), str(new_p), "--format", "json"], timeout=timeout)
+        return bridge_registry.run_cli_tool("oasdiff", ["breaking", str(old_p), str(new_p), "--format", "json"], timeout=timeout)
+
+
+def _run_oasdiff_breaking(
+    old_spec: dict[str, Any], new_spec: dict[str, Any], policy: bridge_registry.BridgePolicy | None = None,
+    *, old_path: Path | None = None, new_path: Path | None = None,
+) -> bridge_registry.BridgeResult:
+    """Invoke optional `oasdiff breaking` on real paths (or temp JSON) via `bridge_registry`."""
+    eff_policy = policy if policy is not None else bridge_registry.BridgePolicy()
+    if not bridge_registry.should_run_bridge(eff_policy, "oasdiff"):
+        return bridge_registry.BridgeResult(tool="oasdiff", domain="contracts", available=bool(shutil.which("oasdiff")), mode="skipped")
+    run = _exec_oasdiff(old_spec, new_spec, bridge_registry.bridge_timeout(eff_policy, "oasdiff", fallback=15), old_path, new_path)
     if not run.available or run.error:
-        return bridge_registry.BridgeResult(
-            tool="oasdiff", domain="contracts", available=run.available, mode="fallback",
-            elapsed_ms=run.elapsed_ms, error=run.error,
-        )
-    return bridge_registry.BridgeResult(
-        tool="oasdiff", domain="contracts", available=True, used=True, mode="oss",
-        findings=_parse_oasdiff_items(run.stdout), elapsed_ms=run.elapsed_ms,
-    )
+        return bridge_registry.BridgeResult(tool="oasdiff", domain="contracts", available=run.available, mode="fallback", elapsed_ms=run.elapsed_ms, error=run.error)
+    if run.returncode != 0 and not (run.stdout or "").strip().startswith("["):
+        err = (run.stderr or f"oasdiff exited with code {run.returncode}").strip()[:300]
+        return bridge_registry.BridgeResult(tool="oasdiff", domain="contracts", available=True, used=False, mode="fallback", elapsed_ms=run.elapsed_ms, error=err)
+    return bridge_registry.BridgeResult(tool="oasdiff", domain="contracts", available=True, used=True, mode="oss", findings=_parse_oasdiff_items(run.stdout), elapsed_ms=run.elapsed_ms)
 
 
 def _merge_openapi_breaks(
@@ -226,31 +318,28 @@ def _merge_openapi_breaks(
 
 
 def diff_openapi_specs(
-    old_spec: dict[str, Any],
-    new_spec: dict[str, Any],
-    *,
-    now_iso: str = "",
-    bridge_policy: bridge_registry.BridgePolicy | None = None,
+    old_spec: dict[str, Any], new_spec: dict[str, Any], *,
+    now_iso: str = "", bridge_policy: bridge_registry.BridgePolicy | None = None,
+    old_path: Path | None = None, new_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compare two OpenAPI 3.x specs for breaking changes and expired `x-sunset` endpoints."""
     today = now_iso or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     old_paths = old_spec.get("paths") if isinstance(old_spec.get("paths"), dict) else {}
     new_paths = new_spec.get("paths") if isinstance(new_spec.get("paths"), dict) else {}
+    old_ctx = (old_spec, old_path.parent if old_path else None)
+    new_ctx = (new_spec, new_path.parent if new_path else None)
     builtin_breaks: list[dict[str, Any]] = []
     for path_key, old_item in old_paths.items():
         if path_key not in new_paths:
             builtin_breaks.append({"kind": "removed_path", "path": path_key, "method": "*", "detail": f"Removed endpoint `{path_key}`."})
         else:
-            builtin_breaks.extend(_diff_openapi_path(path_key, old_item, new_paths.get(path_key)))
-    oas_res = _run_oasdiff_breaking(old_spec, new_spec, policy=bridge_policy)
+            builtin_breaks.extend(_diff_openapi_path(path_key, old_item, new_paths.get(path_key), old_ctx, new_ctx))
+    oas_res = _run_oasdiff_breaking(old_spec, new_spec, policy=bridge_policy, old_path=old_path, new_path=new_path)
     breaks = _merge_openapi_breaks(oas_res.findings, builtin_breaks)
     return {
-        "passed": len(breaks) == 0,
-        "oasdiff_available": oas_res.available,
-        "oasdiff_used": oas_res.used,
-        "engine": "oasdiff" if oas_res.used else "builtin",
-        "breaking_changes": breaks,
-        "expired_sunsets": _check_sunset_expiry(new_paths, today),
+        "passed": len(breaks) == 0, "oasdiff_available": oas_res.available, "oasdiff_used": oas_res.used,
+        "engine": "oasdiff" if oas_res.used else "builtin", "degraded": not oas_res.used, "tool_error": oas_res.error,
+        "breaking_changes": breaks, "expired_sunsets": _check_sunset_expiry(new_paths, today),
     }
 
 
@@ -333,33 +422,38 @@ def _parse_buf_ndjson(stdout: str) -> tuple[list[dict[str, Any]], bool]:
     return out, had_compile_err
 
 
-def _run_buf_breaking(
-    old_text: str,
-    new_text: str,
-    policy: bridge_registry.BridgePolicy | None = None,
-) -> bridge_registry.BridgeResult:
-    """Invoke optional `buf breaking` via `bridge_registry` and return a typed `BridgeResult`."""
-    eff_policy = policy if policy is not None else bridge_registry.BridgePolicy()
-    if not bridge_registry.should_run_bridge(eff_policy, "buf"):
-        return bridge_registry.BridgeResult(tool="buf", domain="contracts", available=bool(shutil.which("buf")), mode="skipped")
-    timeout = bridge_registry.bridge_timeout(eff_policy, "buf", fallback=15)
+def _exec_buf(
+    old_text: str, new_text: str, timeout: int, old_path: Path | None, new_path: Path | None,
+) -> bridge_registry.CliRunOutcome:
+    if old_path and new_path and old_path.exists() and new_path.exists():
+        old_d = old_path if old_path.is_dir() else old_path.parent
+        new_d = new_path if new_path.is_dir() else new_path.parent
+        return bridge_registry.run_cli_tool("buf", ["breaking", str(new_d), "--against", str(old_d), "--error-format", "json"], timeout=timeout)
     with tempfile.TemporaryDirectory(prefix="rg-buf-") as tmp:
         old_d, new_d = Path(tmp) / "old", Path(tmp) / "new"
         old_d.mkdir()
         new_d.mkdir()
         (old_d / "schema.proto").write_text(old_text, encoding="utf-8")
         (new_d / "schema.proto").write_text(new_text, encoding="utf-8")
-        run = bridge_registry.run_cli_tool(
-            "buf", ["breaking", str(new_d), "--against", str(old_d), "--error-format", "json"], timeout=timeout,
-        )
+        return bridge_registry.run_cli_tool("buf", ["breaking", str(new_d), "--against", str(old_d), "--error-format", "json"], timeout=timeout)
+
+
+def _run_buf_breaking(
+    old_text: str, new_text: str, policy: bridge_registry.BridgePolicy | None = None,
+    *, old_path: Path | None = None, new_path: Path | None = None,
+) -> bridge_registry.BridgeResult:
+    """Invoke optional `buf breaking` on real proto dirs (or temp dir) via `bridge_registry`."""
+    eff_policy = policy if policy is not None else bridge_registry.BridgePolicy()
+    if not bridge_registry.should_run_bridge(eff_policy, "buf"):
+        return bridge_registry.BridgeResult(tool="buf", domain="contracts", available=bool(shutil.which("buf")), mode="skipped")
+    run = _exec_buf(old_text, new_text, bridge_registry.bridge_timeout(eff_policy, "buf", fallback=15), old_path, new_path)
     if not run.available or run.error:
         return bridge_registry.BridgeResult(tool="buf", domain="contracts", available=run.available, mode="fallback", elapsed_ms=run.elapsed_ms, error=run.error)
     out, had_compile_err = _parse_buf_ndjson(run.stdout)
-    if had_compile_err and not out:
-        return bridge_registry.BridgeResult(tool="buf", domain="contracts", available=True, used=False, mode="fallback", elapsed_ms=run.elapsed_ms)
-    return bridge_registry.BridgeResult(
-        tool="buf", domain="contracts", available=True, used=True, mode="oss", findings=out, elapsed_ms=run.elapsed_ms,
-    )
+    if (had_compile_err or run.returncode not in (0, 100)) and not out:
+        err = (run.stderr or f"buf exited with code {run.returncode}").strip()[:300]
+        return bridge_registry.BridgeResult(tool="buf", domain="contracts", available=True, used=False, mode="fallback", elapsed_ms=run.elapsed_ms, error=err)
+    return bridge_registry.BridgeResult(tool="buf", domain="contracts", available=True, used=True, mode="oss", findings=out, elapsed_ms=run.elapsed_ms)
 
 
 def _merge_proto_breaks(
@@ -387,6 +481,8 @@ def diff_proto_schemas(
     new_text: str,
     *,
     bridge_policy: bridge_registry.BridgePolicy | None = None,
+    old_path: Path | None = None,
+    new_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compare two Protobuf/gRPC `.proto` definitions for wire-breaking schema changes."""
     old_p, new_p = _parse_proto(old_text), _parse_proto(new_text)
@@ -399,13 +495,15 @@ def diff_proto_schemas(
             builtin_breaks.append({"kind": "removed_rpc", "symbol": rname, "detail": f"Removed RPC `{rname}`."})
         elif new_p["rpcs"][rname] != sig:
             builtin_breaks.append({"kind": "rpc_signature_changed", "symbol": rname, "detail": f"Changed RPC `{rname}` signature."})
-    buf_res = _run_buf_breaking(old_text, new_text, policy=bridge_policy)
+    buf_res = _run_buf_breaking(old_text, new_text, policy=bridge_policy, old_path=old_path, new_path=new_path)
     breaks = _merge_proto_breaks(buf_res.findings, builtin_breaks)
     return {
         "passed": len(breaks) == 0,
         "buf_available": buf_res.available,
         "buf_used": buf_res.used,
         "engine": "buf" if buf_res.used else "builtin",
+        "degraded": not buf_res.used,
+        "tool_error": buf_res.error,
         "breaking_changes": breaks,
     }
 
