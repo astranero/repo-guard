@@ -484,7 +484,10 @@ def _run_service_boundaries_stage(
     if not contract_catalog.has_catalog(tpath):
         return 0
     import service_boundaries
-    rep = service_boundaries.analyze_service_boundaries(tpath)
+    try:
+        rep = service_boundaries.analyze_service_boundaries(tpath)
+    except (OSError, ValueError):
+        return 0
     hits = list(rep.get("findings") or [])
     v4_findings.extend({**hit, "_from": "service_boundaries"} for hit in hits)
     ai_meta["service_boundaries"] = rep.get("summary", {})

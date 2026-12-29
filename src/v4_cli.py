@@ -389,7 +389,8 @@ def _cmd_contracts(argv: list[str]) -> int:
     headline = f"Contracts: {'PASS' if rep.get('passed') else 'BREAKING CHANGES DETECTED'}"
     if isinstance(cat, dict):
         s = cat["summary"]
-        headline += f" (catalog: {s['apis_checked']}/{s['apis']} APIs, {s['breaking_apis']} breaking, degraded={cat['degraded']})"
+        b_note = f", {s['boundary_findings']} boundary" if s.get("boundary_findings") else ""
+        headline += f" (catalog: {s['apis_checked']}/{s['apis']} APIs, {s['breaking_apis']} breaking{b_note}, degraded={cat['degraded']})"
     _emit_json_or_summary(rep, args.as_json, headline)
     return 0 if rep.get("passed") else 1
 

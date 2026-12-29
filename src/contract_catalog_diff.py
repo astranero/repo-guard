@@ -529,14 +529,21 @@ def _scope_dir(base_dir: Path, scope_rel: str) -> Path:
     return base_dir / scope_rel if scope_rel else base_dir
 
 
-def _load_head_catalog(
-    git_root: Path, scope_rel: str, head: str | None, h_dir: Path, discover_fn: Callable[[Path], dict[str, Any]],
-) -> tuple[dict[str, Any], Path]:
+def _head_service_dirs(head_cat: dict[str, Any], scope_rel: str, h_tracked: set[str]) -> list[str]:
+    dirs: list[str] = []
+    for c in head_cat["entities"]["components"]:
+        cat_rel = posixpath.join(scope_rel, c["catalog_file"]) if scope_rel else c["catalog_file"]
+        d = posixpath.dirname(cat_rel) or (posixpath.join(scope_rel, "services", c["name"]) if scope_rel else f"services/{c['name']}")
+        if d and any(p.startswith(d + "/") for p in h_tracked):
+            dirs.append(d)
+    return dirs
+
+
+def _load_head_catalog(git_root: Path, scope_rel: str, head: str | None, h_dir: Path, discover_fn: Callable[[Path], dict[str, Any]]) -> tuple[dict[str, Any], Path]:
     if head is None:
         return discover_fn(_scope_dir(git_root, scope_rel)), _scope_dir(git_root, scope_rel)
     head_cat, h_tracked, h_cache = _materialize_catalog_at_ref(git_root, scope_rel, head, h_dir, discover_fn)
-    svc_dirs = [d for c in head_cat["entities"]["components"] if (d := posixpath.dirname(posixpath.join(scope_rel, c["catalog_file"]) if scope_rel else c["catalog_file"])) and any(p.startswith(d + "/") for p in h_tracked)]
-    if svc_dirs:
+    if svc_dirs := _head_service_dirs(head_cat, scope_rel, h_tracked):
         _materialize_paths(git_root, head, svc_dirs, h_dir, h_cache)
     return head_cat, _scope_dir(h_dir, scope_rel)
 
