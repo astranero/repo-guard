@@ -11,12 +11,13 @@ and `REPO_GUARD_DTRACK_API_KEY`).
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
+
+import security_feeds
 
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -36,34 +37,41 @@ def _resolve_config(url: str = "", api_key: str = "") -> tuple[str, str, str]:
     return eff_url, eff_key, ""
 
 
+def _open_connection(parsed: urllib.parse.ParseResult, timeout: int) -> http.client.HTTPConnection:
+    """Open an `HTTPSConnection` (or localhost-only `HTTPConnection`), structurally blocking `file://`."""
+    host = parsed.hostname or ""
+    eff_timeout = max(1, timeout)
+    if parsed.scheme == "https":
+        return security_feeds.open_https_connection(host, parsed.port or 443, timeout=eff_timeout)
+    return http.client.HTTPConnection(host, parsed.port or 80, timeout=eff_timeout)
+
+
 def _put_json(endpoint: str, api_key: str, payload: dict[str, Any], timeout: int) -> dict[str, Any]:
     """Send an authenticated HTTP PUT JSON request to Dependency-Track."""
-    body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        endpoint,
-        data=body,
-        method="PUT",
-        headers={
-            "Content-Type": "application/json",
-            "X-Api-Key": api_key,
-            "User-Agent": "repo-guard/4.0",
-        },
-    )
+    parsed = urllib.parse.urlparse(endpoint)
+    path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    headers = {"Content-Type": "application/json", "X-Api-Key": api_key, "User-Agent": "repo-guard/4.0"}
+    conn: http.client.HTTPConnection | None = None
     try:
-        with urllib.request.urlopen(req, timeout=max(1, timeout)) as resp:  # noqa: S310
-            raw = resp.read(65536).decode("utf-8", errors="replace")
-            status_code = int(getattr(resp, "status", 200))
-    except urllib.error.HTTPError as exc:
-        return {"ok": False, "status_code": int(exc.code), "error": f"HTTP {exc.code}: {exc.reason}"}
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        conn = _open_connection(parsed, timeout)
+        conn.request("PUT", path, body=json.dumps(payload).encode("utf-8"), headers=headers)
+        resp = conn.getresponse()
+        status_code, reason = int(resp.status), str(resp.reason or "")
+        raw = resp.read(65536).decode("utf-8", errors="replace")
+    except (http.client.HTTPException, OSError, TimeoutError) as exc:
         return {"ok": False, "status_code": 0, "error": str(exc)}
+    finally:
+        if conn is not None:
+            conn.close()
 
+    if not (200 <= status_code < 300):
+        return {"ok": False, "status_code": status_code, "error": f"HTTP {status_code}: {reason}"}
     try:
-        parsed = json.loads(raw) if raw.strip() else {}
+        parsed_body = json.loads(raw) if raw.strip() else {}
     except ValueError:
-        parsed = {"raw": raw[:200]}
-    token = str(parsed.get("token") or "") if isinstance(parsed, dict) else ""
-    return {"ok": 200 <= status_code < 300, "status_code": status_code, "token": token, "response": parsed}
+        parsed_body = {"raw": raw[:200]}
+    token = str(parsed_body.get("token") or "") if isinstance(parsed_body, dict) else ""
+    return {"ok": True, "status_code": status_code, "token": token, "response": parsed_body}
 
 
 def push_sbom_to_dtrack(

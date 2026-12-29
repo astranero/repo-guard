@@ -154,15 +154,20 @@ def _read_https_response(resp: Any, url: str, max_bytes: int) -> dict[str, Any]:
     return {"status": 200, "redirect": "", "data": raw}
 
 
+def open_https_connection(host: str, port: int = 443, timeout: float = HTTP_TIMEOUT) -> http.client.HTTPSConnection:
+    """Open a verified TLS `HTTPSConnection` using Python's default CA bundle & hostname checks."""
+    return http.client.HTTPSConnection(  # nosemgrep: python.lang.security.audit.httpsconnection-detected.httpsconnection-detected
+        host, port, timeout=timeout, context=ssl.create_default_context()
+    )
+
+
 def _https_fetch_once(url: str, timeout: float, max_bytes: int) -> dict[str, Any]:
     """Execute one HTTPS GET request enforcing strict `https://` scheme and byte cap."""
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or not parsed.hostname:
         return {"status": 0, "redirect": "", "data": None}
     target = f"{parsed.path or '/'}?{parsed.query}" if parsed.query else (parsed.path or "/")
-    conn = http.client.HTTPSConnection(  # nosemgrep: python.lang.security.audit.httpsconnection-detected.httpsconnection-detected
-        parsed.hostname, parsed.port or 443, timeout=timeout, context=ssl.create_default_context()
-    )
+    conn = open_https_connection(parsed.hostname, parsed.port or 443, timeout=timeout)
     try:
         conn.request("GET", target, headers={"Accept": "application/json", "User-Agent": "repo-guard/4.0"})
         return _read_https_response(conn.getresponse(), url, max_bytes)

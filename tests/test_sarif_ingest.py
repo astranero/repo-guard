@@ -172,9 +172,13 @@ class TestSarifIngest(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 sarif_ingest.ingest_sarif_file(outside, root=ws)
 
-            # Sensitive host path always rejected even with enforce_workspace=False
+            # Sensitive host paths always rejected even with enforce_workspace=False (POSIX + Windows)
             with self.assertRaises(PermissionError):
                 sarif_ingest.ingest_sarif_file("/etc/passwd", root=ws, enforce_workspace=False)
+            with self.assertRaises(PermissionError):
+                sarif_ingest.ingest_sarif_file(Path(tmp) / ".ssh" / "id_rsa", root=ws, enforce_workspace=False)
+            import mcp_ext_tools
+            self.assertTrue(mcp_ext_tools.is_sensitive_host_path(Path("C:/etc/passwd")))
 
             # Max file size limit enforced
             with self.assertRaises(ValueError):

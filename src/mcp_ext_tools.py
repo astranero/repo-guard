@@ -23,6 +23,8 @@ def is_sensitive_host_path(resolved: Path) -> bool:
     if parts & _SENSITIVE_DIR_NAMES:
         return True
     posix = resolved.as_posix()
+    if len(posix) >= 2 and posix[1] == ":":
+        posix = posix[2:]
     normalized = posix.removeprefix("/private") if posix.startswith("/private/etc/") else posix
     return (
         normalized.startswith(("/etc/shadow", "/etc/master.passwd", "/etc/passwd", "/Library/Keychains"))
@@ -105,6 +107,7 @@ def _safe_contract_file(root: Path, raw_path: Any) -> Path:
 def _mcp_contract_impact(args: dict[str, Any], default_root: Path) -> dict[str, Any]:
     """Run cross-repo contract & IfThisThenThat tandem-edit impact check for `rg_contract_impact`."""
     import json
+
     import contract_guard as cg
 
     root = _resolve_root(args.get("path"), default_root)

@@ -94,7 +94,7 @@ class TestSastRulesSync(unittest.TestCase):
 
             # Seed cache, then verify offline error preserves ok=True with offline_fallback
             srs.install_rules_from_bundle({"python/eval.yaml": SAMPLE_RULE_YAML}, cache_root=cache)
-            with mock.patch("urllib.request.urlopen", side_effect=OSError("offline")):
+            with mock.patch("http.client.HTTPSConnection", side_effect=OSError("offline")):
                 fb = srs.sync_sast_rules(
                     url="https://example.org/rules.tar.gz", expected_sha256="a" * 64, cache_root=cache,
                 )

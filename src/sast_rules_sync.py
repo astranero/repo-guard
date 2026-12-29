@@ -9,6 +9,7 @@ safety checks, atomic directory swap, and `feed_trust` watermark tracking.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -16,9 +17,7 @@ import posixpath
 import shutil
 import tarfile
 import tempfile
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -244,17 +243,49 @@ def _validate_remote_url(url: str) -> str:
     return f"Refusing insecure non-HTTPS rule pack URL: {url}"
 
 
-def _download_rule_bytes(url: str, timeout: int) -> tuple[bytes, str]:
-    """Download bounded rule-pack payload bytes, returning `(payload, error)`."""
+def _fetch_http_once(url: str, timeout: int) -> tuple[int, str, bytes, str]:
+    """Perform a single HTTPS/localhost-HTTP GET request using `http.client` (zero `file://` risk)."""
+    parsed = urllib.parse.urlparse(url)
+    host, eff_timeout = parsed.hostname or "", max(1, timeout)
+    path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    conn: http.client.HTTPConnection | None = None
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "repo-guard/4.0"})
-        with urllib.request.urlopen(req, timeout=max(1, timeout)) as resp:  # noqa: S310
-            payload = resp.read(MAX_BUNDLE_BYTES + 1)
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
-        return b"", str(exc)
-    if len(payload) > MAX_BUNDLE_BYTES:
-        return b"", "Remote rule pack exceeds size limit"
-    return payload, ""
+        conn = (
+            security_feeds.open_https_connection(host, parsed.port or 443, timeout=eff_timeout)
+            if parsed.scheme == "https"
+            else http.client.HTTPConnection(host, parsed.port or 80, timeout=eff_timeout)
+        )
+        conn.request("GET", path, headers={"User-Agent": "repo-guard/4.0"})
+        resp = conn.getresponse()
+        location = str(resp.getheader("Location") or "")
+        payload = resp.read(MAX_BUNDLE_BYTES + 1)
+        return int(resp.status), location, payload, ""
+    except (http.client.HTTPException, OSError, TimeoutError) as exc:
+        return 0, "", b"", str(exc)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _download_rule_bytes(url: str, timeout: int) -> tuple[bytes, str]:
+    """Download bounded rule-pack payload bytes, following up to 3 HTTPS-validated redirects."""
+    current = url
+    for _ in range(4):
+        status, location, payload, err = _fetch_http_once(current, timeout)
+        if err:
+            return b"", err
+        if status in (301, 302, 303, 307, 308) and location:
+            nxt = urllib.parse.urljoin(current, location)
+            if bad_redir := _validate_remote_url(nxt):
+                return b"", bad_redir
+            current = nxt
+            continue
+        if not (200 <= status < 300):
+            return b"", f"HTTP {status}"
+        if len(payload) > MAX_BUNDLE_BYTES:
+            return b"", "Remote rule pack exceeds size limit"
+        return payload, ""
+    return b"", "Too many redirects while downloading rule pack"
 
 
 def _install_downloaded_payload(

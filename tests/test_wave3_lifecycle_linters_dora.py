@@ -32,15 +32,21 @@ class TestDependencyTrackBridge(unittest.TestCase):
 
         class _FakeResp:
             status = 200
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
+            reason = "OK"
             def read(self, _n=-1): return b'{"token": "tok-123"}'
 
-        def _fake_urlopen(req, timeout=30):
-            captured.append({"url": req.full_url, "key": req.get_header("X-api-key"), "body": json.loads(req.data.decode("utf-8"))})
-            return _FakeResp()
+        class _FakeConn:
+            def __init__(self, host, port=443, **_kw):
+                self._host = host
+            def request(self, method, path, body=b"", headers=None):
+                captured.append({
+                    "method": method, "url": f"https://{self._host}{path}",
+                    "key": (headers or {}).get("X-Api-Key"), "body": json.loads(body.decode("utf-8")),
+                })
+            def getresponse(self): return _FakeResp()
+            def close(self): return None
 
-        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        with mock.patch("http.client.HTTPSConnection", side_effect=_FakeConn):
             res_bom = dt.push_sbom_to_dtrack({"bomFormat": "CycloneDX"}, project_name="demo", project_version="1.2.3", url="https://dtrack.internal", api_key="secret-key")
             res_vex = dt.push_vex_to_dtrack({"@context": "https://openvex.dev/ns/v0.2.0"}, project_name="demo", project_version="1.2.3", url="https://dtrack.internal", api_key="secret-key")
 
@@ -48,8 +54,14 @@ class TestDependencyTrackBridge(unittest.TestCase):
         self.assertEqual(res_bom["token"], "tok-123")
         self.assertTrue(res_vex["ok"])
         self.assertEqual(captured[0]["url"], "https://dtrack.internal/api/v1/bom")
+        self.assertEqual(captured[0]["key"], "secret-key")
         self.assertEqual(json.loads(base64.b64decode(captured[0]["body"]["bom"])), {"bomFormat": "CycloneDX"})
         self.assertEqual(captured[1]["url"], "https://dtrack.internal/api/v1/vex")
+
+        with mock.patch("http.client.HTTPSConnection", side_effect=OSError("offline")):
+            offline = dt.push_sbom_to_dtrack({"bomFormat": "CycloneDX"}, project_name="demo", url="https://dtrack.internal", api_key="secret-key")
+        self.assertFalse(offline["ok"])
+        self.assertIn("offline", offline["error"])
 
 
 class TestCooldownsAndMcpBinaryPinning(unittest.TestCase):
