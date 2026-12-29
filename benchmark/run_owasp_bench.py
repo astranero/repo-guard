@@ -184,7 +184,8 @@ def run_benchmark(corpus_dir: Path, *, limit: int = 0, include_sast: bool = Fals
     for fpath in target_files:
         findings.extend(_scan_owasp_file(fpath, corpus_dir))
     if include_sast and security_bridge.available() and target_files:
-        for hit in security_bridge.run_sast_engine([str(p) for p in target_files], root=corpus_dir, timeout=180):
+        sast_targets = [str(testcode_dir)] if limit == 0 else [str(p) for p in target_files]
+        for hit in security_bridge.run_sast_engine(sast_targets, root=corpus_dir, timeout=300):
             findings.append(hit.to_dict())
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
