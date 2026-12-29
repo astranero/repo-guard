@@ -236,6 +236,85 @@ class TestAsyncApiGuardBuiltin(unittest.TestCase):
         self.assertTrue(rep_comp["degraded"])
         self.assertEqual({b["kind"] for b in rep_comp["breaking_changes"]}, {"removed_message", "incompatible_field_type"})
 
+    def test_builtin_handles_array_payload_allof_scalar_implicit_object_and_removals(self) -> None:
+        import asyncapi_guard as ag
+        import bridge_registry as br
+
+        policy = br.BridgePolicy(mode="builtin")
+        # 1. Top-level array payload with $ref items
+        old_arr = {
+            "asyncapi": "3.0.0", "info": {"version": "1.0.0"},
+            "channels": {"batch": {"address": "orders.batch", "messages": {
+                "m": {"payload": {"type": "array", "items": {"$ref": "#/components/schemas/Item"}}},
+            }}},
+            "components": {"schemas": {"Item": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}}},
+        }
+        new_arr = {
+            "asyncapi": "3.0.0", "info": {"version": "1.0.0"},
+            "channels": {"batch": {"messages": {
+                "m": {"payload": {"type": "array", "items": {"$ref": "#/components/schemas/Item"}}},
+            }}},
+            "components": {"schemas": {"Item": {"type": "object", "required": [], "properties": {}}}},
+        }
+        rep_arr = ag.diff_asyncapi_specs(old_arr, new_arr, bridge_policy=policy)
+        self.assertFalse(rep_arr["passed"])
+        kinds = {b["kind"] for b in rep_arr["breaking_changes"]}
+        self.assertIn("removed_required_field", kinds)
+        self.assertIn("channel_address_changed", kinds)
+
+        # 2. allOf wrapping a scalar $ref + implicit object -> scalar + nested array-of-arrays
+        old_adv = {
+            "asyncapi": "3.0.0", "info": {"version": "1.0.0"},
+            "channels": {"c": {"messages": {"m": {"payload": {
+                "type": "object", "required": ["id"],
+                "properties": {
+                    "id": {"allOf": [{"$ref": "#/components/schemas/IdType"}]},
+                    "meta": {"properties": {"k": {"type": "string"}}},
+                    "matrix": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+                },
+            }}}}},
+            "components": {"schemas": {"IdType": {"type": "string"}}},
+        }
+        new_adv = json.loads(json.dumps(old_adv))
+        new_adv["components"]["schemas"]["IdType"]["type"] = "integer"
+        new_adv["channels"]["c"]["messages"]["m"]["payload"]["properties"]["meta"] = {"type": "string"}
+        new_adv["channels"]["c"]["messages"]["m"]["payload"]["properties"]["matrix"]["items"]["items"]["type"] = "integer"
+        rep_adv = ag.diff_asyncapi_specs(old_adv, new_adv, bridge_policy=policy)
+        self.assertFalse(rep_adv["passed"])
+        type_paths = {b["path"] for b in rep_adv["breaking_changes"] if b["kind"] == "incompatible_field_type"}
+        self.assertIn("channels/c/messages/m/payload/id", type_paths)
+        self.assertIn("channels/c/messages/m/payload/meta", type_paths)
+        self.assertIn("channels/c/messages/m/payload/matrix[][]", type_paths)
+
+        # 3. Broken channel & operation $ref targets + external path-traversal $ref blocked
+        old_ref = {
+            "asyncapi": "3.0.0",
+            "channels": {"c": {"$ref": "#/components/channels/C"}},
+            "operations": {"op": {"$ref": "#/components/operations/Op"}},
+            "components": {
+                "channels": {"C": {"address": "a.b", "messages": {}}},
+                "operations": {"Op": {"action": "send", "channel": {"$ref": "#/channels/c"}}},
+            },
+        }
+        new_ref = {
+            "asyncapi": "3.0.0",
+            "channels": {"c": {"$ref": "#/components/channels/C"}},
+            "operations": {"op": {"$ref": "#/components/operations/Op"}},
+            "components": {"channels": {}, "operations": {}},
+        }
+        rep_ref = ag.diff_asyncapi_specs(old_ref, new_ref, bridge_policy=policy)
+        self.assertEqual({b["kind"] for b in rep_ref["breaking_changes"]}, {"removed_channel", "removed_operation"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_p = Path(tmp) / "contracts" / "asyncapi.yaml"
+            spec_p.parent.mkdir(parents=True)
+            trav = {
+                "asyncapi": "3.0.0",
+                "channels": {"c": {"messages": {"m": {"payload": {"$ref": "../../../../etc/passwd"}}}}},
+            }
+            rep_trav = ag.diff_asyncapi_specs(trav, trav, old_path=spec_p, new_path=spec_p, bridge_policy=policy)
+            self.assertTrue(rep_trav["passed"])
+
 
 class TestAsyncApiBridges(unittest.TestCase):
     """Verify bridge-first dispatch via bridge_registry for asyncapi CLI and api-smart-diff."""
@@ -297,6 +376,41 @@ class TestAsyncApiBridges(unittest.TestCase):
         self.assertEqual(rep3["engine"], "builtin")
         self.assertTrue(rep3["degraded"])
         self.assertIn("parse failure", rep3["tool_error"])
+
+    def test_bridge_handles_error_json_breaking_field_and_banner_prefix(self) -> None:
+        import asyncapi_guard as ag
+        import bridge_registry as br
+
+        base = {"asyncapi": "3.0.0", "info": {"version": "1.0.0"}, "channels": {"c": {"address": "a", "messages": {}}}}
+        broken = {"asyncapi": "3.0.0", "info": {"version": "1.0.0"}, "channels": {}}
+
+        # 1. Error JSON dict must NOT be treated as empty pass -> degrades to builtin and catches break
+        err_json = br.CliRunOutcome(tool="asyncapi", available=True, ok=True, returncode=0, stdout='{"error": "bad spec"}')
+        miss_smart = br.CliRunOutcome(tool="api-smart-diff", available=False, ok=False, error="not found")
+        with mock.patch("bridge_registry.run_cli_tool", side_effect=[err_json, miss_smart]):
+            rep_err = ag.diff_asyncapi_specs(base, broken)
+        self.assertEqual(rep_err["engine"], "builtin")
+        self.assertTrue(rep_err["degraded"])
+        self.assertFalse(rep_err["passed"])
+
+        # 2. @asyncapi/diff `breaking: "non-breaking"` & `breaking: false` + leading/trailing CLI banner
+        banner_out = "[INFO] update available\n" + json.dumps({"changes": [
+            {"path": "/info/version", "action": "edit", "breaking": "non-breaking"},
+            {"path": "/info/title", "action": "edit", "breaking": False},
+        ]}) + "\nDone.\n"
+        ok_banner = br.CliRunOutcome(tool="asyncapi", available=True, ok=True, returncode=0, stdout=banner_out)
+        with mock.patch("bridge_registry.run_cli_tool", return_value=ok_banner):
+            rep_nb = ag.diff_asyncapi_specs(base, base)
+        self.assertEqual(rep_nb["engine"], "asyncapi")
+        self.assertTrue(rep_nb["passed"], rep_nb["breaking_changes"])
+        self.assertFalse(rep_nb["degraded"])
+
+        # 3. `breaking: "breaking"` is still reported as breaking
+        brk_out = json.dumps({"changes": [{"path": "/channels/c", "action": "remove", "breaking": "breaking"}]})
+        with mock.patch("bridge_registry.run_cli_tool", return_value=br.CliRunOutcome(tool="asyncapi", available=True, ok=True, returncode=0, stdout=brk_out)):
+            rep_b = ag.diff_asyncapi_specs(base, broken)
+        self.assertFalse(rep_b["passed"])
+        self.assertEqual(len(rep_b["breaking_changes"]), 1)
 
 
 class TestCatalogAsyncApiGovernance(unittest.TestCase):

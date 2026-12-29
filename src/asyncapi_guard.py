@@ -117,44 +117,38 @@ def _norm_types(schema: dict[str, Any]) -> tuple[str, ...]:
         return (raw.strip().lower(),)
     if isinstance(raw, list):
         return tuple(sorted({str(t).strip().lower() for t in raw if str(t or "").strip()}))
+    if isinstance(schema.get("properties"), dict):
+        return ("object",)
+    if isinstance(schema.get("items"), dict):
+        return ("array",)
     return ()
 
 
-def _has_nested_schema(node: dict[str, Any]) -> bool:
-    return isinstance(node.get("properties"), dict) or isinstance(node.get("allOf"), list)
+def _merge_field_types(target: dict[str, tuple[str, ...]], source: dict[str, tuple[str, ...]]) -> None:
+    for k, v in source.items():
+        if v or k not in target:
+            target[k] = v
 
 
-def _collect_array_items(
-    items_node: Any, ctx: _RefCtx, item_path: str, seen: frozenset[str],
-) -> tuple[dict[str, tuple[str, ...]], set[str]]:
-    ires, ictx = _resolve_ref(items_node, ctx, seen | {f"i:{item_path}"})
-    if not isinstance(ires, dict):
-        return {}, set()
-    fields = {item_path: _norm_types(ires)} if _norm_types(ires) else {}
-    required: set[str] = set()
-    if _has_nested_schema(ires):
-        nf, nr = _collect_schema_fields(ires, ictx, item_path, seen | {f"io:{item_path}"})
-        fields.update(nf)
-        required.update(nr)
-    return fields, required
-
-
-def _collect_property(
-    fpath: str, fschema: Any, rctx: _RefCtx, seen: frozenset[str],
-) -> tuple[dict[str, tuple[str, ...]], set[str]]:
-    fres, fctx = _resolve_ref(fschema, rctx, seen | {f"p:{fpath}"})
-    fdict = _as_dict(fres)
-    fields: dict[str, tuple[str, ...]] = {fpath: _norm_types(fdict)}
-    required: set[str] = set()
-    if _has_nested_schema(fdict):
-        nf, nr = _collect_schema_fields(fdict, fctx, fpath, seen | {f"o:{fpath}"})
-        fields.update(nf)
-        required.update(nr)
-    if isinstance(fdict.get("items"), dict):
-        af, ar = _collect_array_items(fdict["items"], fctx, f"{fpath}[]", seen)
-        fields.update(af)
+def _collect_schema_children(
+    resolved: dict[str, Any], rctx: _RefCtx, prefix: str, seen: frozenset[str],
+    fields: dict[str, tuple[str, ...]], required: set[str],
+) -> None:
+    for fname, fschema in _as_dict(resolved.get("properties")).items():
+        fpath = f"{prefix}.{fname}" if prefix else str(fname)
+        pf, pr = _collect_schema_fields(fschema, rctx, fpath, seen | {f"p:{fpath}"})
+        fields.setdefault(fpath, ())
+        _merge_field_types(fields, pf)
+        required.update(pr)
+    if isinstance(resolved.get("items"), dict):
+        ipath = f"{prefix}[]" if prefix else "$[]"
+        af, ar = _collect_schema_fields(resolved["items"], rctx, ipath, seen | {f"i:{ipath}"})
+        _merge_field_types(fields, af)
         required.update(ar)
-    return fields, required
+    for idx, sub in enumerate(resolved.get("allOf") or ()):
+        sf, sr = _collect_schema_fields(sub, rctx, prefix, seen | {f"allOf:{prefix}:{idx}"})
+        _merge_field_types(fields, sf)
+        required.update(sr)
 
 
 def _collect_schema_fields(
@@ -165,15 +159,11 @@ def _collect_schema_fields(
     if not isinstance(resolved, dict) or len(seen) >= _MAX_DEPTH:
         return {}, set()
     fields: dict[str, tuple[str, ...]] = {}
+    own_types = _norm_types(resolved)
+    if own_types or prefix:
+        fields[prefix or "$"] = own_types
     required = {f"{prefix}.{r}" if prefix else str(r) for r in (resolved.get("required") or []) if str(r or "").strip()}
-    for fname, fschema in _as_dict(resolved.get("properties")).items():
-        pf, pr = _collect_property(f"{prefix}.{fname}" if prefix else str(fname), fschema, rctx, seen)
-        fields.update(pf)
-        required.update(pr)
-    for idx, sub in enumerate(resolved.get("allOf") or ()):
-        sf, sr = _collect_schema_fields(sub, rctx, prefix, seen | {f"allOf:{prefix}:{idx}"})
-        fields.update(sf)
-        required.update(sr)
+    _collect_schema_children(resolved, rctx, prefix, seen, fields, required)
     return fields, required
 
 
@@ -225,9 +215,12 @@ def _diff_channels(old_ctx: _RefCtx, new_ctx: _RefCtx) -> list[dict[str, Any]]:
         old_ch, och_ctx = _resolve_ref(raw_old, old_ctx)
         new_ch, nch_ctx = _resolve_ref(new_chs[ch_name], new_ctx)
         old_d, new_d = _as_dict(old_ch), _as_dict(new_ch)
+        if old_d and not new_d:
+            breaks.append(_brk("removed_channel", f"channels/{ch_name}", "channel", f"Channel `{ch_name}` no longer resolves."))
+            continue
         oa, na = str(old_d.get("address") or ""), str(new_d.get("address") or "")
-        if oa and na and oa != na:
-            breaks.append(_brk("channel_address_changed", f"channels/{ch_name}", "channel", f"Channel `{ch_name}` address changed `{oa}` -> `{na}`."))
+        if oa and oa != na:
+            breaks.append(_brk("channel_address_changed", f"channels/{ch_name}", "channel", f"Channel `{ch_name}` address changed `{oa}` -> `{na or '<removed>'}`."))
         breaks.extend(_diff_message_map(f"channels/{ch_name}/messages", _as_dict(old_d.get("messages")), _as_dict(new_d.get("messages")), och_ctx, nch_ctx))
     return breaks
 
@@ -246,14 +239,16 @@ def _diff_op_messages(op_name: str, method: str, od: dict[str, Any], nd: dict[st
 
 
 def _diff_one_operation(op_name: str, od: dict[str, Any], nd: dict[str, Any]) -> list[dict[str, Any]]:
+    if od and not nd:
+        return [_brk("removed_operation", f"operations/{op_name}", "operation", f"Operation `{op_name}` no longer resolves.")]
     breaks: list[dict[str, Any]] = []
     oa, na = str(od.get("action", "")).lower(), str(nd.get("action", "")).lower()
     method = oa if oa else "operation"
-    if oa and na and oa != na:
-        breaks.append(_brk("operation_action_changed", f"operations/{op_name}", oa, f"Operation `{op_name}` action changed `{oa}` -> `{na}`."))
+    if oa and oa != na:
+        breaks.append(_brk("operation_action_changed", f"operations/{op_name}", oa, f"Operation `{op_name}` action changed `{oa}` -> `{na or '<removed>'}`."))
     oc, nc = str(_as_dict(od.get("channel")).get("$ref", "")), str(_as_dict(nd.get("channel")).get("$ref", ""))
-    if oc and nc and oc != nc:
-        breaks.append(_brk("operation_channel_changed", f"operations/{op_name}", method, f"Operation `{op_name}` channel ref changed `{oc}` -> `{nc}`."))
+    if oc and oc != nc:
+        breaks.append(_brk("operation_channel_changed", f"operations/{op_name}", method, f"Operation `{op_name}` channel ref changed `{oc}` -> `{nc or '<removed>'}`."))
     breaks.extend(_diff_op_messages(op_name, method, od, nd))
     return breaks
 
@@ -281,19 +276,45 @@ def _extract_bridge_path(item: dict[str, Any]) -> str:
     return "*"
 
 
-def _extract_bridge_items(stdout: str) -> list[Any] | None:
-    if not (stdout or "").strip():
+def _loads_bridge_json(stdout: str) -> Any:
+    text = (stdout or "").strip()
+    if not text:
         return None
     try:
-        parsed = json.loads(stdout)
+        return json.loads(text)
     except ValueError:
-        return None
+        pass
+    decoder, offset = json.JSONDecoder(), 0
+    for ln in text.splitlines(keepends=True):
+        stripped = ln.lstrip()
+        if stripped.startswith(("{", "[")):
+            try:
+                return decoder.raw_decode(text, offset + len(ln) - len(stripped))[0]
+            except ValueError:
+                pass
+        offset += len(ln)
+    return None
+
+
+def _extract_bridge_items(stdout: str) -> list[Any] | None:
+    parsed = _loads_bridge_json(stdout)
     if isinstance(parsed, list):
         return parsed
     if isinstance(parsed, dict):
-        items = parsed.get("changes") if isinstance(parsed.get("changes"), list) else parsed.get("diffs")
-        return items if isinstance(items, list) else []
+        if isinstance(parsed.get("changes"), list):
+            return parsed["changes"]
+        if isinstance(parsed.get("diffs"), list):
+            return parsed["diffs"]
+        return [] if not parsed else None
     return None
+
+
+def _is_non_breaking_item(item: dict[str, Any]) -> bool:
+    brk = item.get("breaking")
+    if brk is False:
+        return True
+    raw_cls = item.get("type") or item.get("classification") or (brk if isinstance(brk, str) else "") or "breaking"
+    return str(raw_cls).strip().lower() in _NON_BREAKING_TYPES
 
 
 def _parse_bridge_changes(tool: str, stdout: str) -> list[dict[str, Any]] | None:
@@ -302,9 +323,7 @@ def _parse_bridge_changes(tool: str, stdout: str) -> list[dict[str, Any]] | None
         return None
     out: list[dict[str, Any]] = []
     for item in items:
-        if not isinstance(item, dict):
-            continue
-        if str(item.get("type") or item.get("classification") or "breaking").lower() in _NON_BREAKING_TYPES:
+        if not isinstance(item, dict) or _is_non_breaking_item(item):
             continue
         path, action = _extract_bridge_path(item), str(item.get("action") or "breaking")
         detail = str(item.get("description") or item.get("message") or f"{tool} breaking {action} at `{path}`")
