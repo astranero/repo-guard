@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -341,6 +342,22 @@ def _cmd_jit_context(argv: list[str]) -> int:
     return 0 if sl.get("ok") else 1
 
 
+_CONTRACT_SPEC_ARGS = ("old_openapi", "new_openapi", "old_proto", "new_proto", "old_scip", "new_scip")
+
+
+def _cli_contract_path(raw: str | None, root: Path) -> str | None:
+    """Resolve a CLI spec path against the shell cwd first, then the target root."""
+    if not raw:
+        return raw
+    cand = Path(raw).expanduser()
+    if cand.is_absolute():
+        return str(cand)
+    for resolved in (cand.resolve(), (root / cand).resolve()):
+        if resolved.exists():
+            return str(resolved)
+    raise FileNotFoundError(f"Contract spec not found relative to cwd or {root}: {raw}")
+
+
 def _cmd_contracts(argv: list[str]) -> int:
     """Run cross-repo contract impact checks (OpenAPI, Protobuf, SCIP, LINT.IfChange)."""
     import mcp_ext_tools
@@ -348,20 +365,18 @@ def _cmd_contracts(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="repo-guard contracts")
     p.add_argument("path", nargs="?", default=".")
     p.add_argument("--changed", action="append", default=[])
-    p.add_argument("--old-openapi", default=None)
-    p.add_argument("--new-openapi", default=None)
-    p.add_argument("--old-proto", default=None)
-    p.add_argument("--new-proto", default=None)
-    p.add_argument("--old-scip", default=None)
-    p.add_argument("--new-scip", default=None)
+    for name in _CONTRACT_SPEC_ARGS:
+        p.add_argument("--" + name.replace("_", "-"), dest=name, default=None)
     p.add_argument("--json", dest="as_json", action="store_true")
     args = p.parse_args(argv)
-    rep = mcp_ext_tools.EXT_MCP_HANDLERS["rg_contract_impact"]({
-        "path": args.path, "changed_files": args.changed,
-        "old_openapi": args.old_openapi, "new_openapi": args.new_openapi,
-        "old_proto": args.old_proto, "new_proto": args.new_proto,
-        "old_scip": args.old_scip, "new_scip": args.new_scip,
-    }, Path(args.path).resolve())
+    root = Path(args.path).expanduser().resolve()
+    payload: dict[str, Any] = {"path": str(root), "changed_files": args.changed}
+    try:
+        payload.update({name: _cli_contract_path(getattr(args, name), root) for name in _CONTRACT_SPEC_ARGS})
+        rep = mcp_ext_tools.EXT_MCP_HANDLERS["rg_contract_impact"](payload, root)
+    except (OSError, ValueError) as exc:
+        print(f"repo-guard contracts: error: {exc}", file=sys.stderr)
+        return 2
     _emit_json_or_summary(rep, args.as_json, f"Contracts: {'PASS' if rep.get('passed') else 'BREAKING CHANGES DETECTED'}")
     return 0 if rep.get("passed") else 1
 

@@ -14,7 +14,7 @@ import json
 import re
 import shutil
 import tempfile
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -33,18 +33,49 @@ _IF_CHANGE_RE = re.compile(r"LINT\.IfChange(?:\(([^)]*)\))?")
 _THEN_CHANGE_RE = re.compile(r"LINT\.ThenChange\(([^)]+)\)")
 
 
+def _import_yaml_module() -> Any:
+    """Return PyYAML, else the API-compatible PyYAML-ft (`yaml_ft`) fork, else None."""
+    try:
+        import yaml
+        return yaml
+    except ImportError:
+        pass
+    try:
+        import yaml_ft
+        return yaml_ft
+    except ImportError:
+        return None
+
+
+def _json_safe(value: Any) -> Any:
+    """Recursively convert YAML-native dates and non-string keys into JSON-safe values."""
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return value
+
+
+def _load_yaml_text(raw: str, path: Path) -> Any:
+    yaml_mod = _import_yaml_module()
+    if yaml_mod is None:
+        raise ValueError(f"PyYAML (or PyYAML-ft) is required to parse YAML OpenAPI file: {path.name}")
+    try:
+        return yaml_mod.safe_load(raw)
+    except yaml_mod.YAMLError as exc:
+        raise ValueError(f"Invalid YAML in OpenAPI file {path.name}: {exc}") from exc
+
+
 def load_openapi_spec(path: Path) -> dict[str, Any]:
-    """Load an OpenAPI 3.x specification from JSON or YAML (`.yaml`/`.yml`)."""
+    """Load an OpenAPI 3.x specification from JSON or YAML (`.yaml`/`.yml`) as JSON-safe data."""
     raw = path.read_text(encoding="utf-8")
     if path.suffix.lower() in (".yaml", ".yml"):
-        try:
-            import yaml
-            loaded = yaml.safe_load(raw)
-            return loaded if isinstance(loaded, dict) else {}
-        except ImportError as exc:
-            raise ValueError(f"PyYAML is required to parse YAML OpenAPI file: {path.name}") from exc
-    loaded = json.loads(raw)
-    return loaded if isinstance(loaded, dict) else {}
+        loaded = _load_yaml_text(raw, path)
+    else:
+        loaded = json.loads(raw)
+    return _json_safe(loaded) if isinstance(loaded, dict) else {}
 
 
 def _req_params(op: dict[str, Any]) -> set[tuple[str, str]]:
