@@ -154,12 +154,14 @@ class ToolDiffCache:
         self._which_cache: dict[str, str | None] = {}
 
     def which(self, tool_name: str) -> str | None:
+        """Resolve an executable on PATH once per cache instance."""
         with self._lock:
             if tool_name not in self._which_cache:
                 self._which_cache[tool_name] = shutil.which(tool_name)
             return self._which_cache[tool_name]
 
     def tool_key(self, tool_name: str, old_hash: str, new_hash: str) -> str | None:
+        """Build a versioned cache key for a real unmocked external contract tool."""
         if not old_hash or not new_hash:
             return None
         with self._lock:
@@ -174,6 +176,7 @@ class ToolDiffCache:
         return hashlib.sha256(raw).hexdigest()
 
     def get(self, key: str | None) -> dict[str, Any] | None:
+        """Fetch one cached tool diff payload by key, or None on miss/error."""
         if not key or self._conn is None:
             return None
         with self._lock:
@@ -184,6 +187,7 @@ class ToolDiffCache:
                 return None
 
     def put(self, key: str | None, payload: dict[str, Any]) -> None:
+        """Queue one tool diff payload to be batch-flushed on close."""
         if not key or self._conn is None:
             return
         try:
@@ -194,6 +198,7 @@ class ToolDiffCache:
             self._pending.append((key, encoded, int(time.time())))
 
     def close(self) -> None:
+        """Flush pending writes atomically and close the SQLite connection."""
         _flush_and_close_kv(self._conn, self._pending)
         self._conn = None
 
@@ -265,6 +270,28 @@ def _make_cache_key(
     return tool_name, tool_cache.tool_key(tool_name, old_hash, new_hash)
 
 
+def _lookup_cached_diff(
+    tool_cache: ToolDiffCache | None, cache_key: str | None, tool_name: str, kind: str, new_file: Path,
+) -> dict[str, Any] | None:
+    if not cache_key or tool_cache is None:
+        return None
+    cached = tool_cache.get(cache_key)
+    if isinstance(cached, dict) and cached.get("diff", {}).get("engine") == tool_name:
+        _refresh_cached_sunsets(kind, new_file, cached)
+        return cached
+    return None
+
+
+def _store_cached_diff(
+    tool_cache: ToolDiffCache | None, cache_key: str | None, tool_name: str, info: dict[str, Any],
+) -> None:
+    if not cache_key or tool_cache is None:
+        return
+    diff = info["diff"]
+    if not diff.get("degraded") and diff.get("engine") == tool_name:
+        tool_cache.put(cache_key, info)
+
+
 def cached_diff_contract_pair(
     kind: str,
     old_file: Path,
@@ -282,18 +309,15 @@ def cached_diff_contract_pair(
     )
     policy_mode = getattr(bridge_policy, "mode", "auto") if bridge_policy is not None else "auto"
     tool_name, cache_key = _make_cache_key(kind, old_hash, new_hash, policy_mode, tool_cache)
-    if cache_key and tool_cache is not None:
-        cached = tool_cache.get(cache_key)
-        if isinstance(cached, dict) and cached.get("diff", {}).get("engine") == tool_name:
-            _refresh_cached_sunsets(kind, new_file, cached)
-            return cached, closure_changed
+    cached = _lookup_cached_diff(tool_cache, cache_key, tool_name, kind, new_file)
+    if cached is not None:
+        return cached, closure_changed
     if not closure_changed and kind == "asyncapi" and _diff_fn_unmocked(kind):
         fast = _unchanged_asyncapi_fast(new_file, policy_mode, tool_cache)
         if fast is not None:
             return fast, False
     info = diff_fn(kind, old_file, new_file, bridge_policy)
-    if cache_key and tool_cache is not None and not info["diff"].get("degraded") and info["diff"].get("engine") == tool_name:
-        tool_cache.put(cache_key, info)
+    _store_cached_diff(tool_cache, cache_key, tool_name, info)
     return info, closure_changed
 
 
@@ -337,10 +361,12 @@ class BoundaryScanCache:
         self._fp = boundary_engine_fp()
 
     def make_key(self, rel_posix: str, text: str) -> str:
+        """Compute a content-addressed key for one source file."""
         digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
         return f"{self._fp}|{rel_posix}|{digest}"
 
     def get(self, key: str) -> tuple[list[tuple[int, str, str]], list[tuple[int, str]]] | None:
+        """Fetch cached `(imports, envs)` for one file, or None on miss/error."""
         if self._conn is None:
             return None
         try:
@@ -355,6 +381,7 @@ class BoundaryScanCache:
             return None
 
     def put(self, key: str, imports: list[tuple[int, str, str]], envs: list[tuple[int, str]]) -> None:
+        """Queue extracted `(imports, envs)` to be batch-flushed on close."""
         if self._conn is None:
             return
         try:
@@ -364,6 +391,7 @@ class BoundaryScanCache:
             pass
 
     def close(self) -> None:
+        """Flush pending boundary-scan rows atomically and close SQLite."""
         _flush_and_close_kv(self._conn, self._pending)
         self._conn = None
 
