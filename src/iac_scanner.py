@@ -218,23 +218,71 @@ def _scan_gha_file(wf_path: Path, root_path: Path) -> list[dict[str, Any]]:
                 out.append(_finding("repo-guard/gha/artipacked", rel_path, step["uses_line"], "Artipacked: `actions/upload-artifact` runs after `actions/checkout` without `persist-credentials: false`."))
     return out
 
-def _maybe_run_external_gha(root: Path) -> list[dict[str, Any]]:
+_ZIZMOR_SEV = {"critical": "critical", "high": "high", "medium": "medium", "low": "low", "informational": "info", "info": "info"}
+
+def _dig(obj: Any, *keys: str) -> Any:
+    cur = obj
+    for k in keys:
+        cur = cur.get(k) if isinstance(cur, dict) else None
+    return cur
+
+def _zizmor_location(it: dict[str, Any], root: Path | None = None) -> tuple[str, int]:
+    fpath, line = str(it.get("file") or ".github/workflows"), int(it.get("line") or 1)
+    locs = it.get("locations")
+    loc = locs[0] if isinstance(locs, list) and locs else None
+    local = _dig(loc, "symbolic", "key", "Local") or {}
+    raw_p = local.get("given_path") or local.get("verbatim_path") if isinstance(local, dict) else ""
+    if raw_p:
+        fpath = str(raw_p)
+        if root is not None:
+            try:
+                fpath = Path(fpath).resolve().relative_to(root.resolve()).as_posix()
+            except (ValueError, OSError):
+                pass
+    if (row := _dig(loc, "concrete", "location", "start_point", "row")) is not None:
+        line = int(row) + 1
+    return fpath, max(1, line)
+
+def _parse_zizmor_item(it: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
+    ident = str(it.get("ident") or "audit").strip() or "audit"
+    det = it.get("determinations") if isinstance(it.get("determinations"), dict) else {}
+    sev = _ZIZMOR_SEV.get(str(det.get("severity") or it.get("severity") or "medium").strip().lower(), "medium")
+    fpath, line = _zizmor_location(it, root)
+    return {
+        "severity": sev, "category": "supply_chain", "rule_id": f"zizmor/{ident}", "cwe": "CWE-829",
+        "owasp": _OWASP_SC, "message": f"zizmor: {it.get('desc') or ident}", "file": fpath,
+        "line": line, "confidence": 0.90, "remediation": f"Remediate zizmor finding `{ident}`.", "engine": "zizmor",
+    }
+
+def _maybe_run_external_gha(root: Path, *, bridge_policy: Any = None, receipts: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    import bridge_registry as _br
+    policy = bridge_policy if bridge_policy is not None else _br.BridgePolicy(mode="auto")
+    if not _br.should_run_bridge(policy, "zizmor"):
+        return []
     if not (zizmor_bin := shutil.which("zizmor")):
+        if receipts is not None:
+            receipts.append(_br.BridgeResult("zizmor", "iac", available=False, used=False, mode="fallback").to_receipt())
         return []
     try:
-        proc = subprocess.run([zizmor_bin, "--format", "json", str(root / ".github" / "workflows")], capture_output=True, text=True, timeout=20, check=False)
-        items = json.loads(proc.stdout) if proc.stdout.strip().startswith("[") else []
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        proc = subprocess.run([zizmor_bin, "--format", "json", str(root / ".github" / "workflows")], capture_output=True, text=True, timeout=_br.bridge_timeout(policy, "zizmor", 30), check=False)
+        items = json.loads(proc.stdout) if (proc.stdout or "").strip().startswith("[") else []
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        if receipts is not None:
+            receipts.append(_br.BridgeResult("zizmor", "iac", available=True, used=False, mode="fallback", error=str(exc)).to_receipt())
         return []
-    return [_finding("repo-guard/gha/excessive-permissions", str(it.get("file") or ".github/workflows"), int(it.get("line") or 1), f"zizmor: {it.get('desc') or it.get('ident', 'audit')}", severity="medium") for it in items if isinstance(it, dict)]
+    hits = [_parse_zizmor_item(it, root) for it in items if isinstance(it, dict)]
+    if receipts is not None:
+        receipts.append(_br.BridgeResult("zizmor", "iac", available=True, used=True, mode="oss", findings=hits).to_receipt())
+    return hits
 
-def scan_github_actions(root: Path | str, *, run_external: bool = False) -> list[dict[str, Any]]:
+def scan_github_actions(root: Path | str, *, run_external: bool | None = None, bridge_policy: Any = None, receipts: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Deep-scan `.github/workflows/*.y(a)ml` for cache poisoning, pwn requests, artipacked & injection."""
     root_path, wf_dir = Path(root), Path(root) / ".github" / "workflows"
-    if not wf_dir.is_dir():
+    wf_files = [wf for wf in sorted(wf_dir.iterdir()) if wf.is_file() and wf.suffix.lower() in (".yml", ".yaml")] if wf_dir.is_dir() else []
+    if not wf_files:
         return []
-    findings = [f for wf in sorted(wf_dir.iterdir()) if wf.is_file() and wf.suffix.lower() in (".yml", ".yaml") for f in _scan_gha_file(wf, root_path)]
-    return findings + (_maybe_run_external_gha(root_path) if run_external else [])
+    findings = [f for wf in wf_files for f in _scan_gha_file(wf, root_path)]
+    return findings if run_external is False else findings + _maybe_run_external_gha(root_path, bridge_policy=bridge_policy, receipts=receipts)
 
 def _index_tf_resources(root: Path) -> dict[str, tuple[str, int]]:
     index: dict[str, tuple[str, int]] = {}
@@ -534,12 +582,13 @@ def scan_oci_tarball(tar_path: Path | str) -> dict[str, Any]:
 def _collect_oci_batch(oci_tarballs: list[Path | str] | None) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     results = [scan_oci_tarball(tar) for tar in (oci_tarballs or ())]
     return [f for r in results for f in r["findings"]], [p for r in results for p in r["packages"]]
-def analyze_iac(root: Path | str, *, oci_tarballs: list[Path | str] | None = None, tf_plans: list[Path | str] | None = None, run_external: bool = False) -> dict[str, Any]:
+def analyze_iac(root: Path | str, *, oci_tarballs: list[Path | str] | None = None, tf_plans: list[Path | str] | None = None, run_external: bool | None = None, bridge_policy: Any = None, receipts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Run GitHub Actions, Terraform/OpenTofu, K8s/Helm, and OCI tarball scanners together."""
     root_path = Path(root)
-    gha, tf = scan_github_actions(root_path, run_external=run_external), scan_terraform(root_path)
+    gha = scan_github_actions(root_path, run_external=run_external, bridge_policy=bridge_policy, receipts=receipts)
+    tf = scan_terraform(root_path)
     plans = [f for p in (tf_plans or ()) for f in scan_terraform_plan_json(p, root_path)]
-    k8s = scan_k8s_and_helm(root_path, run_external=run_external)
+    k8s = scan_k8s_and_helm(root_path, run_external=bool(run_external))
     oci_findings, oci_packages = _collect_oci_batch(oci_tarballs)
     all_findings = gha + tf + plans + k8s + oci_findings
     sev = Counter(f["severity"] for f in all_findings)

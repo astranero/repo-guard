@@ -23,8 +23,9 @@ def is_sensitive_host_path(resolved: Path) -> bool:
     if parts & _SENSITIVE_DIR_NAMES:
         return True
     posix = resolved.as_posix()
+    normalized = posix.removeprefix("/private") if posix.startswith("/private/etc/") else posix
     return (
-        posix.startswith(("/etc/shadow", "/etc/master.passwd", "/etc/passwd", "/Library/Keychains"))
+        normalized.startswith(("/etc/shadow", "/etc/master.passwd", "/etc/passwd", "/Library/Keychains"))
         or "/Library/Keychains" in posix
         or "/.config/gh" in posix
         or "/.config/gcloud" in posix
@@ -187,8 +188,9 @@ EXT_MCP_TOOLS: list[dict[str, Any]] = [
 
 
 def _mcp_datalog_scan(args: dict[str, Any], default_root: Path) -> dict[str, Any]:
+    """Run zero-compile neuro-symbolic Datalog IR analysis for `rg_datalog_scan`."""
     import datalog_ir
-    root = _resolve_root(args, default_root)
+    root = _resolve_root(args.get("path"), default_root)
     mode = str(args.get("use_souffle") or "auto")
     return datalog_ir.analyze_datalog_ir(root, use_souffle=mode)
 

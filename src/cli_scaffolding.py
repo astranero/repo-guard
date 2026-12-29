@@ -89,57 +89,48 @@ def detect_lang(root: Path) -> str:
     return "unknown"
 
 
+# Pass GitHub refs via `env:` instead of inline `${{ ... }}` in `run:` to
+# prevent shell command injection (CWE-78) via crafted branch names.
+_CI_WORKFLOW_TEMPLATE = (
+    "name: AI Quality Check\n\n"
+    "on:\n  pull_request:\n    branches: [main, master, dev]\n\n"
+    "permissions:\n  contents: read\n\n"
+    "jobs:\n  quality:\n    runs-on: ubuntu-latest\n"
+    "    permissions:\n      contents: read\n      pull-requests: write\n"
+    "    steps:\n"
+    "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\n"
+    "        with:\n          fetch-depth: 0\n          persist-credentials: false\n\n"
+    "      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5\n"
+    "        with:\n          python-version: '3.12'\n\n"
+    "      - name: Install repo-guard\n        run: |\n"
+    "          pip install --quiet uv\n          uv tool install repo-guard\n"
+    '          echo "$HOME/.local/bin" >> "$GITHUB_PATH"\n\n'
+    "      # Optional SAST pass (LGPL-2.1 Opengrep): https://github.com/opengrep/opengrep/releases\n"
+    "      - name: Install opengrep (optional)\n        env:\n          GH_TOKEN: ${{ github.token }}\n"
+    "        run: |\n"
+    '          gh release download -R opengrep/opengrep -p "opengrep_manylinux_x86" -D "$HOME/.local/bin"\n'
+    '          chmod +x "$HOME/.local/bin/opengrep_manylinux_x86"\n'
+    '          mv "$HOME/.local/bin/opengrep_manylinux_x86" "$HOME/.local/bin/opengrep"\n'
+    "        continue-on-error: true\n\n"
+    "      - name: Check changed files only\n        env:\n          BASE_REF: ${{ github.base_ref }}\n"
+    '          THRESHOLD: "__THRESHOLD__"\n        run: |\n          set -o pipefail\n'
+    '          repo-guard check . \\\n            --diff "origin/$BASE_REF...HEAD" \\\n'
+    '            --threshold "$THRESHOLD" \\\n            2>&1 | tee check_output.txt\n\n'
+    "      - name: Comment on the pull request\n        if: always()\n"
+    "        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7\n"
+    "        with:\n          script: |\n            const fs = require('fs');\n"
+    "            if (!fs.existsSync('check_output.txt')) return;\n"
+    "            const output = fs.readFileSync('check_output.txt', 'utf8');\n"
+    "            await github.rest.issues.createComment({\n"
+    "              issue_number: context.issue.number, owner: context.repo.owner, repo: context.repo.repo,\n"
+    "              body: '## repo-guard\\n\\n```\\n' + output.slice(0, 60000) + '\\n```',\n"
+    "            });\n"
+)
+
+
 def render_ci_workflow(threshold: str) -> str:
-    """Render the safe, packaged GitHub Actions pull-request workflow YAML."""
-    # Pass GitHub refs via `env:` instead of inline `${{ ... }}` in `run:` to
-    # prevent shell command injection (CWE-78) via crafted branch names.
-    return (
-        "name: AI Quality Check\n\n"
-        "on:\n"
-        "  pull_request:\n"
-        "    branches: [main, master, dev]\n\n"
-        "jobs:\n"
-        "  quality:\n"
-        "    runs-on: ubuntu-latest\n"
-        "    steps:\n"
-        "      - uses: actions/checkout@v4\n"
-        "        with:\n"
-        "          # --diff needs both sides of the comparison in the local clone.\n"
-        "          fetch-depth: 0\n\n"
-        "      - uses: actions/setup-python@v5\n"
-        "        with:\n"
-        "          python-version: '3.12'\n\n"
-        "      - name: Install repo-guard\n"
-        "        run: pip install repo-guard\n\n"
-        "      # Optional SAST pass: raises security recall without breaking CI if absent.\n"
-        "      - name: Install semgrep\n"
-        "        run: pipx install semgrep\n"
-        "        continue-on-error: true\n\n"
-        "      - name: Check changed files only\n"
-        "        env:\n"
-        "          BASE_REF: ${{ github.base_ref }}\n"
-        f'          THRESHOLD: "{threshold}"\n'
-        "        run: |\n"
-        "          set -o pipefail\n"
-        "          repo-guard check . \\\n"
-        '            --diff "origin/$BASE_REF...HEAD" \\\n'
-        '            --threshold "$THRESHOLD" \\\n'
-        "            2>&1 | tee check_output.txt\n\n"
-        "      - name: Comment on the pull request\n"
-        "        if: always()\n"
-        "        uses: actions/github-script@v7\n"
-        "        with:\n"
-        "          script: |\n"
-        "            const fs = require('fs');\n"
-        "            if (!fs.existsSync('check_output.txt')) return;\n"
-        "            const output = fs.readFileSync('check_output.txt', 'utf8');\n"
-        "            await github.rest.issues.createComment({\n"
-        "              issue_number: context.issue.number,\n"
-        "              owner: context.repo.owner,\n"
-        "              repo: context.repo.repo,\n"
-        "              body: '## repo-guard\\n\\n```\\n' + output.slice(0, 60000) + '\\n```',\n"
-        "            });\n"
-    )
+    """Render the SHA-pinned, least-privilege GitHub Actions PR workflow YAML."""
+    return _CI_WORKFLOW_TEMPLATE.replace("__THRESHOLD__", str(threshold))
 
 
 def _print_context_summary(res: dict[str, Any]) -> None:

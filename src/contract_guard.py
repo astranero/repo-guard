@@ -13,11 +13,12 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import bridge_registry
 
 _HTTP_METHODS = frozenset({"get", "post", "put", "delete", "patch", "head", "options"})
 _PROTO_PKG_RE = re.compile(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", re.M)
@@ -110,58 +111,113 @@ def _diff_openapi_path(path_key: str, old_item: Any, new_item: Any) -> list[dict
     return breaks
 
 
-def _run_oasdiff_breaking(old_spec: dict[str, Any], new_spec: dict[str, Any]) -> tuple[bool, list[dict[str, Any]]]:
-    binary = shutil.which("oasdiff")
-    if not binary:
-        return False, []
+_OASDIFF_CANONICAL_KIND = {
+    "endpoint-path-removed": "removed_path",
+    "api-path-removed": "removed_path",
+    "api-path-removed-without-deprecation": "removed_path",
+    "endpoint-method-removed": "removed_method",
+    "api-removed-without-deprecation": "removed_method",
+    "request-parameter-became-required": "added_required_param",
+    "new-required-request-header-property": "added_required_param",
+    "new-required-request-parameter": "added_required_param",
+    "response-property-removed": "removed_response_field",
+    "response-required-property-removed": "removed_response_field",
+}
+
+
+def _parse_oasdiff_items(stdout: str) -> list[dict[str, Any]]:
+    """Parse JSON breaking-change list emitted by `oasdiff breaking --format json`."""
+    try:
+        items = json.loads(stdout or "[]")
+    except ValueError:
+        return []
+    if not isinstance(items, list):
+        return []
+    return [
+        {
+            "kind": str(it.get("id") or "oasdiff_breaking"),
+            "path": str(it.get("path") or "*"),
+            "method": str(it.get("operation") or "*").lower(),
+            "detail": str(it.get("text") or "Breaking OpenAPI change detected by oasdiff."),
+            "engine": "oasdiff",
+        }
+        for it in items if isinstance(it, dict)
+    ]
+
+
+def _run_oasdiff_breaking(
+    old_spec: dict[str, Any],
+    new_spec: dict[str, Any],
+    policy: bridge_registry.BridgePolicy | None = None,
+) -> bridge_registry.BridgeResult:
+    """Invoke optional `oasdiff breaking` via `bridge_registry` and return a typed `BridgeResult`."""
+    eff_policy = policy if policy is not None else bridge_registry.BridgePolicy()
+    if not bridge_registry.should_run_bridge(eff_policy, "oasdiff"):
+        return bridge_registry.BridgeResult(tool="oasdiff", domain="contracts", available=bool(shutil.which("oasdiff")), mode="skipped")
+    timeout = bridge_registry.bridge_timeout(eff_policy, "oasdiff", fallback=15)
     with tempfile.TemporaryDirectory(prefix="rg-oasdiff-") as tmp:
         old_p, new_p = Path(tmp) / "old.json", Path(tmp) / "new.json"
         old_p.write_text(json.dumps(old_spec), encoding="utf-8")
         new_p.write_text(json.dumps(new_spec), encoding="utf-8")
-        try:
-            proc = subprocess.run(
-                [binary, "breaking", str(old_p), str(new_p), "--format", "json"],
-                capture_output=True, text=True, timeout=15, check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return False, []
-    try:
-        items = json.loads(proc.stdout or "[]")
-    except ValueError:
-        return True, []
-    out: list[dict[str, Any]] = []
-    if isinstance(items, list):
-        for it in items:
-            if isinstance(it, dict):
-                out.append({
-                    "kind": str(it.get("id") or "oasdiff_breaking"),
-                    "path": str(it.get("path") or "*"),
-                    "method": str(it.get("operation") or "*").lower(),
-                    "detail": str(it.get("text") or "Breaking OpenAPI change detected by oasdiff."),
-                })
-    return True, out
+        run = bridge_registry.run_cli_tool("oasdiff", ["breaking", str(old_p), str(new_p), "--format", "json"], timeout=timeout)
+    if not run.available or run.error:
+        return bridge_registry.BridgeResult(
+            tool="oasdiff", domain="contracts", available=run.available, mode="fallback",
+            elapsed_ms=run.elapsed_ms, error=run.error,
+        )
+    return bridge_registry.BridgeResult(
+        tool="oasdiff", domain="contracts", available=True, used=True, mode="oss",
+        findings=_parse_oasdiff_items(run.stdout), elapsed_ms=run.elapsed_ms,
+    )
+
+
+def _merge_openapi_breaks(
+    external: list[dict[str, Any]], builtin: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Union `oasdiff` (primary) and built-in OpenAPI breaking changes without dropping unique findings."""
+    merged: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    for item in external:
+        raw_kind = str(item.get("kind") or "")
+        canon = _OASDIFF_CANONICAL_KIND.get(raw_kind, raw_kind)
+        norm_item = {**item, "kind": canon, **({"oasdiff_id": raw_kind} if canon != raw_kind else {})}
+        key = (str(item.get("path") or "*"), str(item.get("method") or "*").lower(), canon)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            merged.append(norm_item)
+    for item in builtin:
+        tagged = {**item, "engine": "builtin"}
+        key = (str(tagged.get("path") or "*"), str(tagged.get("method") or "*").lower(), str(tagged.get("kind") or ""))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            merged.append(tagged)
+    return merged
 
 
 def diff_openapi_specs(
-    old_spec: dict[str, Any], new_spec: dict[str, Any], *, now_iso: str = "",
+    old_spec: dict[str, Any],
+    new_spec: dict[str, Any],
+    *,
+    now_iso: str = "",
+    bridge_policy: bridge_registry.BridgePolicy | None = None,
 ) -> dict[str, Any]:
     """Compare two OpenAPI 3.x specs for breaking changes and expired `x-sunset` endpoints."""
     today = now_iso or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     old_paths = old_spec.get("paths") if isinstance(old_spec.get("paths"), dict) else {}
     new_paths = new_spec.get("paths") if isinstance(new_spec.get("paths"), dict) else {}
-    breaks: list[dict[str, Any]] = []
+    builtin_breaks: list[dict[str, Any]] = []
     for path_key, old_item in old_paths.items():
         if path_key not in new_paths:
-            breaks.append({"kind": "removed_path", "path": path_key, "method": "*", "detail": f"Removed endpoint `{path_key}`."})
+            builtin_breaks.append({"kind": "removed_path", "path": path_key, "method": "*", "detail": f"Removed endpoint `{path_key}`."})
         else:
-            breaks.extend(_diff_openapi_path(path_key, old_item, new_paths.get(path_key)))
-    oasdiff_used, extra = _run_oasdiff_breaking(old_spec, new_spec)
-    if extra and not breaks:
-        breaks.extend(extra)
+            builtin_breaks.extend(_diff_openapi_path(path_key, old_item, new_paths.get(path_key)))
+    oas_res = _run_oasdiff_breaking(old_spec, new_spec, policy=bridge_policy)
+    breaks = _merge_openapi_breaks(oas_res.findings, builtin_breaks)
     return {
         "passed": len(breaks) == 0,
-        "oasdiff_available": bool(shutil.which("oasdiff")),
-        "oasdiff_used": oasdiff_used,
+        "oasdiff_available": oas_res.available,
+        "oasdiff_used": oas_res.used,
+        "engine": "oasdiff" if oas_res.used else "builtin",
         "breaking_changes": breaks,
         "expired_sunsets": _check_sunset_expiry(new_paths, today),
     }
@@ -224,49 +280,103 @@ def _diff_proto_messages(old_msgs: dict[str, dict[int, tuple[str, str]]], new_ms
     return breaks
 
 
-def _run_buf_breaking(old_text: str, new_text: str) -> tuple[bool, list[dict[str, Any]]]:
-    binary = shutil.which("buf")
-    if not binary:
-        return False, []
-    with tempfile.TemporaryDirectory(prefix="rg-buf-") as tmp:
-        old_d, new_d = Path(tmp) / "old", Path(tmp) / "new"
-        old_d.mkdir(); new_d.mkdir()
-        (old_d / "schema.proto").write_text(old_text, encoding="utf-8")
-        (new_d / "schema.proto").write_text(new_text, encoding="utf-8")
-        try:
-            proc = subprocess.run(
-                [binary, "breaking", str(new_d), "--against", str(old_d), "--error-format", "json"],
-                capture_output=True, text=True, timeout=15, check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return False, []
+def _parse_buf_ndjson(stdout: str) -> tuple[list[dict[str, Any]], bool]:
+    """Parse `buf breaking --error-format json` NDJSON, filtering `COMPILE` diagnostics."""
     out: list[dict[str, Any]] = []
-    for raw in (proc.stdout or "").splitlines():
+    had_compile_err = False
+    for raw in (stdout or "").splitlines():
         try:
             ev = json.loads(raw)
         except ValueError:
             continue
-        if isinstance(ev, dict) and ev.get("message"):
-            out.append({"kind": str(ev.get("type") or "buf_breaking"), "symbol": str(ev.get("path") or "schema.proto"), "detail": str(ev["message"])})
-    return True, out
+        if not isinstance(ev, dict) or not ev.get("message"):
+            continue
+        ev_type = str(ev.get("type") or "buf_breaking")
+        if ev_type.upper() == "COMPILE":
+            had_compile_err = True
+        else:
+            out.append({
+                "kind": ev_type, "symbol": str(ev.get("path") or "schema.proto"),
+                "detail": str(ev["message"]), "engine": "buf",
+            })
+    return out, had_compile_err
 
 
-def diff_proto_schemas(old_text: str, new_text: str) -> dict[str, Any]:
+def _run_buf_breaking(
+    old_text: str,
+    new_text: str,
+    policy: bridge_registry.BridgePolicy | None = None,
+) -> bridge_registry.BridgeResult:
+    """Invoke optional `buf breaking` via `bridge_registry` and return a typed `BridgeResult`."""
+    eff_policy = policy if policy is not None else bridge_registry.BridgePolicy()
+    if not bridge_registry.should_run_bridge(eff_policy, "buf"):
+        return bridge_registry.BridgeResult(tool="buf", domain="contracts", available=bool(shutil.which("buf")), mode="skipped")
+    timeout = bridge_registry.bridge_timeout(eff_policy, "buf", fallback=15)
+    with tempfile.TemporaryDirectory(prefix="rg-buf-") as tmp:
+        old_d, new_d = Path(tmp) / "old", Path(tmp) / "new"
+        old_d.mkdir()
+        new_d.mkdir()
+        (old_d / "schema.proto").write_text(old_text, encoding="utf-8")
+        (new_d / "schema.proto").write_text(new_text, encoding="utf-8")
+        run = bridge_registry.run_cli_tool(
+            "buf", ["breaking", str(new_d), "--against", str(old_d), "--error-format", "json"], timeout=timeout,
+        )
+    if not run.available or run.error:
+        return bridge_registry.BridgeResult(tool="buf", domain="contracts", available=run.available, mode="fallback", elapsed_ms=run.elapsed_ms, error=run.error)
+    out, had_compile_err = _parse_buf_ndjson(run.stdout)
+    if had_compile_err and not out:
+        return bridge_registry.BridgeResult(tool="buf", domain="contracts", available=True, used=False, mode="fallback", elapsed_ms=run.elapsed_ms)
+    return bridge_registry.BridgeResult(
+        tool="buf", domain="contracts", available=True, used=True, mode="oss", findings=out, elapsed_ms=run.elapsed_ms,
+    )
+
+
+def _merge_proto_breaks(
+    external: list[dict[str, Any]], builtin: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Union `buf` (primary) and built-in Protobuf breaking changes without dropping unique findings."""
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for item in external:
+        key = (str(item.get("kind") or ""), str(item.get("symbol") or ""), str(item.get("detail") or ""))
+        if key not in seen:
+            seen.add(key)
+            merged.append(item)
+    for item in builtin:
+        tagged = {**item, "engine": "builtin"}
+        key = (str(tagged.get("kind") or ""), str(tagged.get("symbol") or ""), str(tagged.get("detail") or ""))
+        if key not in seen:
+            seen.add(key)
+            merged.append(tagged)
+    return merged
+
+
+def diff_proto_schemas(
+    old_text: str,
+    new_text: str,
+    *,
+    bridge_policy: bridge_registry.BridgePolicy | None = None,
+) -> dict[str, Any]:
     """Compare two Protobuf/gRPC `.proto` definitions for wire-breaking schema changes."""
     old_p, new_p = _parse_proto(old_text), _parse_proto(new_text)
-    breaks: list[dict[str, Any]] = []
+    builtin_breaks: list[dict[str, Any]] = []
     if old_p["package"] and new_p["package"] and old_p["package"] != new_p["package"]:
-        breaks.append({"kind": "package_changed", "symbol": old_p["package"], "detail": f"Package changed `{old_p['package']}` -> `{new_p['package']}`."})
-    breaks.extend(_diff_proto_messages(old_p["messages"], new_p["messages"]))
+        builtin_breaks.append({"kind": "package_changed", "symbol": old_p["package"], "detail": f"Package changed `{old_p['package']}` -> `{new_p['package']}`."})
+    builtin_breaks.extend(_diff_proto_messages(old_p["messages"], new_p["messages"]))
     for rname, sig in old_p["rpcs"].items():
         if rname not in new_p["rpcs"]:
-            breaks.append({"kind": "removed_rpc", "symbol": rname, "detail": f"Removed RPC `{rname}`."})
+            builtin_breaks.append({"kind": "removed_rpc", "symbol": rname, "detail": f"Removed RPC `{rname}`."})
         elif new_p["rpcs"][rname] != sig:
-            breaks.append({"kind": "rpc_signature_changed", "symbol": rname, "detail": f"Changed RPC `{rname}` signature."})
-    buf_used, extra = _run_buf_breaking(old_text, new_text)
-    if extra and not breaks:
-        breaks.extend(extra)
-    return {"passed": len(breaks) == 0, "buf_available": bool(shutil.which("buf")), "buf_used": buf_used, "breaking_changes": breaks}
+            builtin_breaks.append({"kind": "rpc_signature_changed", "symbol": rname, "detail": f"Changed RPC `{rname}` signature."})
+    buf_res = _run_buf_breaking(old_text, new_text, policy=bridge_policy)
+    breaks = _merge_proto_breaks(buf_res.findings, builtin_breaks)
+    return {
+        "passed": len(breaks) == 0,
+        "buf_available": buf_res.available,
+        "buf_used": buf_res.used,
+        "engine": "buf" if buf_res.used else "builtin",
+        "breaking_changes": breaks,
+    }
 
 
 def _extract_then_targets(source: str) -> list[str]:

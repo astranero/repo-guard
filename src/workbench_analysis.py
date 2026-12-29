@@ -171,7 +171,7 @@ def emit_progress(
 
 def count_severities(findings: list[dict[str, Any]]) -> dict[str, int]:
     """Count findings grouped by normalized severity bucket."""
-    sev_counts = {"high": 0, "medium": 0, "low": 0, "info": 0}
+    sev_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
     for finding in findings:
         sev = str(finding.get("severity") or "low").lower()
         sev_counts[sev if sev in sev_counts else "low"] += 1
