@@ -45,7 +45,7 @@ Analysis, Architecture & Compliance:
                                       [--exposure internet_facing|internal|library|isolated]
   repo-guard quality|drift|arch|iac|ai-appsec|polyglot-taint|datalog|malware|value-stream [path] [--json]
   repo-guard sbom|spdx3|vex|csaf-vex|runtime-trace|verify-provenance|verify-secrets [path] [flags]
-  repo-guard symbols|jit-context|contracts|ai-guard|audit-agent-env|taste|reflect|baseline [path]
+  repo-guard symbols|jit-context|contracts|test-tampering|ai-guard|audit-agent-env|taste|reflect|baseline [path]
   repo-guard rule              add|list|remove      Manage promotable project-local custom rules
 
 Incremental Daemon, IDE LSP, Fleet, Bench & MCP:

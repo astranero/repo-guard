@@ -138,6 +138,7 @@ py-modules = [
     "taste_render",
     "taste_universal",
     "test_integrity",
+    "test_tampering",
     "toolchain_cli",
     "transitive_reachability",
     "ts_engine",

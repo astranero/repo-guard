@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -381,6 +382,30 @@ def _cmd_contracts(argv: list[str]) -> int:
     return 0 if rep.get("passed") else 1
 
 
+def _cmd_test_tampering(argv: list[str]) -> int:
+    """Run the diff-aware test-tampering gate (deleted tests, new skips, removed assertions)."""
+    import test_tampering
+
+    p = argparse.ArgumentParser(prog="repo-guard test-tampering")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--base", default="HEAD", help="Git base ref to compare against (default HEAD)")
+    p.add_argument("--head", default=None, help="Optional git head ref (default: working tree)")
+    p.add_argument("--json", dest="as_json", action="store_true")
+    args = p.parse_args(argv)
+    try:
+        rep = test_tampering.analyze_test_tampering(Path(args.path), base=args.base, head=args.head)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"repo-guard test-tampering: error: {exc}", file=sys.stderr)
+        return 2
+    s = rep["summary"]
+    _emit_json_or_summary(
+        rep, args.as_json,
+        f"Test tampering vs {args.base}: {'PASS' if rep['passed'] else 'FAIL'} ({s['deleted_tests']} deleted, "
+        f"{s['newly_skipped']} newly skipped, {s['assertions_removed']} assertion drop(s))",
+    )
+    return 0 if rep["passed"] else 1
+
+
 def _cmd_runtime_trace(argv: list[str]) -> int:
     """Ingest Tier-3 eBPF traces (Tetragon/Falco/Kubescape) against an SBOM and emit VEX."""
     import reporters
@@ -422,6 +447,7 @@ _V4_HANDLERS = {
     "symbols": _cmd_symbols,
     "jit-context": _cmd_jit_context,
     "contracts": _cmd_contracts,
+    "test-tampering": _cmd_test_tampering,
     "runtime-trace": _cmd_runtime_trace,
     "audit-agent-env": _cmd_audit_agent_env,
     "verify-provenance": _cmd_verify_provenance,
