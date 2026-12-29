@@ -13,6 +13,7 @@ Deterministic, no deps. Emits findings + a 0-100 structure score.
 """
 import argparse
 import json
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,8 @@ import gitignore_filter
 
 AGENTS_MAX_LINES = 150      # research: token-budget ceiling for context files
 BIG_FILE_LINES = 600        # a single file an agent must hold in context
+_ASSERT_RE = re.compile(r"\bassert\b|\.assert[A-Z]\w*|\bexpect\(")
+_TEST_FUNC_RE = re.compile(r"\bdef test_|\bit\(|\btest\(")
 
 CODE_EXTS = {'.py', '.ts', '.tsx', '.js', '.jsx', '.rs', '.go', '.java',
              '.c', '.h', '.cpp', '.rb', '.php', '.cs', '.kt', '.swift'}
@@ -109,6 +112,23 @@ def _check_context_files(root: Path, agents_max: int) -> list:
     return findings
 
 
+def _fast_line_count(filepath: Path, big_file: int) -> int:
+    """Count lines quickly via raw bytes, skipping files whose byte size cannot exceed `big_file`."""
+    try:
+        st = filepath.stat()
+    except OSError:
+        return 0
+    if st.st_size <= big_file:
+        return 0
+    try:
+        raw = filepath.read_bytes()
+    except OSError:
+        return 0
+    if not raw:
+        return 0
+    return raw.count(b"\n") + (0 if raw.endswith(b"\n") else 1)
+
+
 def _scan_large_and_test_files(root: Path, big_file: int) -> tuple[list, list, list]:
     """Walk code files, flag oversized files, and return `(large_findings, src_files, test_files)`."""
     findings, src_files, test_files = [], [], []
@@ -119,10 +139,7 @@ def _scan_large_and_test_files(root: Path, big_file: int) -> tuple[list, list, l
     for filepath in candidates:
         name = filepath.name.lower()
         (test_files if ("test" in name or "spec" in name) else src_files).append(filepath)
-        try:
-            line_count = len(filepath.read_text(errors="replace").splitlines())
-        except OSError:
-            continue
+        line_count = _fast_line_count(filepath, big_file)
         if line_count > big_file:
             findings.append(StructureFinding(
                 "low", "structure",
@@ -132,8 +149,7 @@ def _scan_large_and_test_files(root: Path, big_file: int) -> tuple[list, list, l
     return findings, src_files, test_files
 
 
-def analyze_structure(root: Path, cfg: dict = None) -> list:
-    """Audit repository structure, AI context files, god-files, and test health."""
+def _analyze_structure_with_count(root: Path, cfg: dict | None = None) -> tuple[list, int]:
     root = Path(root)
     scfg = (cfg or {}).get("structure", {})
     agents_max = scfg.get("agents_max_lines", AGENTS_MAX_LINES)
@@ -143,6 +159,12 @@ def analyze_structure(root: Path, cfg: dict = None) -> list:
     large_findings, src_files, test_files = _scan_large_and_test_files(root, big_file)
     findings.extend(large_findings)
     findings.extend(_testing_findings(src_files, test_files, cfg))
+    return findings, len(src_files) + len(test_files)
+
+
+def analyze_structure(root: Path, cfg: dict = None) -> list:
+    """Audit repository structure, AI context files, god-files, and test health."""
+    findings, _ = _analyze_structure_with_count(root, cfg)
     return findings
 
 
@@ -171,15 +193,14 @@ def _testing_findings(src_files: list, test_files: list, cfg: dict = None) -> li
 
     # Assertion density — guards against coverage-theater tests that execute code
     # but assert nothing.
-    import re as _re
     asserts = test_funcs = 0
     for f in test_files:
         try:
             text = f.read_text(errors="replace")
         except OSError:
             continue
-        asserts += len(_re.findall(r'\bassert\b|\.assert[A-Z]\w*|\bexpect\(', text))
-        test_funcs += len(_re.findall(r'\bdef test_|\bit\(|\btest\(', text))
+        asserts += len(_ASSERT_RE.findall(text))
+        test_funcs += len(_TEST_FUNC_RE.findall(text))
     if test_funcs > 0:
         density = asserts / test_funcs
         if density < min_density:
@@ -209,6 +230,30 @@ def score(findings: list, num_files: int = 0) -> float:
     return max(0.0, 100.0 - deduction)
 
 
+def run_json_report(argv: list[str] | tuple[str, ...]) -> dict:
+    """Thread-safe in-process JSON report runner (avoids subprocess fork and double walk)."""
+    parser = argparse.ArgumentParser(description="Audit repo structure for AI-agent readiness")
+    parser.add_argument("path", nargs="?", default=".")
+    parser.add_argument("--json", action="store_true")
+    try:
+        args = parser.parse_args(list(argv))
+    except SystemExit:
+        return {}
+    root = Path(args.path).resolve()
+    if not root.is_dir():
+        return {}
+    import config as _config
+    cfg = _config.load(root)
+    raw_findings, n_files = _analyze_structure_with_count(root, cfg)
+    findings = _config.filter_disabled(cfg, raw_findings)
+    s = score(findings, n_files)
+    return {
+        "project_name": root.name, "score": round(s, 1),
+        "findings": [f.to_dict() for f in findings],
+        "metadata": {"total_findings": len(findings), "files": n_files, "advisory": True},
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description="Audit repo structure for AI-agent readiness")
     parser.add_argument("path", nargs="?", default=".")
@@ -220,13 +265,8 @@ def main():
         sys.exit(2)
     import config as _config
     cfg = _config.load(root)
-    findings = _config.filter_disabled(cfg, analyze_structure(root, cfg))
-    n_files = len(gitignore_filter.walk_files(
-        root,
-        extensions=CODE_EXTS,
-        exclude_dirs=EXCLUDE_DIRS,
-        respect_gitignore=True,
-    ))
+    raw_findings, n_files = _analyze_structure_with_count(root, cfg)
+    findings = _config.filter_disabled(cfg, raw_findings)
     s = score(findings, n_files)
     if args.json:
         print(json.dumps({

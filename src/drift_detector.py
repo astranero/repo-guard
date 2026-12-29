@@ -527,6 +527,28 @@ _build_parser = drift_clones.build_drift_parser
 _print_text = drift_clones.print_drift_text
 
 
+def run_json_report(argv: list[str] | tuple[str, ...]) -> dict[str, Any]:
+    """Thread-safe in-process JSON report runner (avoids subprocess fork from `ai_repo_cli`)."""
+    try:
+        args = drift_clones.build_drift_parser().parse_args(list(argv))
+    except SystemExit:
+        return {}
+    raw_target = args.dir_path or args.path or "."
+    target = Path(raw_target).resolve()
+    if not target.exists():
+        return {}
+    single_file: Path | None = target if target.is_file() else None
+    root = target.parent if single_file is not None else target
+    try:
+        files, explicit_files = drift_clones.discover_drift_files(args, root, single_file, ANALYZABLE_EXTS)
+    except SystemExit:
+        return {}
+    report = DriftDetector(root).analyze_files(files, respect_gitignore=not explicit_files)
+    if single_file is not None:
+        report.project_name = single_file.name
+    return report.to_dict()
+
+
 def main() -> None:
     """CLI entrypoint for `drift_detector` (`repo-guard drift`)."""
     args = drift_clones.build_drift_parser().parse_args()

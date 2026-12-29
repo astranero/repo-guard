@@ -18,20 +18,24 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
-import check_runner
-import cli_scaffolding
-import reporters
-
 MODULE_CMDS = {
     "taste": "taste_extractor", "quality": "slop_detector",
     "slop": "slop_detector", "lint": "slop_detector", "drift": "drift_detector",
 }
-SCAFFOLD_CMDS = {
-    "init": cli_scaffolding.cmd_init, "ci": cli_scaffolding.cmd_ci,
-    "sync": cli_scaffolding.cmd_sync, "health": cli_scaffolding.cmd_health,
-    "new": cli_scaffolding.cmd_new, "create": cli_scaffolding.cmd_new,
-    "migrate": cli_scaffolding.cmd_migrate,
+_SCAFFOLD_MAP = {
+    "init": "cmd_init", "ci": "cmd_ci", "sync": "cmd_sync", "health": "cmd_health",
+    "new": "cmd_new", "create": "cmd_new", "migrate": "cmd_migrate",
 }
+_CHECK_RUNNER_NAMES = (
+    "SEVERITY_ORDER", "NON_BLOCKING_HIGH_CATEGORIES", "SECURITY_CATEGORIES",
+    "parse_check_args", "has_blocking_high", "evaluate_check_gates", "validate_target_dir",
+    "collect_detector_findings", "run_sca_check_full", "run_sca_check", "run_ai_guard_and_sbom",
+    "compute_security_score", "collect_gate_reasons", "apply_baseline_and_sort", "format_report_score",
+    "finalize_maintainability", "evaluate_maintainability", "print_maintainability", "capture_coverage",
+    "has_no_source", "errored_detectors", "attach_snippets", "assemble_check_context",
+)
+_CHECK_RUNNER_ATTRS = {f"_{n}": n for n in _CHECK_RUNNER_NAMES}
+_INPROC_JSON_MODULES = frozenset({"slop_detector", "drift_detector", "structure_detector"})
 
 USAGE = """repo-guard v4.0 (alias: ai-repo) — Local-First AI-Native Code Quality, AppSec, Architecture & Supply-Chain Workbench
 
@@ -66,64 +70,47 @@ Scaffolding & Readiness (pure Python, cross-platform):
 Run `repo-guard <cmd> --help` for full options. Flags may appear before or after path.
 """
 
-# Facade re-exports preserved for Workbench (`dashboard_server`) and regression tests.
-_SEVERITY_ORDER = check_runner.SEVERITY_ORDER
-_NON_BLOCKING_HIGH_CATEGORIES = check_runner.NON_BLOCKING_HIGH_CATEGORIES
-_SECURITY_CATEGORIES = check_runner.SECURITY_CATEGORIES
-_parse_check_args = check_runner.parse_check_args
-_has_blocking_high = check_runner.has_blocking_high
-_evaluate_check_gates = check_runner.evaluate_check_gates
-_validate_target_dir = check_runner.validate_target_dir
-_collect_detector_findings = check_runner.collect_detector_findings
-_run_sca_check_full = check_runner.run_sca_check_full
-_run_sca_check = check_runner.run_sca_check
-_run_ai_guard_and_sbom = check_runner.run_ai_guard_and_sbom
-_compute_security_score = check_runner.compute_security_score
-_collect_gate_reasons = check_runner.collect_gate_reasons
-_apply_baseline_and_sort = check_runner.apply_baseline_and_sort
-_format_report_score = check_runner.format_report_score
-_finalize_maintainability = check_runner.finalize_maintainability
-_evaluate_maintainability = check_runner.evaluate_maintainability
-_print_maintainability = check_runner.print_maintainability
-_capture_coverage = check_runner.capture_coverage
-_has_no_source = check_runner.has_no_source
-_errored_detectors = check_runner.errored_detectors
-_attach_snippets = check_runner.attach_snippets
-_assemble_check_context = check_runner.assemble_check_context
+# Facade re-exports preserved lazily via PEP 562 `__getattr__` for fast CLI startup.
+
+_SCAFFOLD_CMDS_CACHE: dict[str, Any] | None = None
+
+
+def _get(name: str) -> Any:
+    return getattr(sys.modules[__name__], name)
+
+
+def __getattr__(name: str) -> Any:
+    global _SCAFFOLD_CMDS_CACHE
+    if name == "SCAFFOLD_CMDS":
+        if _SCAFFOLD_CMDS_CACHE is None:
+            import cli_scaffolding as _cs
+            _SCAFFOLD_CMDS_CACHE = {k: getattr(_cs, v) for k, v in _SCAFFOLD_MAP.items()}
+        return _SCAFFOLD_CMDS_CACHE
+    if name == "check_runner":
+        import check_runner
+        return check_runner
+    if name == "cli_scaffolding":
+        import cli_scaffolding
+        return cli_scaffolding
+    if name == "reporters":
+        import reporters
+        return reporters
+    if target := _CHECK_RUNNER_ATTRS.get(name):
+        import check_runner as _cr
+        return getattr(_cr, target)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
-    "MODULE_CMDS",
-    "SCAFFOLD_CMDS",
-    "USAGE",
-    "_apply_baseline_and_sort",
-    "_assemble_check_context",
-    "_attach_snippets",
-    "_capture_coverage",
-    "_collect_detector_findings",
-    "_collect_gate_reasons",
-    "_compute_security_score",
-    "_errored_detectors",
-    "_evaluate_check_gates",
-    "_evaluate_maintainability",
-    "_finalize_maintainability",
-    "_format_report_score",
-    "_has_blocking_high",
-    "_has_no_source",
-    "_normalize",
-    "_parse_check_args",
-    "_print_findings",
-    "_print_maintainability",
-    "_run_ai_guard_and_sbom",
-    "_run_core_detectors",
-    "_run_module",
-    "_run_module_json",
-    "_run_sca_check",
-    "_run_sca_check_full",
-    "_validate_target_dir",
-    "_write_optional_artifacts",
-    "cmd_baseline",
-    "cmd_check",
-    "main",
+    "MODULE_CMDS", "SCAFFOLD_CMDS", "USAGE",
+    "_apply_baseline_and_sort", "_assemble_check_context", "_attach_snippets",
+    "_capture_coverage", "_collect_detector_findings", "_collect_gate_reasons",
+    "_compute_security_score", "_errored_detectors", "_evaluate_check_gates",
+    "_evaluate_maintainability", "_finalize_maintainability", "_format_report_score",
+    "_has_blocking_high", "_has_no_source", "_normalize", "_parse_check_args",
+    "_print_findings", "_print_maintainability", "_run_ai_guard_and_sbom",
+    "_run_core_detectors", "_run_module", "_run_module_json", "_run_sca_check",
+    "_run_sca_check_full", "_validate_target_dir", "_write_optional_artifacts",
+    "cmd_baseline", "cmd_check", "main",
 ]
 
 
@@ -154,7 +141,15 @@ def _run_module(module: str, args: Sequence[str]) -> int:
 
 
 def _run_module_json(module: str, args: Sequence[str]) -> dict[str, Any]:
-    """Run a detector module via `-m` and return its parsed `--json` output."""
+    """Run a core detector in-process (zero subprocess fork) or fall back to `-m`."""
+    if module in _INPROC_JSON_MODULES:
+        try:
+            mod = __import__(module)
+            runner = getattr(mod, "run_json_report", None)
+            if runner is not None:
+                return runner([*args, "--json"])
+        except Exception:
+            return {}
     env = os.environ.copy()
     src_dir = str(Path(__file__).resolve().parent)
     env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
@@ -201,6 +196,7 @@ def _print_check_notes(
     total_issues: int,
 ) -> list[str]:
     """Print diagnostic notes for a check run and return errored detector names."""
+    import check_runner
     errored = check_runner.errored_detectors(reports)
     if errored:
         print(f"⚠ could not run: {', '.join(errored)} (see stderr — e.g. no analyzable files, or a crash)")
@@ -258,6 +254,7 @@ def _format_sarif_with_optional_baseline(
 ) -> str:
     """Format SARIF 2.1.0, upgrading to AST-anchored baselineState diff when baseline is provided."""
     if not baseline_sarif:
+        import reporters
         return reporters.format_sarif(findings, root=tpath)
     import ci_gates
     doc = ci_gates.build_enhanced_sarif(findings, root=tpath, baseline_sarif=Path(baseline_sarif))
@@ -273,6 +270,7 @@ def _write_compliance_artifacts(
     inventory = context.get("inventory")
     if inventory is None:
         return
+    import reporters
     if getattr(parsed, "sbom_path", None):
         doc = _build_sbom_doc(
             inventory,
@@ -301,10 +299,12 @@ def _write_optional_artifacts(
 ) -> None:
     """Write optional `--sarif`, `--sbom`, `--vex`, `--csaf-vex`, and `--html` report files."""
     if parsed.sarif_path:
+        import reporters
         sarif_text = _format_sarif_with_optional_baseline(findings, tpath, getattr(parsed, "baseline_sarif", None))
         reporters.write_report_file(parsed.sarif_path, sarif_text)
     _write_compliance_artifacts(parsed, tpath, context)
     if parsed.html_path:
+        import reporters
         meta = {
             "diff_range": parsed.diff_range, "baselined": context["baselined"],
             "threshold": parsed.threshold, "sca_skipped": bool(parsed.no_sca),
@@ -331,6 +331,7 @@ def _print_text_check_summary(
     context: dict[str, Any],
 ) -> None:
     """Print consolidated text health scores, notes, artifact paths, and findings."""
+    import check_runner
     scores = context["scores"]
     q_disp, _ = check_runner.format_report_score(reports["quality"])
     d_disp, _ = check_runner.format_report_score(reports["drift"])
@@ -368,6 +369,7 @@ def _emit_check_output(
     """Emit check report in text, JSON, SARIF, or agent-plan format and write artifacts."""
     _write_optional_artifacts(parsed, tpath, findings, context)
     if parsed.output_format == "sarif":
+        import reporters
         print(reporters.format_sarif(findings, root=tpath))
         return
     if parsed.output_format == "agent-plan":
@@ -390,12 +392,12 @@ def _emit_check_output(
 
 def cmd_check(args: Sequence[str]) -> int:
     """Run every check at once and emit consolidated text, JSON, SARIF, SBOM, or HTML output."""
-    parsed, exit_code = _parse_check_args(args)
+    parsed, exit_code = _get("_parse_check_args")(args)
     if exit_code is not None:
         return exit_code
 
     target = parsed.dir_path or parsed.path or "."
-    tpath = _validate_target_dir(target)
+    tpath = _get("_validate_target_dir")(target)
     if tpath is None:
         return 2
 
@@ -409,7 +411,7 @@ def cmd_check(args: Sequence[str]) -> int:
         target, parsed.diff_range, skip_ext_sast, parsed.security_timeout,
     )
     try:
-        findings, context = _assemble_check_context(parsed, tpath, reports, cfg)
+        findings, context = _get("_assemble_check_context")(parsed, tpath, reports, cfg)
     except (FileNotFoundError, PermissionError, ValueError) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 2
@@ -427,12 +429,13 @@ def cmd_baseline(args: Sequence[str]) -> int:
     parser.add_argument("--dir", dest="dir_path", default=None, help="Project directory alias")
     parser.add_argument("--no-security", action="store_true", help="Skip Semgrep SAST pass")
     parser.add_argument("--security-timeout", type=int, default=60, help="Semgrep timeout")
+    import cli_scaffolding
     parsed, exit_code = cli_scaffolding.parse_args(parser, args)
     if exit_code is not None:
         return exit_code
 
     target = parsed.dir_path or parsed.path or "."
-    tpath = _validate_target_dir(target)
+    tpath = _get("_validate_target_dir")(target)
     if tpath is None:
         return 2
 
@@ -468,6 +471,7 @@ def _cmd_reflect(args: Sequence[str]) -> int:
     parser.add_argument("--diff", "-d", dest="diff_range", default=None, help="Git diff range")
     parser.add_argument("--no-security", action="store_true", help="Skip Semgrep SAST pass")
     parser.add_argument("--security-timeout", type=int, default=None, help="Semgrep timeout")
+    import cli_scaffolding
     parsed, exit_code = cli_scaffolding.parse_args(parser, args)
     if exit_code is not None:
         return exit_code
@@ -494,6 +498,7 @@ def _cmd_reflect(args: Sequence[str]) -> int:
 
 def _cmd_mcp_pin(rest: list[str]) -> int:
     """Pin MCP configs into `.repo-guard/mcp-lock.json` and report pinned server count."""
+    import cli_scaffolding
     p = argparse.ArgumentParser(prog="repo-guard mcp-pin", description="Pin MCP configs into .repo-guard/mcp-lock.json.")
     p.add_argument("path", nargs="?", default=".", help="Project root directory (default: .)")
     parsed, rc = cli_scaffolding.parse_args(p, rest)
@@ -507,6 +512,7 @@ def _cmd_mcp_pin(rest: list[str]) -> int:
 
 def _cmd_mcp_serve(rest: list[str]) -> int:
     """Launch native MCP JSON-RPC 2.0 stdio server."""
+    import cli_scaffolding
     p = argparse.ArgumentParser(prog="repo-guard mcp-serve", description="Start the native 16-tool MCP JSON-RPC 2.0 stdio server.")
     p.add_argument("workspace", nargs="?", default=".", help="Workspace root directory (default: .)")
     parsed, rc = cli_scaffolding.parse_args(p, rest)
@@ -548,8 +554,13 @@ def main() -> int:
         sys.stdout.write(USAGE)
         return 0
     if argv[0] in ("-V", "--version", "version"):
-        import sarif_reporter
-        print(f"repo-guard {sarif_reporter.get_tool_version()}")
+        from importlib import metadata as _meta
+        try:
+            ver = _meta.version("repo-guard")
+        except _meta.PackageNotFoundError:
+            import sarif_reporter
+            ver = sarif_reporter.get_tool_version()
+        print(f"repo-guard {ver}")
         return 0
 
     cmd, rest = argv[0], argv[1:]
@@ -566,8 +577,8 @@ def main() -> int:
         return _run_module(MODULE_CMDS[cmd], rest)
     if cmd == "reflect":
         return _cmd_reflect(rest)
-    if cmd in SCAFFOLD_CMDS:
-        return SCAFFOLD_CMDS[cmd](rest)
+    if cmd in _SCAFFOLD_MAP:
+        return _get("SCAFFOLD_CMDS")[cmd](rest)
 
     sys.stderr.write(f"Unknown command: {cmd}\n\n{USAGE}")
     return 2

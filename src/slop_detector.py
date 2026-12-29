@@ -286,6 +286,27 @@ def _emit_report(report: SlopReport, root: Path, args: argparse.Namespace) -> No
         _print_text(report, args.threshold)
 
 
+def run_json_report(argv: list[str] | tuple[str, ...]) -> dict[str, Any]:
+    """Thread-safe in-process JSON report runner (avoids subprocess fork from `ai_repo_cli`)."""
+    try:
+        args = _build_parser().parse_args(list(argv))
+    except SystemExit:
+        return {}
+    raw_target = args.dir_path or args.path or "."
+    target = Path(raw_target).resolve()
+    if not target.exists():
+        return {}
+    single_file: Path | None = target if target.is_file() else None
+    root = target.parent if single_file is not None else target
+    taste_profile = _load_taste_baseline(root, args.baseline)
+    try:
+        files = _discover_target_files(args, root, single_file)
+    except SystemExit:
+        return {}
+    report = _run_analysis(root, single_file, files, taste_profile, args)
+    return report.to_dict()
+
+
 def main() -> None:
     """CLI entrypoint for `slop_detector` (`repo-guard quality`)."""
     args = _build_parser().parse_args()
