@@ -20,6 +20,7 @@ from typing import Any
 import contract_catalog as _cc
 import contract_catalog_diff as _ccd
 import contract_guard as _cg
+import contract_perf as _cp
 import gitignore_filter
 
 _PY_EXTS = frozenset({".py"})
@@ -345,11 +346,8 @@ def _walk_json_pointer(doc: Any, pointer: str) -> Any:
     cur = doc
     for raw in (p for p in pointer.lstrip("/").split("/") if p):
         key = raw.replace("~1", "/").replace("~0", "~")
-        if isinstance(cur, dict) and key in cur:
-            cur = cur[key]
-        elif isinstance(cur, list) and key.isdigit() and int(key) < len(cur):
-            cur = cur[int(key)]
-        else:
+        cur = cur[key] if isinstance(cur, dict) and key in cur else (cur[int(key)] if isinstance(cur, list) and key.isdigit() and int(key) < len(cur) else {})
+        if cur == {}:
             return {}
     return cur
 
@@ -508,6 +506,23 @@ def _find_field_accesses(rel_posix: str, text: str, targets: set[str]) -> list[t
     return sorted(hits)
 
 
+def _scan_consumer_removed_fields(
+    api: dict[str, Any], cname: str, files: list[tuple[str, str]], by_field: dict[str, tuple[str, str]], targets: set[str],
+) -> list[dict[str, Any]]:
+    hits: list[dict[str, Any]] = []
+    for rel_posix, text in files:
+        if not any(t in text for t in targets):
+            continue
+        for line, fld in _find_field_accesses(rel_posix, text, targets):
+            pkey, method = by_field[fld]
+            f = _ccd.make_contract_finding(
+                "consumer-optional-field-removed", "high", rel_posix, cname,
+                f"Consumer `{cname}` accesses optional response property `{fld}` removed from API `{api['name']}` (`{method.upper()} {pkey}`).",
+                f"Restore optional property `{fld}` on `{api['name']}` or migrate `{cname}` before removal.",
+            )
+            hits.append({**f, "line": line, "api": api["name"], "api_ref": api["ref"], "consumer": cname, "field": fld, "path": pkey, "method": method})
+    return hits
+
 def _check_consumer_optional_fields(
     openapi_diffs: list[tuple[dict[str, Any], Path, Path]], svc_files: dict[str, list[tuple[str, str]]],
 ) -> list[dict[str, Any]]:
@@ -520,17 +535,8 @@ def _check_consumer_optional_fields(
         by_field = {fld: (pkey, method) for pkey, method, fld in rem_items}
         targets = set(by_field)
         for cname in consumers:
-            for rel_posix, text in svc_files.get(cname, ()):
-                for line, fld in _find_field_accesses(rel_posix, text, targets):
-                    pkey, method = by_field[fld]
-                    f = _ccd.make_contract_finding(
-                        "consumer-optional-field-removed", "high", rel_posix, cname,
-                        f"Consumer `{cname}` accesses optional response property `{fld}` removed from API `{api['name']}` (`{method.upper()} {pkey}`).",
-                        f"Restore optional property `{fld}` on `{api['name']}` or migrate `{cname}` before removal.",
-                    )
-                    hits.append({**f, "line": line, "api": api["name"], "api_ref": api["ref"], "consumer": cname, "field": fld, "path": pkey, "method": method})
+            hits.extend(_scan_consumer_removed_fields(api, cname, svc_files.get(cname, ()), by_field, targets))
     return hits
-
 
 def _scan_service_sources(root: Path, services: list[_ServiceInfo]) -> tuple[dict[str, list[tuple[str, str]]], int]:
     svc_files, total_files = {}, 0
@@ -538,23 +544,23 @@ def _scan_service_sources(root: Path, services: list[_ServiceInfo]) -> tuple[dic
         svc_root = (root / svc.dir_rel) if svc.dir_rel else None
         if svc_root is None or not svc_root.is_dir():
             continue
-        loaded: list[tuple[str, str]] = []
+        loaded = []
         for fp in gitignore_filter.walk_files(svc_root, extensions=_SOURCE_EXTS, exclude_dirs=_EXCLUDE_DIRS, respect_gitignore=True):
             try:
                 loaded.append((fp.resolve().relative_to(root).as_posix(), fp.read_text(encoding="utf-8", errors="replace")))
             except OSError:
                 continue
-        svc_files[svc.name] = loaded
-        total_files += len(loaded)
+        svc_files[svc.name], total_files = loaded, total_files + len(loaded)
     return svc_files, total_files
-
 
 def _scan_one_service(
     svc: _ServiceInfo, files: list[tuple[str, str]], ctx: dict[str, Any], db_env_reads: dict[str, dict[str, tuple[str, int]]],
+    scan_cache: _cp.BoundaryScanCache | None = None,
 ) -> list[dict[str, Any]]:
     hits: list[dict[str, Any]] = []
     for rel_posix, text in files:
-        imports, envs = (_scan_python_file if PurePosixPath(rel_posix).suffix.lower() in _PY_EXTS else _scan_js_file)(rel_posix, text)
+        scanner = _scan_python_file if PurePosixPath(rel_posix).suffix.lower() in _PY_EXTS else _scan_js_file
+        imports, envs = _cp.scan_boundary_file_cached(scan_cache, rel_posix, text, scanner)
         hits.extend(_check_file_imports(svc, rel_posix, imports, ctx["services"], ctx["client_paths"]))
         hits.extend(_check_undeclared_envs(svc, rel_posix, envs, ctx["base_url_envs"]))
         for line, var in envs:
@@ -562,17 +568,13 @@ def _scan_one_service(
                 db_env_reads.setdefault(var, {}).setdefault(svc.name, (rel_posix, line))
     return hits
 
-
 def _summarize_boundaries(has_catalog: bool, services_count: int, files_count: int, findings: list[dict[str, Any]]) -> dict[str, Any]:
-    counts = {
-        "cross_service_imports": sum(1 for f in findings if f["rule_id"].endswith("/cross-service-import")),
-        "shared_database_ownership": sum(1 for f in findings if f["rule_id"].endswith("/shared-database-ownership")),
-        "undeclared_base_url_env": sum(1 for f in findings if f["rule_id"].endswith("/undeclared-base-url-env")),
-        "consumer_optional_field_removed": sum(1 for f in findings if f["rule_id"].endswith("/consumer-optional-field-removed")),
-        "total_findings": len(findings), "high_findings": sum(1 for f in findings if f["severity"] in ("critical", "high")),
-    }
+    counts = {k: sum(1 for f in findings if f["rule_id"].endswith(s)) for k, s in (
+        ("cross_service_imports", "/cross-service-import"), ("shared_database_ownership", "/shared-database-ownership"),
+        ("undeclared_base_url_env", "/undeclared-base-url-env"), ("consumer_optional_field_removed", "/consumer-optional-field-removed"),
+    )}
+    counts.update({"total_findings": len(findings), "high_findings": sum(1 for f in findings if f["severity"] in ("critical", "high"))})
     return {"has_catalog": has_catalog, "services_scanned": services_count, "files_scanned": files_count, "summary": counts, "findings": findings, "passed": counts["high_findings"] == 0}
-
 
 def analyze_service_boundaries(
     root: Path | str, *, catalog: dict[str, Any] | None = None,
@@ -587,8 +589,9 @@ def analyze_service_boundaries(
     svc_files, total_files = _scan_service_sources(root_path, services)
     ctx = {"services": services, "client_paths": client_paths, "base_url_envs": _build_base_url_env_map(cat, services)}
     findings, db_env_reads = _check_shared_db_annotations(services), {}
-    for svc in services:
-        findings.extend(_scan_one_service(svc, svc_files.get(svc.name, ()), ctx, db_env_reads))
+    with _cp.BoundaryScanCache() as scan_cache:
+        for svc in services:
+            findings.extend(_scan_one_service(svc, svc_files.get(svc.name, ()), ctx, db_env_reads, scan_cache))
     findings.extend(_check_shared_db_envs(db_env_reads))
     if openapi_diffs:
         findings.extend(_check_consumer_optional_fields(openapi_diffs, svc_files))

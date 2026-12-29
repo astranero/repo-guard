@@ -10,18 +10,21 @@ MAJOR version bump + `agent-os.dev/adr` annotation governance.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import fnmatch
 import io
+import os
 import posixpath
 import re
-import subprocess
 import tarfile
 import tempfile
+import threading
 from collections import deque
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 import contract_guard as _cg
+import contract_perf as _cp
 
 _RULE = "repo-guard/contracts/"
 _CATALOG_NAMES = frozenset({"catalog-info.yaml", "catalog-info.yml"})
@@ -52,37 +55,15 @@ def make_contract_finding(rule: str, severity: str, rel: str, entity: str, messa
 
 def _empty_catalog(root_path: Path) -> dict[str, Any]:
     return {
-        "root": str(root_path), "has_catalog": False, "catalog_files": [],
+        "root": str(root_path), "has_catalog": False, "catalog_files": [], "providers": {}, "consumers": {}, "findings": [], "passed": True,
         "entities": {"domains": [], "systems": [], "components": [], "apis": [], "locations": []},
-        "providers": {}, "consumers": {}, "findings": [],
         "summary": {"catalog_files": 0, "domains": 0, "systems": 0, "components": 0, "apis": 0, "locations": 0, "errors": 0, "warnings": 0},
-        "passed": True,
     }
 
 
-def _validate_git_ref(git_root: Path, ref: str) -> None:
-    if not ref or ref.startswith("-") or any(c.isspace() for c in ref):
-        raise ValueError(f"Invalid git ref: {ref!r}")
-    res = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
-        cwd=git_root, capture_output=True, text=True, timeout=30, check=False,
-    )
-    if res.returncode != 0:
-        raise ValueError(f"Unknown git ref {ref!r}")
-
-
-def _resolve_git_root(root: Path) -> Path:
-    res = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, capture_output=True, text=True, timeout=30, check=False)
-    if res.returncode != 0 or not res.stdout.strip():
-        raise ValueError(f"Directory is not inside a git repository: {root}")
-    return Path(res.stdout.strip()).resolve()
-
-
-def _git_ls_tree(git_root: Path, ref: str) -> set[str]:
-    proc = subprocess.run(["git", "ls-tree", "-r", "--name-only", "-z", ref], cwd=git_root, capture_output=True, timeout=60, check=False)
-    if proc.returncode != 0:
-        raise ValueError(f"git ls-tree failed for {ref}: {proc.stderr.decode('utf-8', errors='replace').strip()[:300]}")
-    return {p for p in proc.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p}
+_validate_git_ref = _cp.validate_git_ref
+_resolve_git_root = _cp.resolve_git_root
+_git_ls_tree = _cp.git_ls_tree_names
 
 
 def extract_tar_safely(tar_bytes: bytes, dest: Path) -> None:
@@ -105,38 +86,20 @@ def extract_tar_safely(tar_bytes: bytes, dest: Path) -> None:
 
 
 def _materialize_paths(git_root: Path, ref: str, paths: list[str], dest: Path, cache: set[str]) -> None:
-    """Materialize repo-relative files or directories at git `ref` via list-form `git archive`."""
-    todo = sorted({p for p in paths if p and p not in cache})
-    for idx in range(0, len(todo), 150):
-        batch = todo[idx : idx + 150]
-        proc = subprocess.run(["git", "archive", "--format=tar", ref, "--", *batch], cwd=git_root, capture_output=True, timeout=60, check=False)
-        if proc.returncode != 0:
-            raise ValueError(f"git archive failed for {ref}:{batch[0]}: {proc.stderr.decode('utf-8', errors='replace').strip()[:300]}")
-        extract_tar_safely(proc.stdout, dest)
-        cache.update(batch)
-
+    _cp.materialize_git_paths(git_root, ref, paths, dest, cache, extract_tar_safely)
 
 def _norm_repo_rel(base_dir: str, rel_ref: str) -> str | None:
     joined = posixpath.normpath(posixpath.join(base_dir, rel_ref)) if base_dir else posixpath.normpath(rel_ref)
-    if not joined or joined == "." or joined.startswith(("/", "../")) or joined == "..":
-        return None
-    return joined
-
+    return None if (not joined or joined in (".", "..") or joined.startswith(("/", "../"))) else joined
 
 def _glob_tracked(cat_dir: str, target: str, scope_prefix: str, tracked: set[str]) -> list[str]:
-    if target.startswith("/") or ".." in PurePosixPath(target).parts:
-        return []
-    pattern = _norm_repo_rel(cat_dir, target)
-    if not pattern:
+    if target.startswith("/") or ".." in PurePosixPath(target).parts or not (pattern := _norm_repo_rel(cat_dir, target)):
         return []
     return sorted(p for p in tracked if p.startswith(scope_prefix) and fnmatch.fnmatch(p, pattern))
 
 
 def _resolve_location_tracked(cat_rel: str, raw: str, scope_prefix: str, tracked: set[str]) -> list[str]:
-    if raw.startswith(("http://", "https://", "url:")):
-        return []
-    target = raw.removeprefix("file:").strip()
-    if not target:
+    if raw.startswith(("http://", "https://", "url:")) or not (target := raw.removeprefix("file:").strip()):
         return []
     cat_dir = posixpath.dirname(cat_rel)
     if any(ch in target for ch in ("*", "?", "[")):
@@ -251,7 +214,7 @@ def _load_catalog_docs_lenient(fp: Path, yaml_mod: Any) -> list[dict[str, Any]]:
     if yaml_mod is None or not fp.is_file():
         return []
     try:
-        raw_docs = list(yaml_mod.safe_load_all(fp.read_text(encoding="utf-8")))
+        raw_docs = _cp.fast_yaml_load_all(fp.read_text(encoding="utf-8"), yaml_mod)
     except (OSError, getattr(yaml_mod, "YAMLError", ValueError), ValueError):
         return []
     return [doc for doc in raw_docs if isinstance(doc, dict)]
@@ -407,18 +370,32 @@ def _resolve_api_file(api: dict[str, Any], kind: str, scope_root: Path, inline_t
     return _write_inline_spec(api, kind, inline_tmp) if api.get("definition_inline") else None
 
 
-def _resolve_base_file(api: dict[str, Any], base_api: dict[str, Any] | None, kind: str, ctx: dict[str, Any]) -> Path | None:
-    if base_api is not None:
-        return _resolve_api_file(base_api, kind, ctx["base_scope_root"], ctx["base_dir"])
-    if not api.get("definition_path"):
-        return None
-    git_rel = posixpath.join(ctx["scope_rel"], str(api["definition_path"])) if ctx["scope_rel"] else str(api["definition_path"])
+def _materialize_one_base_spec(git_rel: str, ctx: dict[str, Any], seed_rels: list[str] | None = None) -> Path | None:
     if git_rel not in ctx["base_tracked"]:
         return None
-    _materialize_paths(ctx["git_root"], ctx["base"], [_archive_target_for_spec(git_rel, git_rel)], ctx["base_dir"], ctx["base_cache"])
-    _materialize_transitive_refs(ctx["git_root"], ctx["base"], [git_rel], ctx["base_tracked"], ctx["base_dir"], ctx["base_cache"])
+    initial = [_archive_target_for_spec(git_rel, git_rel)]
+    if seed_rels:
+        initial.extend(r for r in seed_rels if r != git_rel and r in ctx["base_tracked"])
+    with ctx["mat_lock"]:
+        _materialize_paths(ctx["git_root"], ctx["base"], initial, ctx["base_dir"], ctx["base_cache"])
+        _materialize_transitive_refs(ctx["git_root"], ctx["base"], [git_rel], ctx["base_tracked"], ctx["base_dir"], ctx["base_cache"])
     cand = ctx["base_dir"] / git_rel
     return cand if cand.is_file() else None
+
+
+def _resolve_base_file(api: dict[str, Any], base_api: dict[str, Any] | None, kind: str, ctx: dict[str, Any], new_file: Path) -> tuple[Path | None, Path, str | None]:
+    if ctx.get("fast_unchanged_cats") and base_api is not None and api.get("definition_path") and base_api.get("definition_path") == api.get("definition_path"):
+        unchanged, new_hash, dep_rels = _cp.inspect_worktree_api_closure(new_file, kind, ctx["git_root"], ctx["changed_paths"])
+        if unchanged:
+            return new_file, ctx["git_root"], new_hash
+        git_rel = posixpath.join(ctx["scope_rel"], str(base_api["definition_path"])) if ctx["scope_rel"] else str(base_api["definition_path"])
+        return _materialize_one_base_spec(git_rel, ctx, dep_rels), ctx["base_dir"], new_hash
+    if base_api is not None:
+        return _resolve_api_file(base_api, kind, ctx["base_scope_root"], ctx["base_dir"]), ctx["base_dir"], None
+    if not api.get("definition_path"):
+        return None, ctx["base_dir"], None
+    git_rel = posixpath.join(ctx["scope_rel"], str(api["definition_path"])) if ctx["scope_rel"] else str(api["definition_path"])
+    return _materialize_one_base_spec(git_rel, ctx), ctx["base_dir"], None
 
 
 def _adr_annotation(api: dict[str, Any]) -> str:
@@ -440,21 +417,26 @@ def _build_api_diff_record(
     }
 
 
-def _evaluate_one_api(api: dict[str, Any], ctx: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _evaluate_one_api(api: dict[str, Any], ctx: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], tuple[dict[str, Any], Path, Path] | None]:
     kind = _contract_kind(api, str(api.get("definition_path") or ""))
     has_def = bool(api.get("definition_path") or api.get("definition_inline"))
     if kind == "other" or not has_def:
-        return _base_api_record(api), []
+        return _base_api_record(api), [], None
     new_file = _resolve_api_file(api, kind, ctx["head_scope_root"], ctx["head_dir"])
-    old_file = _resolve_base_file(api, ctx["base_by_ref"].get(api["ref"]), kind, ctx)
-    if new_file is None or old_file is None:
-        return _base_api_record(api, status="added"), []
-    if kind == "openapi":
-        ctx["openapi_pairs"].append((api, old_file, new_file))
-    info = _diff_contract_pair(kind, old_file, new_file, ctx["bridge_policy"])
+    if new_file is None:
+        return _base_api_record(api, status="added"), [], None
+    old_file, old_anchor, new_hash = _resolve_base_file(api, ctx["base_by_ref"].get(api["ref"]), kind, ctx, new_file)
+    if old_file is None:
+        return _base_api_record(api, status="added"), [], None
+    new_anchor = ctx["head_dir"] if ctx.get("head") else ctx["git_root"]
+    info, closure_changed = _cp.cached_diff_contract_pair(
+        kind, old_file, new_file, (old_anchor, new_anchor), ctx["bridge_policy"], _diff_contract_pair,
+        tool_cache=ctx.get("tool_cache"), precomputed_new_hash=new_hash,
+    )
+    oa_pair = (api, old_file, new_file) if (kind == "openapi" and closure_changed) else None
     adr = _adr_annotation(api)
     status, waived, findings = _governance_findings(api, info, adr, ctx["allow_degraded"])
-    return _build_api_diff_record(api, info, status, adr, waived, findings), findings
+    return _build_api_diff_record(api, info, status, adr, waived, findings), findings, oa_pair
 
 
 def _removed_api_result(base_api: dict[str, Any], base: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -490,11 +472,19 @@ def _diff_catalog_pair(
     head_catalog: dict[str, Any], base_catalog: dict[str, Any], ctx: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     records, extra = [], []
-    head_refs = {a["ref"] for a in head_catalog["entities"]["apis"]}
-    for api in head_catalog["entities"]["apis"]:
-        rec, api_findings = _evaluate_one_api(api, ctx)
+    apis = list(head_catalog["entities"]["apis"])
+    head_refs = {a["ref"] for a in apis}
+    if len(apis) > 1:
+        workers = min(len(apis), 8, max(2, os.cpu_count() or 2))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            evaluated = list(pool.map(lambda a: _evaluate_one_api(a, ctx), apis))
+    else:
+        evaluated = [_evaluate_one_api(a, ctx) for a in apis]
+    for rec, api_findings, oa_pair in evaluated:
         records.append(rec)
         extra.extend(api_findings)
+        if oa_pair is not None:
+            ctx["openapi_pairs"].append(oa_pair)
     for base_api in base_catalog["entities"]["apis"]:
         if base_api["ref"] not in head_refs:
             rec, rem_f = _removed_api_result(base_api, ctx["base"])
@@ -552,30 +542,40 @@ def _run_git_diff(
     root_path: Path, discover_fn: Callable[[Path], dict[str, Any]], opts: dict[str, Any],
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], bool]:
     git_root, base, head = _resolve_git_root(root_path), opts["base"], opts["head"]
-    for ref in (base, head):
-        if ref is not None:
-            _validate_git_ref(git_root, ref)
     scope_rel = "" if root_path == git_root else root_path.relative_to(git_root).as_posix()
     with tempfile.TemporaryDirectory(prefix="rg-cat-base-") as b_tmp, tempfile.TemporaryDirectory(prefix="rg-cat-head-") as h_tmp:
         b_dir, h_dir = Path(b_tmp), Path(h_tmp)
-        head_cat, head_scope = _load_head_catalog(git_root, scope_rel, head, h_dir, discover_fn)
+        if head is None:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f_git = pool.submit(_cp.git_preflight_parallel, git_root, base, None)
+                head_cat, head_scope = _load_head_catalog(git_root, scope_rel, None, h_dir, discover_fn)
+                base_tracked, changed_paths = f_git.result()
+        else:
+            base_tracked, changed_paths = _cp.git_preflight_parallel(git_root, base, head)
+            head_cat, head_scope = _load_head_catalog(git_root, scope_rel, head, h_dir, discover_fn)
         findings = list(head_cat["findings"])
         if base is None:
             opts["boundaries"] = _run_boundaries(head_scope, head_cat, [])
             return head_cat, [], findings + list(opts["boundaries"]["findings"]), False
-        base_cat, base_tracked, base_cache = _materialize_catalog_at_ref(git_root, scope_rel, base, b_dir, discover_fn)
+        fast_unchanged = head is None and bool(head_cat["has_catalog"]) and _cp.catalogs_unchanged_vs_base(
+            head_cat, scope_rel, base_tracked, changed_paths, _CATALOG_NAMES,
+        )
+        base_cat, base_tracked, base_cache = (head_cat, base_tracked, set()) if fast_unchanged else _materialize_catalog_at_ref(git_root, scope_rel, base, b_dir, discover_fn)
         base_has_cat = bool(base_cat["has_catalog"])
         if not (head_cat["has_catalog"] or base_has_cat):
             opts["boundaries"] = _run_boundaries(head_scope, head_cat, [])
             return head_cat, [], findings, False
         ctx = {
-            "git_root": git_root, "scope_rel": scope_rel, "base": base, "base_dir": b_dir, "head_dir": h_dir,
+            "git_root": git_root, "scope_rel": scope_rel, "base": base, "head": head, "base_dir": b_dir, "head_dir": h_dir,
             "base_scope_root": _scope_dir(b_dir, scope_rel), "head_scope_root": head_scope,
             "base_by_ref": {a["ref"]: a for a in base_cat["entities"]["apis"]}, "base_tracked": base_tracked,
             "base_cache": base_cache, "openapi_pairs": [], "allow_degraded": opts["allow_degraded"],
-            "bridge_policy": opts["bridge_policy"],
+            "bridge_policy": opts["bridge_policy"], "changed_paths": changed_paths,
+            "fast_unchanged_cats": fast_unchanged, "mat_lock": threading.Lock(),
         }
-        api_records, diff_findings = _diff_catalog_pair(head_cat, base_cat, ctx)
+        with _cp.ToolDiffCache() as tool_cache:
+            ctx["tool_cache"] = tool_cache
+            api_records, diff_findings = _diff_catalog_pair(head_cat, base_cat, ctx)
         opts["boundaries"] = _run_boundaries(head_scope, head_cat, ctx["openapi_pairs"])
         return head_cat, api_records, findings + diff_findings + list(opts["boundaries"]["findings"]), base_has_cat
 
@@ -586,6 +586,7 @@ def run_catalog_diff(
     allow_degraded: bool = False, bridge_policy: Any = None,
 ) -> dict[str, Any]:
     """Validate catalog integrity (at worktree or `head`) and optionally diff contracts against `base`."""
+    root_path = Path(root_path).expanduser().resolve()
     if not root_path.is_dir():
         raise FileNotFoundError(f"Catalog root directory does not exist: {root_path}")
     opts = {"base": base, "head": head, "allow_degraded": allow_degraded, "bridge_policy": bridge_policy, "base_has_cat": False}

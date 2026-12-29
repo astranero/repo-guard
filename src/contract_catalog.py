@@ -17,6 +17,7 @@ from typing import Any
 
 import contract_catalog_diff as _ccd
 import contract_guard as _cg
+import contract_perf as _cp
 import gitignore_filter
 
 _RULE = "repo-guard/contracts/"
@@ -85,7 +86,7 @@ def _load_yaml_docs(ctx: _ScanCtx, path: Path, rel: str) -> list[dict[str, Any]]
     if yaml_mod is None:
         raise ValueError(f"PyYAML (or PyYAML-ft) is required to parse catalog file: {rel}")
     try:
-        loaded = list(yaml_mod.safe_load_all(path.read_text(encoding="utf-8")))
+        loaded = _cp.fast_yaml_load_all(path.read_text(encoding="utf-8"), yaml_mod)
     except (OSError, getattr(yaml_mod, "YAMLError", ValueError), ValueError) as exc:
         ctx.findings.append(_finding("catalog-parse-error", "high", rel, "", f"Failed to parse catalog YAML `{rel}`: {exc}",
                                      "Fix YAML syntax errors in catalog-info.yaml."))

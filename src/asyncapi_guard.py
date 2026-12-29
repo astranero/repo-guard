@@ -17,6 +17,7 @@ from typing import Any
 
 import bridge_registry
 import contract_guard as _cg
+import contract_perf as _cp
 
 _RefCtx = tuple[dict[str, Any], Path | None]
 _NON_BREAKING_TYPES = frozenset({"non-breaking", "non_breaking", "unclassified", "info", "annotation"})
@@ -31,20 +32,25 @@ def _brk(kind: str, path: str, method: str, detail: str, engine: str = "builtin"
     return {"kind": kind, "path": path, "method": method, "detail": detail, "engine": engine}
 
 
-def load_asyncapi_spec(path: Path) -> dict[str, Any]:
-    """Load an AsyncAPI 3.x YAML or JSON file into JSON-safe dicts via PyYAML or `yaml_ft`."""
-    raw = path.read_text(encoding="utf-8")
+def _parse_asyncapi_raw(raw: str, path: Path) -> dict[str, Any]:
     if path.suffix.lower() in (".yaml", ".yml"):
         yaml_mod = _cg.import_yaml_module()
         if yaml_mod is None:
             raise ValueError(f"PyYAML (or PyYAML-ft) is required to parse YAML AsyncAPI file: {path.name}")
         try:
-            loaded = yaml_mod.safe_load(raw)
+            loaded = _cp.fast_yaml_load(raw, yaml_mod)
         except getattr(yaml_mod, "YAMLError", ValueError) as exc:
             raise ValueError(f"Invalid YAML in AsyncAPI file {path.name}: {exc}") from exc
     else:
         loaded = json.loads(raw)
     return _cg.json_safe(loaded) if isinstance(loaded, dict) else {}
+
+
+def load_asyncapi_spec(path: Path) -> dict[str, Any]:
+    """Load an AsyncAPI 3.x YAML or JSON file into JSON-safe dicts via PyYAML or `yaml_ft`."""
+    if path.suffix.lower() in (".yaml", ".yml") and _cg.import_yaml_module() is None:
+        raise ValueError(f"PyYAML (or PyYAML-ft) is required to parse YAML AsyncAPI file: {path.name}")
+    return _cp.load_spec_cached(path, "asyncapi", _parse_asyncapi_raw)
 
 
 def _pointer_lookup(doc: Any, pointer: str) -> Any:

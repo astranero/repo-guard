@@ -11,11 +11,13 @@ changes that make a suite pass without proving behavior:
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import re
 import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import contract_perf as _cp
 from test_integrity import is_test_path
 
 _RULE = "repo-guard/testing/"
@@ -67,7 +69,7 @@ def _validate_ref(root: Path, ref: str) -> None:
 
 def _resolve_git_scope(root: Path) -> tuple[Path, list[str]]:
     """Return `(git_toplevel, pathspec_args)` so subdirectory invocations resolve paths accurately."""
-    git_root = Path(_git(root, ["rev-parse", "--show-toplevel"]).strip()).resolve()
+    git_root = _cp.resolve_git_root(root)
     if root != git_root and root.is_relative_to(git_root):
         return git_root, [root.relative_to(git_root).as_posix()]
     return git_root, []
@@ -165,6 +167,20 @@ def _body_has_pytestmark_skip(body: list[ast.stmt]) -> bool:
     return False
 
 
+def _count_asserts_and_skip(fn: ast.AST, pytest_aliases: set[str], direct: set[str]) -> tuple[int, bool]:
+    count, imp_skip = 0, False
+    for node in ast.walk(fn):
+        if not imp_skip and _is_imperative_skip(node, pytest_aliases, direct):
+            imp_skip = True
+        if isinstance(node, ast.Assert):
+            count += int(not _is_tautology(node.test))
+        elif isinstance(node, ast.Call):
+            name = _call_name(node)
+            if name and (name in _VERIFY_EXACT or name.lower().startswith(_VERIFY_PREFIXES)):
+                count += int(not _is_tautology_call(node, name))
+    return count, imp_skip
+
+
 def _py_tests(source: str) -> dict[str, dict[str, Any]]:
     """Map `[Class.]test_name` -> {line, asserts, skipped} for one Python test module."""
     try:
@@ -181,12 +197,9 @@ def _py_tests(source: str) -> dict[str, dict[str, Any]]:
                 cls_skip = inherited or _has_skip_decorator(node) or _body_has_pytestmark_skip(node.body)
                 scopes.append((f"{prefix}{node.name}.", node.body, cls_skip))
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
-                skipped = (
-                    inherited
-                    or _has_skip_decorator(node)
-                    or any(_is_imperative_skip(n, pytest_aliases, direct) for n in ast.walk(node))
-                )
-                out[prefix + node.name] = {"line": node.lineno, "asserts": _count_asserts(node), "skipped": skipped}
+                asserts, imp_skip = _count_asserts_and_skip(node, pytest_aliases, direct)
+                skipped = inherited or _has_skip_decorator(node) or imp_skip
+                out[prefix + node.name] = {"line": node.lineno, "asserts": asserts, "skipped": skipped}
     return out
 
 
@@ -236,11 +249,24 @@ def _empty_parsed(lang: str) -> dict[str, Any]:
 
 
 def _changed_test_files(
-    git_root: Path, base: str, head: str | None, scope: list[str],
+    git_root: Path, base: str, head: str | None, scope: list[str], *, validate: bool = False,
 ) -> list[tuple[str, str | None, str | None]]:
     """Return `(status, old_path, new_path)` for test files changed between `base` and head/worktree."""
+    for ref in (base, head):
+        if ref is not None and (not ref or ref.startswith("-") or any(c.isspace() for c in ref)):
+            raise ValueError(f"Invalid git ref: {ref!r}")
     diff_args = ["diff", "--name-status", "-z", "-M", base, *([head] if head else []), "--", *scope]
-    raw = _git(git_root, diff_args).split("\0")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        f_vb = pool.submit(_validate_ref, git_root, base) if validate else None
+        f_vh = pool.submit(_validate_ref, git_root, head) if (validate and head is not None) else None
+        f_diff = pool.submit(_git, git_root, diff_args)
+        f_un = pool.submit(_git, git_root, ["ls-files", "--others", "--exclude-standard", "-z", "--", *scope]) if head is None else None
+        if f_vb is not None:
+            f_vb.result()
+        if f_vh is not None:
+            f_vh.result()
+        raw = f_diff.result().split("\0")
+        untracked = f_un.result().split("\0") if f_un is not None else []
     entries: list[tuple[str, str | None, str | None]] = []
     idx = 0
     while idx < len(raw) and raw[idx]:
@@ -252,9 +278,7 @@ def _changed_test_files(
         path = raw[idx + 1]
         entries.append((status, path if status != "A" else None, path if status != "D" else None))
         idx += 2
-    if head is None:
-        untracked = _git(git_root, ["ls-files", "--others", "--exclude-standard", "-z", "--", *scope]).split("\0")
-        entries.extend(("A", None, p) for p in untracked if p)
+    entries.extend(("A", None, p) for p in untracked if p)
     return [e for e in entries if _test_lang(e[1]) or _test_lang(e[2])]
 
 
@@ -335,19 +359,39 @@ def _is_valid_moved_test(info: dict[str, Any], cands: list[dict[str, Any]]) -> b
     return True if "asserts" not in info else any(info["asserts"] == 0 or c.get("asserts", 0) > 0 for c in cands)
 
 
+def _batch_read_refs(
+    git_root: Path, base: str, head: str | None, changed: list[tuple[str, str | None, str | None]],
+) -> dict[str, str]:
+    specs: list[str] = []
+    for _, old_rel, new_rel in changed:
+        if old_rel and _test_lang(old_rel):
+            specs.append(f"{base}:{old_rel}")
+        if head is not None and new_rel and _test_lang(new_rel):
+            specs.append(f"{head}:{new_rel}")
+    raw = _cp.git_cat_file_batch(git_root, list(dict.fromkeys(specs)))
+    return {k: v.decode("utf-8", errors="replace") for k, v in raw.items()}
+
+
 def analyze_test_tampering(root: Path | str, *, base: str = "HEAD", head: str | None = None) -> dict[str, Any]:
     """Detect deleted tests, newly added skips and net-removed assertions between `base` and head/worktree."""
     root_path = Path(root).expanduser().resolve()
     git_root, scope = _resolve_git_scope(root_path)
-    _validate_ref(git_root, base)
-    if head is not None:
-        _validate_ref(git_root, head)
+    changed = _changed_test_files(git_root, base, head, scope, validate=True)
+    batched = _batch_read_refs(git_root, base, head, changed)
     parsed = []
-    for status, old_rel, new_rel in _changed_test_files(git_root, base, head, scope):
+    for status, old_rel, new_rel in changed:
         old_lang, new_lang = _test_lang(old_rel), _test_lang(new_rel)
         fallback_lang = new_lang or old_lang or "py"
-        old_p = _parse(_read(git_root, base, old_rel), old_lang) if old_lang else _empty_parsed(fallback_lang)
-        new_p = _parse(_read(git_root, head, new_rel), new_lang) if new_lang else _empty_parsed(fallback_lang)
+        if old_lang:
+            old_src = batched.get(f"{base}:{old_rel}")
+            old_p = _parse(old_src if old_src is not None else _read(git_root, base, old_rel), old_lang)
+        else:
+            old_p = _empty_parsed(fallback_lang)
+        if new_lang:
+            new_src = batched.get(f"{head}:{new_rel}") if head is not None else None
+            new_p = _parse(new_src if new_src is not None else _read(git_root, head, new_rel), new_lang)
+        else:
+            new_p = _empty_parsed(fallback_lang)
         parsed.append((status, old_rel, new_rel, old_lang, new_lang, old_p, new_p))
     moved, deleted_shorts = _index_moves(parsed)
     findings: list[dict[str, Any]] = []

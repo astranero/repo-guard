@@ -61,6 +61,7 @@ py-modules = [
     "contract_catalog",
     "contract_catalog_diff",
     "contract_guard",
+    "contract_perf",
     "coverage_gate",
     "custom_rules",
     "dashboard_assets",

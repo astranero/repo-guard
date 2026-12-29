@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import bridge_registry
+import contract_perf as _cp
 
 _HTTP_METHODS = frozenset({"get", "post", "put", "delete", "patch", "head", "options"})
 _PROTO_PKG_RE = re.compile(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", re.M)
@@ -57,19 +58,21 @@ def _load_yaml_text(raw: str, path: Path) -> Any:
     if yaml_mod is None:
         raise ValueError(f"PyYAML (or PyYAML-ft) is required to parse YAML OpenAPI file: {path.name}")
     try:
-        return yaml_mod.safe_load(raw)
+        return _cp.fast_yaml_load(raw, yaml_mod)
     except yaml_mod.YAMLError as exc:
         raise ValueError(f"Invalid YAML in OpenAPI file {path.name}: {exc}") from exc
 
 
+def _parse_openapi_raw(raw: str, path: Path) -> dict[str, Any]:
+    loaded = _load_yaml_text(raw, path) if path.suffix.lower() in (".yaml", ".yml") else json.loads(raw)
+    return json_safe(loaded) if isinstance(loaded, dict) else {}
+
+
 def load_openapi_spec(path: Path) -> dict[str, Any]:
     """Load an OpenAPI 3.x specification from JSON or YAML (`.yaml`/`.yml`) as JSON-safe data."""
-    raw = path.read_text(encoding="utf-8")
-    if path.suffix.lower() in (".yaml", ".yml"):
-        loaded = _load_yaml_text(raw, path)
-    else:
-        loaded = json.loads(raw)
-    return json_safe(loaded) if isinstance(loaded, dict) else {}
+    if path.suffix.lower() in (".yaml", ".yml") and import_yaml_module() is None:
+        raise ValueError(f"PyYAML (or PyYAML-ft) is required to parse YAML OpenAPI file: {path.name}")
+    return _cp.load_spec_cached(path, "openapi", _parse_openapi_raw)
 
 
 _RefCtx = tuple[dict[str, Any], Path | None]
