@@ -28,6 +28,16 @@ const CONTROL_TONE: Record<ControlStatus['status'], { Icon: typeof CheckCircle2;
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
 
+function formatSastBridgeSummary(report: SpaReport): { value: string; mode: string } {
+  const activeOss = report.ai_guard?.bridges?.active_oss || []
+  if (activeOss.length > 0) {
+    const extra = activeOss.length > 3 ? ` +${activeOss.length - 3}` : ''
+    return { value: `${activeOss.length} OSS`, mode: `OSS: ${activeOss.slice(0, 3).join(', ')}${extra}` }
+  }
+  const mode = report.metadata?.semgrep_skipped ? 'Built-in fallback' : 'Opengrep/Semgrep active'
+  return { value: 'Built-in', mode }
+}
+
 const SecurityCoverageCards: React.FC<{ report: SpaReport; secCount: number; highs: number; meds: number }> = ({
   report,
   secCount,
@@ -36,11 +46,11 @@ const SecurityCoverageCards: React.FC<{ report: SpaReport; secCount: number; hig
 }) => {
   const ai = report.ai_guard || {}
   const secTone = highs ? 'text-rose-500' : secCount ? 'text-amber-500' : 'text-emerald-500'
-  const sastMode = report.metadata?.semgrep_skipped ? 'Offline' : 'Semgrep active'
+  const sast = formatSastBridgeSummary(report)
   const secSub = secCount ? `${highs} high · ${meds} medium` : 'All checks clear'
   return (
     <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-      <MetricTile label="Built-in SAST" value="Active" tone="text-emerald-500" sub={`OWASP 2025 · ${sastMode}`} icon={<ShieldCheck className="h-4 w-4 text-emerald-500" />} />
+      <MetricTile label="SAST & OSS Bridges" value={sast.value} tone="text-emerald-500" sub={`OWASP 2025 · ${sast.mode}`} icon={<ShieldCheck className="h-4 w-4 text-emerald-500" />} />
       <MetricTile label="AI & Prompt Guard" value={ai.unicode_files_checked || 0} tone="text-[var(--ink-1)]" sub={`files · ${plural(ai.ai_rule_files_checked || 0, 'rule file', 'rule files')}`} icon={<Bot className="h-4 w-4 text-indigo-400" />} />
       <MetricTile label="Agent & MCP Audit" value={ai.mcp_servers_checked || 0} tone="text-[var(--ink-1)]" sub={`MCP ${plural(ai.mcp_servers_checked || 0, 'server', 'servers')} · ${plural(ai.agent_hooks_checked || 0, 'hook', 'hooks')}`} icon={<Cpu className="h-4 w-4 text-violet-400" />} />
       <MetricTile label="Security Findings" value={secCount} tone={secTone} sub={secSub} icon={<ShieldOff className={`h-4 w-4 ${secTone}`} />} />

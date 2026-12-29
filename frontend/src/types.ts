@@ -140,6 +140,7 @@ export interface MalwareSummary {
 export interface ComplianceFrameworkVerdict {
   passed?: boolean
   framework?: string
+  missing_fields?: string[]
   failed_checks?: string[]
   gaps?: string[]
   missing?: string[]
@@ -223,6 +224,25 @@ export interface V4EngineMeta {
   arch_score?: number
 }
 
+export interface BridgeReceipt {
+  tool: string
+  domain: string
+  available: boolean
+  version?: string
+  used: boolean
+  mode: 'oss' | 'fallback' | 'skipped' | string
+  findings_count?: number
+  elapsed_ms?: number
+  error?: string
+}
+
+export interface BridgesSummary {
+  mode?: string
+  active_oss?: string[]
+  missing_strict?: string[]
+  receipts?: BridgeReceipt[]
+}
+
 export interface AiGuardMeta {
   enabled?: boolean
   ai_rule_files_checked?: number
@@ -231,6 +251,7 @@ export interface AiGuardMeta {
   unicode_files_checked?: number
   taint?: TaintSummaryMeta
   v4?: V4EngineMeta
+  bridges?: BridgesSummary
 }
 
 export interface ArchClassMetric {

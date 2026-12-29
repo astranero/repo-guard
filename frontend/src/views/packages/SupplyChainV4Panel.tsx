@@ -9,7 +9,7 @@ interface SupplyChainV4PanelProps {
 
 function verdictGaps(v?: ComplianceFrameworkVerdict): string[] {
   if (!v) return []
-  return [...(v.failed_checks || []), ...(v.gaps || []), ...(v.missing || [])]
+  return [...(v.missing_fields || []), ...(v.failed_checks || []), ...(v.gaps || []), ...(v.missing || [])]
 }
 
 const FrameworkCard: React.FC<{ title: string; subtitle: string; verdict?: ComplianceFrameworkVerdict }> = ({
@@ -113,6 +113,9 @@ export const SupplyChainV4Panel: React.FC<SupplyChainV4PanelProps> = ({ sbom }) 
           icon={<Scale className={`h-3.5 w-3.5 ${stats.licPassed ? 'text-emerald-500' : 'text-amber-500'}`} />}
         />
       </div>
+      <p className="text-[10.5px] text-[var(--ink-3)]">
+        Engineering compliance aid only: BSI TR-03183-2 / OWASP ASVS checks do not confer legal presumption of conformity under harmonized EU CRA EN 40000 standards; Article 14 ENISA reporting &amp; 5–10 yr archival require an org lifecycle platform (e.g. OWASP Dependency-Track).
+      </p>
     </section>
   )
 }

@@ -41,10 +41,13 @@ export interface CapabilityItem {
   label: string
   passed: boolean
   detail: string
+  source?: 'local_proxy' | 'org_telemetry' | 'unconfigured'
 }
 
 export interface ValueStreamCapabilities {
+  model?: string
   passed_count: number
+  measured_count?: number
   total_count: number
   score: number
   items: CapabilityItem[]
@@ -75,6 +78,7 @@ export interface ValueStreamReport {
   dora?: DoraFlowMetrics
   test_integrity?: TestIntegritySummary
   capabilities?: ValueStreamCapabilities
+  org_telemetry_loaded?: boolean
   friction?: FrictionSummary
   primary_bottleneck?: BottleneckItem
   secondary_bottlenecks?: BottleneckItem[]

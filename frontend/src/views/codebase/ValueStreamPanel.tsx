@@ -39,24 +39,38 @@ const AiVsHumanStrip: React.FC<{ dora: DoraFlowMetrics }> = ({ dora }) => {
   )
 }
 
+const SOURCE_BADGE: Record<NonNullable<CapabilityItem['source']>, { cls: string; label: string }> = {
+  local_proxy: { cls: 'border-indigo-500/25 bg-indigo-500/10 text-indigo-400', label: 'Local Proxy' },
+  org_telemetry: { cls: 'border-emerald-500/25 bg-emerald-500/10 text-emerald-500', label: 'Org Telemetry' },
+  unconfigured: { cls: 'border-zinc-500/25 bg-zinc-500/10 text-[var(--ink-3)]', label: 'Needs Telemetry' },
+}
+
 const CapabilitiesGrid: React.FC<{ items: CapabilityItem[] }> = ({ items }) => (
   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-    {items.map((cap) => (
-      <div
-        key={cap.id}
-        className="rg-surface-alt rounded-xl border rg-divider px-3 py-2 flex items-start justify-between gap-2"
-      >
-        <div className="min-w-0">
-          <div className="text-[11.5px] ui-strong text-[var(--ink-1)] truncate">{cap.label}</div>
-          <div className="text-[10.5px] text-[var(--ink-3)] truncate" title={cap.detail}>{cap.detail}</div>
+    {items.map((cap) => {
+      const src = SOURCE_BADGE[cap.source || 'local_proxy']
+      return (
+        <div
+          key={cap.id}
+          className="rg-surface-alt rounded-xl border rg-divider px-3 py-2 flex items-start justify-between gap-2"
+        >
+          <div className="min-w-0 space-y-0.5">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11.5px] ui-strong text-[var(--ink-1)] truncate">{cap.label}</span>
+              <span className={`shrink-0 rounded border px-1 py-0 text-[9px] font-medium ${src.cls}`}>
+                {src.label}
+              </span>
+            </div>
+            <div className="text-[10.5px] text-[var(--ink-3)] truncate" title={cap.detail}>{cap.detail}</div>
+          </div>
+          {cap.passed ? (
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500 mt-0.5" />
+          ) : (
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500 mt-0.5" />
+          )}
         </div>
-        {cap.passed ? (
-          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500 mt-0.5" />
-        ) : (
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500 mt-0.5" />
-        )}
-      </div>
-    ))}
+      )
+    })}
   </div>
 )
 
@@ -77,8 +91,8 @@ function buildFlowTiles(vs: ValueStreamReport) {
     testVal: `${Math.round(tScore)}/100`,
     testSub: `${test.tests_analyzed ?? 0} tests · ${test.avg_assertions_per_test ?? 0} asserts/test`,
     testTone: SCORE_TONE[scoreBand(tScore)],
-    capsVal: `${vs.capabilities?.passed_count ?? 0}/${vs.capabilities?.total_count ?? 6}`,
-    capsSub: 'DORA foundational rails',
+    capsVal: `${vs.capabilities?.passed_count ?? 0}/${vs.capabilities?.total_count ?? 7}`,
+    capsSub: vs.org_telemetry_loaded ? 'DORA 2025 (7 rails · org telemetry)' : `DORA 2025 (${vs.capabilities?.measured_count ?? 6}/7 local proxies)`,
     capsTone: SCORE_TONE[scoreBand(vs.capabilities?.score)],
   }
 }
