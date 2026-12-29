@@ -57,6 +57,7 @@ py-modules = [
     "compliance_v4",
     "config",
     "context_scaffold",
+    "contract_catalog",
     "contract_guard",
     "coverage_gate",
     "custom_rules",
