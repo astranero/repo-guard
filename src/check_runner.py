@@ -46,6 +46,8 @@ def parse_check_args(args: Sequence[str]) -> tuple[argparse.Namespace | None, in
     parser.add_argument("--scan-history", action="store_true", help="Scan git commit history for leaked secrets")
     parser.add_argument("--record-history", action="store_true", help="Append metrics snapshot to .repo-guard/metrics-history.jsonl")
     parser.add_argument("--security-timeout", type=int, default=60, help="Semgrep timeout in seconds")
+    parser.add_argument("--bridges", choices=["auto", "builtin", "strict"], default=None, help="External OSS bridge mode (auto|builtin|strict)")
+    parser.add_argument("--ingest-sarif", dest="ingest_sarif", action="append", default=[], help="Ingest external SARIF 2.1.0 file (repeatable)")
     parser.add_argument("--format", dest="output_format", choices=["text", "json", "sarif", "agent-plan"], default="text", help="Stdout output format")
     parser.add_argument("--sarif", dest="sarif_path", default=None, help="Write SARIF 2.1.0 report")
     parser.add_argument("--baseline-sarif", dest="baseline_sarif", default=None, help="Compute SARIF 2.1.0 baselineState diff")
@@ -223,30 +225,35 @@ def compute_security_score(findings: list[dict[str, Any]], code_lines: int) -> f
     return round(_scoring.health_score(sec_items, code_lines, points), 1)
 
 
-def collect_gate_reasons(
-    findings: list[dict[str, Any]], scores: dict[str, float | None], gate_state: dict[str, Any],
-) -> list[str]:
-    """Build explicit human-readable reasons explaining any quality/security gate failure."""
-    reasons: list[str] = []
-    errored = gate_state.get("errored") or []
-    if errored:
-        reasons.append(f"Detector crash/error: {', '.join(errored)}")
-    blocking = [f for f in findings if is_blocking_high_finding(f)]
-    if blocking:
-        reasons.append(f"{len(blocking)} blocking high-severity finding(s)")
+def _score_and_flag_reasons(scores: dict[str, float | None], gate_state: dict[str, Any]) -> list[str]:
+    """Format score-threshold and metric-flag gate failure reasons."""
+    out: list[str] = []
     threshold = float(gate_state.get("threshold", 70.0))
     for key in ("quality", "drift"):
         val = scores.get(key)
         if isinstance(val, (int, float)) and val < threshold:
-            reasons.append(f"{key.title()} score {val:.0f} < threshold {threshold:.0f}")
+            out.append(f"{key.title()} score {val:.0f} < threshold {threshold:.0f}")
     flag_labels = (
         ("mi_fail", "Maintainability Index (MI) below configured floor"),
         ("tdr_fail", "Technical Debt Ratio (TDR) exceeds configured ceiling"),
         ("cov_fail", "Line coverage below configured minimum"),
     )
-    for flag, label in flag_labels:
-        if gate_state.get(flag):
-            reasons.append(label)
+    out.extend(label for flag, label in flag_labels if gate_state.get(flag))
+    return out
+
+
+def collect_gate_reasons(
+    findings: list[dict[str, Any]], scores: dict[str, float | None], gate_state: dict[str, Any],
+) -> list[str]:
+    """Build explicit human-readable reasons explaining any quality/security gate failure."""
+    reasons: list[str] = []
+    if errored := gate_state.get("errored") or []:
+        reasons.append(f"Detector crash/error: {', '.join(errored)}")
+    if strict_missing := gate_state.get("strict_missing") or []:
+        reasons.append(f"Strict bridge mode: missing required OSS tool(s): {', '.join(strict_missing)}")
+    if blocking := [f for f in findings if is_blocking_high_finding(f)]:
+        reasons.append(f"{len(blocking)} blocking high-severity finding(s)")
+    reasons.extend(_score_and_flag_reasons(scores, gate_state))
     return reasons
 
 
@@ -433,9 +440,6 @@ def _enrich_telemetry(
     if parsed.diff_range:
         _reach.enrich_sbom_and_vulns(tpath, sbom_summary, exposure=exposure, allow_network=not parsed.no_sca)
         findings.extend(_validate_living_vex_file(tpath, inventory, sbom_summary))
-        if scan_hist:
-            import secret_engine as _se
-            findings.extend(_se.scan_git_history_secrets(tpath))
         return {}, _gf.load_history(tpath), None
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
@@ -451,9 +455,6 @@ def _enrich_telemetry(
         )
         f_reach.result()
         findings.extend(_validate_living_vex_file(tpath, inventory, sbom_summary))
-        if scan_hist:
-            import secret_engine as _se
-            findings.extend(_se.scan_git_history_secrets(tpath))
         forensics = f_forensics.result() if f_forensics is not None else _gf.analyze_git_forensics(tpath, findings)
         pre_metrics = f_metrics.result()
 
@@ -516,34 +517,51 @@ def _finalize_findings(
     return findings, baselined
 
 
+def _build_enrich_state(
+    parsed: argparse.Namespace, tpath: Path, cfg: dict[str, Any], core: dict[str, Any],
+) -> dict[str, Any]:
+    """Construct enrichment state dict including bridge policy and scan feature flags."""
+    import bridge_registry as _br
+    return {
+        **core, "cfg": cfg, "bridge_receipts": [],
+        "bridge_policy": _br.resolve_bridge_policy(tpath, getattr(parsed, "bridges", None), cfg=cfg),
+        "include_sca": not bool(getattr(parsed, "no_sca", False)),
+        "include_security": not bool(getattr(parsed, "no_security", False)),
+    }
+
+
 def assemble_check_context(
-    parsed: argparse.Namespace,
-    tpath: Path,
-    reports: dict[str, dict[str, Any]],
-    cfg: dict[str, Any],
+    parsed: argparse.Namespace, tpath: Path, reports: dict[str, dict[str, Any]], cfg: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Aggregate findings, SBOM/AI-guard/reachability telemetry, forensics, scores, and gate verdict."""
+    import bridge_registry as _br
+
     findings = collect_detector_findings(reports)
     inventory, extra_findings, ai_guard_meta, sca_findings, sca_note, sca_vulns = _collect_sbom_and_sca(tpath, cfg, parsed)
     findings.extend(extra_findings)
     findings.extend(sca_findings)
-
     sbom_summary = inventory.to_summary_dict(sca_vulns)
     forensics, history, pre_metrics = _enrich_telemetry(tpath, parsed, findings, inventory, sbom_summary, cfg)
-    enrich_state = {
+    enrich_state = _build_enrich_state(parsed, tpath, cfg, {
         "inventory": inventory, "sbom_summary": sbom_summary, "ai_guard_meta": ai_guard_meta,
-        "forensics": forensics, "findings": findings, "sca_vulns": sca_vulns, "cfg": cfg,
-    }
+        "forensics": forensics, "findings": findings, "sca_vulns": sca_vulns,
+    })
     arch_health_summary, value_stream_summary = _run_enrichment_if_full(parsed, tpath, enrich_state)
+    import secret_bridges as _sb
+    sec_hits = _sb.enrich_check_secrets(tpath, parsed, enrich_state["bridge_policy"], enrich_state["bridge_receipts"])
+    findings = _br.dedupe_findings(findings, sec_hits)
     if getattr(parsed, "deep", False):
         import datalog_ir as _datalog_ir
-        dl_rep = _datalog_ir.analyze_datalog_ir(tpath)
-        findings.extend({**f, "_from": "datalog_ir"} for f in (dl_rep.get("findings") or ()))
+        findings.extend({**f, "_from": "datalog_ir"} for f in (_datalog_ir.analyze_datalog_ir(tpath).get("findings") or ()))
+    findings, bridge_summary = _br.finalize_bridge_context(
+        tpath, findings, enrich_state["bridge_policy"], enrich_state["bridge_receipts"],
+        list(getattr(parsed, "ingest_sarif", None) or ()),
+    )
+    ai_guard_meta["bridges"] = bridge_summary
     findings, baselined = _finalize_findings(tpath, parsed, findings)
 
     agg, mi_fail, tdr_fail = (
-        finalize_maintainability(pre_metrics, findings, cfg)
-        if pre_metrics is not None
+        finalize_maintainability(pre_metrics, findings, cfg) if pre_metrics is not None
         else evaluate_maintainability(tpath, findings, cfg, parsed.diff_range)
     )
     scores, q_num, d_num = _compute_check_scores(reports, findings, agg, sbom_summary, arch_health_summary)
@@ -555,21 +573,19 @@ def assemble_check_context(
         history = _gf.load_history(tpath)
     cov_lines: list[str] = []
     cov_fail = capture_coverage(tpath, cfg, cov_lines) if parsed.coverage else False
-    errored = errored_detectors(reports)
+    errored, strict_missing = errored_detectors(reports), bridge_summary["missing_strict"]
     gate_failed = evaluate_check_gates(
-        findings, (q_num, d_num), threshold=parsed.threshold,
-        baselined=baselined, failed_gates=(bool(errored), mi_fail, tdr_fail, cov_fail),
+        findings, (q_num, d_num), threshold=parsed.threshold, baselined=baselined,
+        failed_gates=(bool(errored), bool(strict_missing), mi_fail, tdr_fail, cov_fail),
     )
-    gate_state = {"threshold": parsed.threshold, "errored": errored, "mi_fail": mi_fail, "tdr_fail": tdr_fail, "cov_fail": cov_fail}
+    gate_state = {"threshold": parsed.threshold, "errored": errored, "strict_missing": strict_missing, "mi_fail": mi_fail, "tdr_fail": tdr_fail, "cov_fail": cov_fail}
     reasons = collect_gate_reasons(findings, scores, gate_state) if gate_failed else []
     context = {
         "scores": scores, "metrics": agg, "cfg": cfg, "mi_fail": mi_fail, "tdr_fail": tdr_fail,
-        "sca_note": sca_note, "sca_vulns": sca_vulns, "inventory": inventory,
-        "sbom_summary": sbom_summary, "ai_guard_meta": ai_guard_meta,
-        "forensics": forensics, "history": history, "arch_health": arch_health_summary,
-        "value_stream": value_stream_summary,
+        "sca_note": sca_note, "sca_vulns": sca_vulns, "inventory": inventory, "bridges": bridge_summary,
+        "sbom_summary": sbom_summary, "ai_guard_meta": ai_guard_meta, "forensics": forensics,
+        "history": history, "arch_health": arch_health_summary, "value_stream": value_stream_summary,
         "gate_info": {"passed": not gate_failed, "threshold": parsed.threshold, "reasons": reasons},
-        "baselined": baselined, "gate_failed": gate_failed,
-        "print_cov": lambda: [print(line) for line in cov_lines],
+        "baselined": baselined, "gate_failed": gate_failed, "print_cov": lambda: [print(line) for line in cov_lines],
     }
     return findings, context

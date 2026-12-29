@@ -38,6 +38,7 @@ USAGE = """repo-guard v4.0 (alias: ai-repo) — Local-First AI-Native Code Quali
 Analysis, Architecture & Compliance:
   repo-guard check             [path] [--diff RANGE] [--threshold N] [--coverage] [--no-sca]
                                       [--no-security] [--no-ai-guard] [--deep] [--scan-history] [--record-history]
+                                      [--bridges auto|builtin|strict] [--ingest-sarif FILE]
                                       [--format text|json|sarif|agent-plan] [--sarif FILE] [--baseline-sarif FILE]
                                       [--html FILE] [--sbom FILE] [--sbom-format cyclonedx|spdx|spdx3]
                                       [--sbom-profile standard|eu-cra] [--vex FILE] [--csaf-vex FILE]
@@ -379,7 +380,7 @@ def _emit_check_output(
             "metrics": context["metrics"], "sbom": context.get("sbom_summary") or {},
             "ai_guard": context.get("ai_guard_meta") or {}, "gate": context.get("gate_info") or {},
             "forensics": context.get("forensics") or {}, "arch_health": context.get("arch_health") or {},
-            "value_stream": context.get("value_stream") or {},
+            "value_stream": context.get("value_stream") or {}, "bridges": context.get("bridges") or {},
             "baselined": context["baselined"], "findings": findings, "passed": not context["gate_failed"],
         }
         print(json.dumps(payload, indent=2))
@@ -398,13 +399,20 @@ def cmd_check(args: Sequence[str]) -> int:
     if tpath is None:
         return 2
 
+    import bridge_registry as _br
     import config as _cfg
 
     cfg = _cfg.load(tpath)
+    bridge_policy = _br.resolve_bridge_policy(tpath, getattr(parsed, "bridges", None), cfg=cfg)
+    skip_ext_sast = bool(parsed.no_security or bridge_policy.mode == "builtin")
     reports = _run_core_detectors(
-        target, parsed.diff_range, parsed.no_security, parsed.security_timeout,
+        target, parsed.diff_range, skip_ext_sast, parsed.security_timeout,
     )
-    findings, context = _assemble_check_context(parsed, tpath, reports, cfg)
+    try:
+        findings, context = _assemble_check_context(parsed, tpath, reports, cfg)
+    except (FileNotFoundError, PermissionError, ValueError) as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 2
     _emit_check_output(parsed, tpath, reports, findings, context)
     return 1 if context["gate_failed"] else 0
 
@@ -522,6 +530,7 @@ def _dispatch_extended(cmd: str, rest: list[str]) -> int | None:
         "serve": lambda a: __import__("dashboard_server").cmd_serve(a),
         "workbench": lambda a: __import__("dashboard_server").cmd_serve(a),
         "doctor": lambda a: __import__("slopsquat_guard").cmd_doctor(a),
+        "toolchain": lambda a: __import__("toolchain_cli").cmd_toolchain(a),
         "rule": lambda a: __import__("custom_rules").cmd_rule(a),
     }
     fn = handlers.get(cmd)

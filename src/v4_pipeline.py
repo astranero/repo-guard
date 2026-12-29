@@ -67,16 +67,26 @@ def _run_arch_stage(tpath: Path, forensics: dict[str, Any], base_findings: list[
     return arch_health.analyze_architecture_health(tpath, forensics=forensics, findings=base_findings)
 
 
-def _run_security_v4_stage(tpath: Path, include_ai: bool) -> dict[str, Any]:
+def _run_security_v4_stage(
+    tpath: Path,
+    include_ai: bool,
+    *,
+    include_security: bool = True,
+    bridge_policy: Any = None,
+) -> dict[str, Any]:
     """Execute daemonless IaC, OWASP LLM/ASI AppSec, and workspace binary-planting checks."""
     import ai_appsec
     import iac_scanner
     import mcp_trust
 
-    iac_rep = iac_scanner.analyze_iac(tpath)
+    iac_receipts: list[dict[str, Any]] = []
+    if include_security:
+        iac_rep = iac_scanner.analyze_iac(tpath, bridge_policy=bridge_policy, receipts=iac_receipts)
+    else:
+        iac_rep = iac_scanner.analyze_iac(tpath, run_external=False)
     ai_rep = ai_appsec.analyze_ai_appsec(tpath) if include_ai else {"findings": [], "files_scanned": 0}
     planted = mcp_trust.detect_workspace_binary_planting(tpath) if include_ai else []
-    return {"iac": iac_rep, "ai_appsec": ai_rep, "binary_planting": planted}
+    return {"iac": iac_rep, "ai_appsec": ai_rep, "binary_planting": planted, "bridge_receipts": iac_receipts}
 
 
 def _run_taint_v4_stage(tpath: Path) -> dict[str, Any]:
@@ -85,10 +95,119 @@ def _run_taint_v4_stage(tpath: Path) -> dict[str, Any]:
     return polyglot_taint.analyze_polyglot_taint(tpath)
 
 
+def _norm_osv_finding(item: dict[str, Any]) -> dict[str, Any]:
+    adv = str(item.get("id") or "OSV")
+    pkg = str(item.get("package") or "unknown")
+    ver = str(item.get("version") or "")
+    aliases = [str(a) for a in item.get("aliases") or () if str(a)]
+    label = f"{adv} ({', '.join(aliases[:2])})" if aliases else adv
+    return {
+        "severity": "high", "category": "dependency", "rule_id": f"osv-scanner/{adv}",
+        "cwe": "CWE-1395", "file": "dependencies", "line": 0, "package": pkg, "advisory_id": adv,
+        "message": f"osv-scanner: {pkg} {ver} affected by {label}".strip(), "engine": "osv-scanner",
+    }
+
+
+def _norm_govuln_finding(item: dict[str, Any]) -> dict[str, Any]:
+    adv = str(item.get("id") or "GO-VULN")
+    reachable = bool(item.get("reachable"))
+    sev = "high" if reachable else "medium"
+    fix = f" (fixed in {item['fixed_version']})" if item.get("fixed_version") else ""
+    summary = str(item.get("summary") or adv)
+    return {
+        "severity": sev, "category": "dependency", "rule_id": f"govulncheck/{adv}",
+        "cwe": "CWE-1395", "file": "go.mod", "line": 0, "advisory_id": adv,
+        "message": f"govulncheck: {adv} {summary}{fix}", "engine": "govulncheck",
+    }
+
+
+def _norm_cargo_finding(item: dict[str, Any]) -> dict[str, Any]:
+    adv = str(item.get("id") or "RUSTSEC")
+    pkg = str(item.get("package") or "crate")
+    ver = str(item.get("version") or "")
+    title = str(item.get("title") or adv)
+    return {
+        "severity": "high" if item.get("has_cve") else "medium", "category": "dependency",
+        "rule_id": f"cargo-audit/{adv}", "cwe": "CWE-1395", "file": "Cargo.lock", "line": 0,
+        "package": pkg, "advisory_id": adv,
+        "message": f"cargo-audit: {pkg} {ver} ({adv}): {title}", "engine": "cargo-audit",
+    }
+
+
+def _record_sc_bridge(
+    tool: str,
+    domain: str,
+    res: dict[str, Any],
+    norm_hits: list[dict[str, Any]],
+    receipts: list[dict[str, Any]],
+) -> None:
+    import bridge_registry as _br
+    avail = bool(res.get("available"))
+    err = str(res.get("error") or "")
+    used = avail and not err
+    receipts.append(_br.BridgeResult(
+        tool=tool, domain=domain, available=avail, used=used,
+        mode="oss" if used else "fallback", findings=norm_hits, error=err,
+    ).to_receipt())
+
+
+def _has_py_or_npm_manifests(tpath: Path, inventory: Any) -> tuple[bool, str]:
+    py_present = any((tpath / name).is_file() for name in ("requirements.txt", "pyproject.toml", "setup.py", "uv.lock"))
+    if py_present:
+        return True, "pypi"
+    if (tpath / "package.json").is_file():
+        return True, "npm"
+    ecos = {str(getattr(c, "ecosystem", "")).lower() for c in getattr(inventory, "components", ())}
+    if "pypi" in ecos:
+        return True, "pypi"
+    if "npm" in ecos:
+        return True, "npm"
+    return False, ""
+
+
+def _invoke_one_sc_bridge(
+    spec: tuple[str, str, Any, Any], policy: Any, out: list[dict[str, Any]], receipts: list[dict[str, Any]],
+) -> None:
+    import bridge_registry as _br
+    tool, domain, runner, normalizer = spec
+    if not _br.should_run_bridge(policy, tool):
+        return
+    res = runner(_br.bridge_timeout(policy, tool, 30))
+    hits = [normalizer(it) for it in res.get("findings") or ()]
+    out.extend(hits)
+    _record_sc_bridge(tool, domain, res, hits, receipts)
+
+
+def _run_supply_chain_bridges(
+    tpath: Path, inventory: Any, policy: Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Invoke applicable wired SCA/malware OSS bridges under `policy` and collect receipts."""
+    import package_malware
+    import transitive_reachability as _tr
+
+    out: list[dict[str, Any]] = []
+    receipts: list[dict[str, Any]] = []
+    has_deps = bool(getattr(inventory, "lockfiles", None) or getattr(inventory, "manifests", None))
+    has_gd, eco = _has_py_or_npm_manifests(tpath, inventory)
+    specs = (
+        (has_deps, ("osv-scanner", "sca", lambda to: _tr.run_osv_scanner_bridge(tpath, timeout=to), _norm_osv_finding)),
+        ((tpath / "go.mod").is_file(), ("govulncheck", "sca", lambda to: _tr.run_govulncheck_bridge(tpath, timeout=to), _norm_govuln_finding)),
+        ((tpath / "Cargo.lock").is_file(), ("cargo-audit", "sca", lambda to: _tr.run_cargo_audit_bridge(tpath, timeout=to), _norm_cargo_finding)),
+        (has_gd, ("guarddog", "malware", lambda _to: package_malware.run_guarddog_bridge(str(tpath), ecosystem=eco), lambda it: {**it, "engine": "guarddog"})),
+    )
+    for applicable, spec in specs:
+        if applicable:
+            _invoke_one_sc_bridge(spec, policy, out, receipts)
+    return out, receipts
+
+
 def _run_supply_chain_v4_stage(
     tpath: Path,
     inventory: Any,
     sca_vulns: list[dict[str, Any]],
+    *,
+    include_sca: bool = True,
+    bridge_policy: Any = None,
 ) -> dict[str, Any]:
     """Execute Transitive Reachability, Package Malware, EU CRA/BSI/CISA, and License Policy."""
     import compliance_v4
@@ -99,6 +218,10 @@ def _run_supply_chain_v4_stage(
     osv_mal = package_malware.classify_osv_malware_advisories(sca_vulns)
     dep_mal = package_malware.scan_repo_dependencies(tpath, max_packages=60)
     dep_findings = list(dep_mal.get("findings", []))
+    bridge_hits: list[dict[str, Any]] = []
+    bridge_receipts: list[dict[str, Any]] = []
+    if include_sca and bridge_policy is not None:
+        bridge_hits, bridge_receipts = _run_supply_chain_bridges(tpath, inventory, bridge_policy)
     spdx3_doc = compliance_v4.build_spdx3_jsonld(inventory)
     has_sec_txt = (tpath / ".well-known" / "security.txt").is_file() or (tpath / "security.txt").is_file()
     frameworks = compliance_v4.evaluate_compliance_frameworks(spdx3_doc, security_txt_present=has_sec_txt)
@@ -109,6 +232,8 @@ def _run_supply_chain_v4_stage(
     return {
         "transitive": trans_rep,
         "malware_findings": osv_mal + dep_findings,
+        "bridge_findings": bridge_hits,
+        "bridge_receipts": bridge_receipts,
         "malware_meta": {
             "packages_scanned": int(dep_mal.get("packages_scanned", 0)),
             "scanned_roots_count": len(dep_mal.get("scanned_roots", [])),
@@ -259,6 +384,7 @@ def _collect_v4_findings(
     taint_added: list[dict[str, Any]],
     malware_findings: list[dict[str, Any]],
     disabled: set[str],
+    bridge_findings: list[dict[str, Any]] = (),
 ) -> list[dict[str, Any]]:
     """Gather enabled v4.0 findings tagged with their producing engine."""
     out: list[dict[str, Any]] = []
@@ -268,13 +394,35 @@ def _collect_v4_findings(
         (sec_rep["ai_appsec"].get("findings", []), "ai_appsec"),
         (sec_rep["binary_planting"], "mcp_trust"),
         (malware_findings, "package_malware"),
+        (bridge_findings, "oss_bridge"),
     )
     for items, source in buckets:
         for item in items:
             if item.get("category") not in disabled:
-                out.append({**item, "_from": source})
+                out.append({**item, "_from": str(item.get("engine") or source)})
     out.extend(taint_added)
     return out
+
+
+def _execute_v4_stages(
+    tpath: Path, state: dict[str, Any], base_findings: list[dict[str, Any]], include_ai_guard: bool,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Run the four independent v4.0 analysis stages concurrently."""
+    bridge_policy = state.get("bridge_policy")
+    include_sca = bool(state.get("include_sca", True))
+    include_security = bool(state.get("include_security", True))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        f_arch = pool.submit(_run_arch_stage, tpath, state["forensics"], list(base_findings))
+        f_sec = pool.submit(
+            _run_security_v4_stage, tpath, include_ai_guard,
+            include_security=include_security, bridge_policy=bridge_policy,
+        )
+        f_taint = pool.submit(_run_taint_v4_stage, tpath)
+        f_sc = pool.submit(
+            _run_supply_chain_v4_stage, tpath, state["inventory"], list(state["sca_vulns"]),
+            include_sca=include_sca, bridge_policy=bridge_policy,
+        )
+        return f_arch.result(), f_sec.result(), f_taint.result(), f_sc.result()
 
 
 def run_v4_enrichment(
@@ -284,43 +432,32 @@ def run_v4_enrichment(
     include_ai_guard: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run all v4.0 engines concurrently and return `(v4_findings, arch_health_summary)`."""
-    inventory = state["inventory"]
     sbom_summary = state["sbom_summary"]
-    ai_meta = state.get("ai_guard_meta") if "ai_guard_meta" in state else state["ai_meta"]
-    forensics = state["forensics"]
-    base_findings = state.get("findings") if "findings" in state else state["base_findings"]
-    sca_vulns = state["sca_vulns"]
-    cfg = state.get("cfg") or {}
+    ai_meta = state.get("ai_guard_meta", state.get("ai_meta", {}))
+    base_findings = state.get("findings", state.get("base_findings", []))
+    disabled = set((state.get("cfg") or {}).get("disabled") or [])
 
-    disabled = set(cfg.get("disabled") or [])
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        f_arch = pool.submit(_run_arch_stage, tpath, forensics, list(base_findings))
-        f_sec = pool.submit(_run_security_v4_stage, tpath, include_ai_guard)
-        f_taint = pool.submit(_run_taint_v4_stage, tpath)
-        f_sc = pool.submit(_run_supply_chain_v4_stage, tpath, inventory, list(sca_vulns))
-
-        arch_rep = f_arch.result()
-        sec_rep = f_sec.result()
-        poly_rep = f_taint.result()
-        sc_data = f_sc.result()
+    arch_rep, sec_rep, poly_rep, sc_data = _execute_v4_stages(tpath, state, base_findings, include_ai_guard)
+    receipts_out = state.setdefault("bridge_receipts", [])
+    receipts_out.extend(sec_rep.get("bridge_receipts") or ())
+    receipts_out.extend(sc_data.get("bridge_receipts") or ())
 
     taint_added = _merge_taint_telemetry(poly_rep, ai_meta, base_findings, disabled)
     _attach_supply_chain_telemetry(sbom_summary, sc_data)
-    v4_findings = _collect_v4_findings(arch_rep, sec_rep, taint_added, sc_data["malware_findings"], disabled)
+    v4_findings = _collect_v4_findings(
+        arch_rep, sec_rep, taint_added, sc_data["malware_findings"], disabled,
+        sc_data.get("bridge_findings") or (),
+    )
     arch_summary = _compact_arch_health(arch_rep)
 
     import value_stream
     vs_rep = value_stream.analyze_value_stream(
-        tpath,
-        findings=list(base_findings) + v4_findings,
-        forensics=forensics,
-        arch_health=arch_summary,
-        sbom_summary=sbom_summary,
+        tpath, findings=list(base_findings) + v4_findings, forensics=state["forensics"],
+        arch_health=arch_summary, sbom_summary=sbom_summary,
     )
     if "testing" not in disabled:
         v4_findings.extend({**hit, "_from": "test_integrity"} for hit in vs_rep.get("findings", []))
     state["value_stream"] = {k: v for k, v in vs_rep.items() if k != "findings"}
-
     ai_meta["v4"] = {
         "iac_findings": len(sec_rep["iac"].get("findings", [])),
         "ai_appsec_findings": len(sec_rep["ai_appsec"].get("findings", [])),
