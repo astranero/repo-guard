@@ -379,16 +379,20 @@ class TestProviderVerifiersMocked(unittest.TestCase):
         bad_rule = secret_verifier.verify_with_custom_rule("acme_live_secret_value_9999", {"url": "http://insecure.local/me"}, allow_network=True, http_client=aws_and_gcp_http)
         self.assertEqual(bad_rule["status"], "unverified_error")
 
-        # Kingfisher bridge unavailable & mocked
-        with mock.patch.dict(sys.modules, {"kingfisher_secret_scanner": None}):
-            self.assertEqual(secret_verifier.run_kingfisher_bridge("sample text"), {"available": False, "findings": []})
+        # Kingfisher bridge unavailable & mocked (legacy Python module fallback when CLI absent)
+        import bridge_registry as _br
 
-        fake_kf = types.ModuleType("kingfisher_secret_scanner")
-        fake_kf.scan_text = lambda _t: [{"rule": "stripe", "secret": "sk_" + "live_KingfisherRawSecret9a2f"}]  # type: ignore[attr-defined]
-        with mock.patch.dict(sys.modules, {"kingfisher_secret_scanner": fake_kf}):
-            kf_ok = secret_verifier.run_kingfisher_bridge("sample text")
-            self.assertTrue(kf_ok["available"])
-            self.assertEqual(kf_ok["findings"][0]["secret"], "sk_live_****9a2f")
+        _no_cli = _br.BridgeResult(tool="kingfisher", domain="secrets", available=False, used=False, mode="fallback")
+        with mock.patch("secret_bridges.run_kingfisher_cli", return_value=_no_cli):
+            with mock.patch.dict(sys.modules, {"kingfisher_secret_scanner": None}):
+                self.assertEqual(secret_verifier.run_kingfisher_bridge("sample text"), {"available": False, "findings": []})
+
+            fake_kf = types.ModuleType("kingfisher_secret_scanner")
+            fake_kf.scan_text = lambda _t: [{"rule": "stripe", "secret": "sk_" + "live_KingfisherRawSecret9a2f"}]  # type: ignore[attr-defined]
+            with mock.patch.dict(sys.modules, {"kingfisher_secret_scanner": fake_kf}):
+                kf_ok = secret_verifier.run_kingfisher_bridge("sample text")
+                self.assertTrue(kf_ok["available"])
+                self.assertEqual(kf_ok["findings"][0]["secret"], "sk_live_****9a2f")
 
 
 class TestPyPIMacaroonOfflineInspector(unittest.TestCase):

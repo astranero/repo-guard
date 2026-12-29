@@ -539,8 +539,7 @@ def verify_with_custom_rule(
     return _classify_custom_response(provider, buf, dedup, resp, rule_spec)
 
 
-def run_kingfisher_bridge(text_or_path: str | Path) -> dict[str, Any]:
-    """Optional lazy bridge to `kingfisher_secret_scanner` (returns clean unavailable status if missing)."""
+def _run_legacy_kingfisher_module(text_or_path: str | Path) -> dict[str, Any]:
     try:
         import kingfisher_secret_scanner  # type: ignore[import-not-found]
     except ImportError:
@@ -557,3 +556,17 @@ def run_kingfisher_bridge(text_or_path: str | Path) -> dict[str, Any]:
                 item[key] = SecretBuffer(item[key]).preview
         sanitized.append(item)
     return {"available": True, "findings": sanitized}
+
+
+def run_kingfisher_bridge(text_or_path: str | Path, *, verify: bool = False) -> dict[str, Any]:
+    """Optional bridge preferring Apache-2.0 Rust `kingfisher` CLI with legacy module fallback."""
+    import secret_bridges
+
+    res = secret_bridges.run_kingfisher_cli(text_or_path, verify=verify)
+    if res.available:
+        sanitized = [
+            {"secret": f.get("secret_preview", "****"), **{k: v for k, v in f.items() if k != "secret_preview"}}
+            for f in res.findings
+        ]
+        return {"available": True, "findings": sanitized}
+    return _run_legacy_kingfisher_module(text_or_path)

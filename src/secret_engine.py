@@ -176,11 +176,42 @@ def _decode_json_values(blob: str) -> list[str]:
     return [val for val in parsed.values() if isinstance(val, str) and len(val) >= 10]
 
 
+_HEX_CANDIDATE_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{32,256})(?![0-9a-fA-F])")
+_HEX_ESC_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){12,128}")
+_K8S_DATA_KV_RE = re.compile(r"^(\s+)([A-Za-z0-9_.-]+)\s*:\s*['\"]?([A-Za-z0-9+/=]{16,})['\"]?\s*$")
+
+
+def _decode_printable_bytes(raw_bytes: bytes) -> str:
+    try:
+        out = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    if len(out) >= 8 and all(ch.isprintable() or ch in "\n\r\t" for ch in out):
+        return out
+    return ""
+
+
+def _decode_hex_chunks(blob: str) -> list[str]:
+    out_items: list[str] = []
+    for match in _HEX_CANDIDATE_RE.finditer(blob):
+        raw = match.group(1)
+        if len(raw) % 2 != 0:
+            continue
+        if decoded := _decode_printable_bytes(bytes.fromhex(raw)):
+            out_items.append(decoded)
+    for match in _HEX_ESC_RE.finditer(blob):
+        hex_str = match.group(0).replace("\\x", "")
+        if decoded := _decode_printable_bytes(bytes.fromhex(hex_str)):
+            out_items.append(decoded)
+    return out_items
+
+
 def _unwrap_single_blob(blob: str) -> list[str]:
     candidates: list[str] = []
     if "%" in blob:
         candidates.append(urllib.parse.unquote(blob))
     candidates.extend(_decode_base64_chunks(blob))
+    candidates.extend(_decode_hex_chunks(blob))
     candidates.extend(_decode_json_values(blob))
     return candidates
 
@@ -246,16 +277,110 @@ def _strip_leading_block_comments(raw: str, is_js_like: bool) -> str:
     return cleaned
 
 
+def _classify_k8s_secret_val(decoded: str, rel_path: str, security_rules: Any) -> str:
+    if not decoded or security_rules.is_placeholder_secret(decoded):
+        return ""
+    if security_rules.scan_provider_secrets(decoded, rel_path):
+        return "provider credential"
+    return "high-randomness secret" if is_likely_high_randomness_secret(decoded) else ""
+
+
+def _parse_k8s_data_line(raw: str, rel_path: str, lineno: int, security_rules: Any) -> SlopFinding | None:
+    kv = _K8S_DATA_KV_RE.match(raw)
+    if not kv or len(kv.group(3)) % 4 != 0:
+        return None
+    try:
+        decoded = base64.b64decode(kv.group(3), validate=True).decode("utf-8").strip()
+    except (ValueError, UnicodeDecodeError):
+        return None
+    reason = _classify_k8s_secret_val(decoded, rel_path, security_rules)
+    if not reason:
+        return None
+    return SlopFinding(
+        severity="high", category="security",
+        message=f"Kubernetes Secret data key '{kv.group(2)}' contains {reason} [CWE-798]",
+        file=rel_path, line=lineno, confidence=0.94,
+    )
+
+
+def _scan_k8s_doc_lines(doc_lines: list[tuple[int, str]], rel_path: str, security_rules: Any) -> list[SlopFinding]:
+    if not any(re.match(r"^\s*kind:\s*Secret\b", ln) for _, ln in doc_lines):
+        return []
+    hits: list[SlopFinding] = []
+    data_indent: int | None = None
+    for lineno, raw in doc_lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if re.match(r"^\s*data:\s*$", raw):
+            data_indent = indent
+        elif data_indent is not None and indent > data_indent:
+            if hit := _parse_k8s_data_line(raw, rel_path, lineno, security_rules):
+                hits.append(hit)
+        else:
+            data_indent = None
+    return hits
+
+
+def scan_k8s_secret_data(source: str, rel_path: str) -> list[SlopFinding]:
+    """Decode Base64 values inside Kubernetes `kind: Secret` `data:` blocks (multi-doc aware)."""
+    import security_rules
+
+    docs: list[list[tuple[int, str]]] = [[]]
+    for lineno, raw in enumerate(source.splitlines(), 1):
+        if raw.strip() == "---":
+            docs.append([])
+        else:
+            docs[-1].append((lineno, raw))
+    out: list[SlopFinding] = []
+    for doc in docs:
+        if doc:
+            out.extend(_scan_k8s_doc_lines(doc, rel_path, security_rules))
+    return out
+
+
+def scan_repo_k8s_secrets(root: Path | str) -> list[dict[str, Any]]:
+    """Scan repository `.yml`/`.yaml` manifests for Base64 secrets in Kubernetes `kind: Secret`."""
+    import gitignore_filter
+
+    root_path = Path(root)
+    exclude = frozenset({".git", "__pycache__", ".venv", "venv", "node_modules", "dist", "build", "target"})
+    out: list[dict[str, Any]] = []
+    for yml_path in gitignore_filter.walk_files(root_path, extensions={".yml", ".yaml"}, exclude_dirs=exclude):
+        try:
+            text = yml_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "kind:" not in text or "Secret" not in text:
+            continue
+        rel = yml_path.relative_to(root_path).as_posix()
+        for hit in scan_k8s_secret_data(text, rel):
+            out.append({
+                "severity": hit.severity, "category": "security", "rule_id": "repo-guard/security/k8s-secret-data",
+                "cwe": "CWE-798", "owasp": "A07:2025 Authentication Failures",
+                "message": hit.message, "file": rel, "line": hit.line,
+                "confidence": hit.confidence, "engine": "secret_engine",
+                "remediation": "Store Kubernetes Secrets in an external secret manager (ESO/SOPS/Vault), not Git.",
+            })
+    return out
+
+
 def scan_bpe_and_encoded_secrets(
     source: str,
     rel_path: str,
     existing_lines: set[int] | None = None,
 ) -> list[SlopFinding]:
-    """Detect obfuscated (Base64/URL/JSON) and high-randomness BPE secrets outside comments."""
+    """Detect obfuscated (Base64/Hex/URL/JSON/K8s Secret) and high-randomness BPE secrets outside comments."""
     import security_rules
 
     findings: list[SlopFinding] = []
     seen = set(existing_lines or ())
+    if Path(rel_path).suffix.lower() in (".yml", ".yaml"):
+        for khit in scan_k8s_secret_data(source, rel_path):
+            if khit.line not in seen:
+                seen.add(khit.line)
+                findings.append(khit)
     is_js_like = Path(rel_path).suffix.lower() in _JS_LIKE_EXTS
     for line_no, raw in enumerate(source.splitlines(), 1):
         if line_no in seen:
