@@ -90,8 +90,11 @@ def _spdx3_pkg(comp: dict[str, Any], pkg_id: str, ci: str) -> dict[str, Any]:
     for field, val in (("verifiedUsing", _spdx_hashes(list(comp.get("hashes") or ()))), ("software_downloadLocation", _first(comp, ("uri", "download_location"))), ("declaredLicense", _first(comp, ("effective_license",)) or " AND ".join(comp.get("licenses") or ()))):
         if val:
             node[field] = val
-    if isinstance(comp.get("bsi_properties"), dict) and comp["bsi_properties"]:
-        node["extension"] = [{"type": "extension_CdxPropertiesExtension", "extension_cdxProperty": [{"type": "extension_CdxPropertyEntry", "extension_cdxPropertyName": k, "extension_cdxPropertyValue": str(v)} for k, v in sorted(comp["bsi_properties"].items())]}]
+    bsi_props = dict(comp["bsi_properties"]) if isinstance(comp.get("bsi_properties"), dict) and comp["bsi_properties"] else ({
+        "bsi:component:filename": f"{name}-{ver}", **{f"bsi:component:{k}": str(v).lower() for k, v in classify_bsi_artifact_flags(f"{name}-{ver}").items()},
+    } if node["software_primaryPurpose"] == "library" else {})
+    if bsi_props:
+        node["extension"] = [{"type": "extension_CdxPropertiesExtension", "extension_cdxProperty": [{"type": "extension_CdxPropertyEntry", "extension_cdxPropertyName": k, "extension_cdxPropertyValue": str(v)} for k, v in sorted(bsi_props.items())]}]
     return node
 def _spdx3_build_pkgs(comps: list[dict[str, Any]], ns: str, ci: str) -> tuple[list[dict[str, Any]], list[str], list[str], dict[str, str]]:
     nodes, pkg_ids, direct_ids, ref_map = [], [], [], {}

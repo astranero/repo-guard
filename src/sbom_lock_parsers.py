@@ -45,6 +45,7 @@ class SbomComponent:
     pinned: bool = True
     dev: bool = False
     dependencies: list[str] = field(default_factory=list)
+    download_url: str = ""
 
     def __post_init__(self) -> None:
         if not self.purl:
@@ -57,7 +58,7 @@ class SbomComponent:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize component into a plain JSON-safe dictionary."""
-        return {
+        out: dict[str, Any] = {
             "ecosystem": self.ecosystem,
             "name": self.name,
             "version": self.version,
@@ -70,6 +71,9 @@ class SbomComponent:
             "dev": self.dev,
             "dependencies": list(self.dependencies),
         }
+        if self.download_url:
+            out["download_location"] = self.download_url
+        return out
 
 
 def make_purl(ecosystem: str, name: str, version: str) -> str:

@@ -163,6 +163,8 @@ def _cdx_component(comp: SbomComponent, *, eu_cra: bool = False) -> dict[str, An
         entry["hashes"] = list(comp.hashes)
     if comp.licenses:
         entry["licenses"] = _cdx_license_entries(comp.licenses)
+    if comp.download_url:
+        entry["externalReferences"] = [{"type": "distribution", "url": comp.download_url}]
     return entry
 
 
@@ -268,7 +270,11 @@ def build_cyclonedx(
         "component": root_comp,
     }
     if eu_cra:
-        meta["properties"] = [{"name": "bsi:tr-03183-2:profile", "value": "2.1.0"}]
+        import sbom_bridges
+        meta["properties"] = [
+            {"name": "bsi:tr-03183-2:profile", "value": "2.1.0"},
+            {"name": "repo-guard:legal_note", "value": sbom_bridges.CRA_LEGAL_DISCLAIMER},
+        ]
 
     doc: dict[str, Any] = {
         "$schema": CYCLONEDX_SCHEMA,
@@ -374,7 +380,7 @@ def _format_text_summary(inventory: SbomInventory, vulns: list[dict[str, Any]]) 
     return "\n".join(lines)
 
 
-def _render_sbom_output(args: argparse.Namespace, inventory: SBOMInventory, vulns: list[dict[str, Any]]) -> str:
+def _render_sbom_output(args: argparse.Namespace, inventory: SbomInventory, vulns: list[dict[str, Any]]) -> str:
     """Serialize inventory in the selected CLI format (`text`, `spdx`, or `cyclonedx`)."""
     if args.sbom_format == "text":
         return _format_text_summary(inventory, vulns)
@@ -383,8 +389,7 @@ def _render_sbom_output(args: argparse.Namespace, inventory: SBOMInventory, vuln
     return json.dumps(build_cyclonedx(inventory, vulnerabilities=vulns, profile=args.profile), indent=2)
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for `repo-guard sbom`."""
+def _build_sbom_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="repo-guard sbom",
         description="Generate CycloneDX 1.6 or SPDX 2.3 SBOM and audit software supply chain.",
@@ -393,10 +398,62 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dir", dest="dir_path", default=None, help="Project directory alias")
     parser.add_argument("--format", dest="sbom_format", choices=["cyclonedx", "spdx", "text"], default="cyclonedx")
     parser.add_argument("--profile", choices=["standard", "eu-cra"], default="standard", help="Compliance profile (eu-cra enforces BSI TR-03183-2)")
+    parser.add_argument("--engine", choices=["auto", "syft", "cdxgen", "builtin"], default="builtin", help="SBOM engine (auto|syft|cdxgen|builtin)")
+    parser.add_argument("--image", default="", help="Optional OCI container image ref or .tar for syft")
+    parser.add_argument("--artifact", default="", help="Optional deployable build artifact for SHA-512 & BSI properties")
+    parser.add_argument("--validate", action="store_true", help="Validate generated SBOM with BSI/CRA & optional sbomqs/cyclonedx")
+    parser.add_argument("--push-dtrack", action="store_true", help="Upload CycloneDX SBOM to OWASP Dependency-Track (uses REPO_GUARD_DTRACK_URL/API_KEY)")
     parser.add_argument("--output", "-o", dest="output_path", default=None, help="Write SBOM file to path")
     parser.add_argument("--no-sca", action="store_true", help="Skip live OSV vulnerability enrichment")
-    args = parser.parse_args(argv)
+    return parser
 
+
+def _emit_sbom_cli(args: argparse.Namespace, output: str, comp_count: int, val_report: dict[str, Any] | None) -> None:
+    if args.output_path:
+        out_path = Path(args.output_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(output + "\n", encoding="utf-8")
+        print(f"SBOM written ({args.sbom_format}): {out_path} ({comp_count} components)")
+        if val_report is not None:
+            print(json.dumps(val_report, indent=2))
+    else:
+        print(output)
+
+
+def _needs_sbom_bridge(args: argparse.Namespace) -> bool:
+    return args.sbom_format != "text" and bool(args.engine != "builtin" or args.image or args.artifact or args.validate or args.push_dtrack)
+
+
+def _maybe_push_dtrack(args: argparse.Namespace, doc: dict[str, Any], target: Path) -> dict[str, Any] | None:
+    if not args.push_dtrack:
+        return None
+    import dtrack_bridge
+    meta_c = (doc.get("metadata") or {}).get("component") or {}
+    return dtrack_bridge.push_sbom_to_dtrack(
+        doc, project_name=str(meta_c.get("name") or target.name),
+        project_version=str(meta_c.get("version") or "0.0.0"),
+    )
+
+
+def _run_sbom_bridge_cli(args: argparse.Namespace, target: Path) -> int:
+    import sbom_bridges
+    vulns = [] if (args.no_sca or args.profile == "eu-cra") else (__import__("sca").scan(target).get("vulnerable") or [])
+    gen = sbom_bridges.generate_sbom_with_engine(
+        target, engine=args.engine, fmt=args.sbom_format, profile=args.profile,
+        image=args.image, artifact=args.artifact, vulnerabilities=vulns,
+    )
+    doc = gen["document"]
+    val_rep = sbom_bridges.validate_sbom_external(doc) if args.validate else None
+    dtrack_res = _maybe_push_dtrack(args, doc, target)
+    wrap = bool((args.validate or args.push_dtrack) and not args.output_path)
+    payload = {"sbom": doc, "engine": gen["engine"], "mode": gen["mode"], "validation": val_rep, "dependency_track": dtrack_res, "legal_note": gen["legal_note"]} if wrap else doc
+    _emit_sbom_cli(args, json.dumps(payload, indent=2), len(doc.get("components") or ()), val_rep)
+    return 1 if (dtrack_res is not None and not dtrack_res.get("ok")) else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for `repo-guard sbom`."""
+    args = _build_sbom_parser().parse_args(argv)
     if args.sbom_format == "spdx" and args.profile == "eu-cra":
         sys.stderr.write("Error: BSI TR-03183-2 EU-CRA profile requires CycloneDX 1.6 (`--format cyclonedx`) or SPDX 3.0.1 (`repo-guard spdx3`), not SPDX 2.3.\n")
         return 2
@@ -404,21 +461,12 @@ def main(argv: list[str] | None = None) -> int:
     if not target.is_dir():
         sys.stderr.write(f"Error: not a directory: {target}\n")
         return 2
-
+    if _needs_sbom_bridge(args):
+        return _run_sbom_bridge_cli(args, target)
     inventory = collect_inventory(target)
-    vulns: list[dict[str, Any]] = []
-    if not args.no_sca and inventory.components and args.profile != "eu-cra":
-        import sca as _sca
-        vulns = _sca.scan(target).get("vulnerable") or []
-    output = _render_sbom_output(args, inventory, vulns)
-
-    if args.output_path:
-        out_path = Path(args.output_path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(output + "\n", encoding="utf-8")
-        print(f"SBOM written ({args.sbom_format}): {out_path} ({len(inventory.components)} components)")
-    else:
-        print(output)
+    need_sca = not args.no_sca and bool(inventory.components) and args.profile != "eu-cra"
+    vulns = (__import__("sca").scan(target).get("vulnerable") or []) if need_sca else []
+    _emit_sbom_cli(args, _render_sbom_output(args, inventory, vulns), len(inventory.components), None)
     return 0
 
 

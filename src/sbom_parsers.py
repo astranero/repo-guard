@@ -167,6 +167,17 @@ def _is_uv_local_source(source: Any) -> bool:
     return isinstance(source, dict) and bool(source.get("virtual") or source.get("editable") == ".")
 
 
+def _extract_uv_download_url(pkg: dict[str, Any]) -> str:
+    """Extract sdist or first wheel distribution URL from a `uv.lock` package table."""
+    sdist = pkg.get("sdist")
+    if isinstance(sdist, dict) and sdist.get("url"):
+        return str(sdist["url"]).strip()
+    wheels = pkg.get("wheels") or []
+    if isinstance(wheels, list) and wheels and isinstance(wheels[0], dict) and wheels[0].get("url"):
+        return str(wheels[0]["url"]).strip()
+    return ""
+
+
 def _uv_component_from_pkg(
     pkg: Any,
     ver_by_name: dict[str, str],
@@ -184,6 +195,7 @@ def _uv_component_from_pkg(
         ecosystem="PyPI", name=name, version=version, manifest="uv.lock",
         hashes=_extract_uv_hashes(pkg), direct=norm in direct_names,
         pinned=True, dependencies=_uv_dep_refs(pkg, ver_by_name),
+        download_url=_extract_uv_download_url(pkg),
     )
 
 

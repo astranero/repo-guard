@@ -136,11 +136,40 @@ def _build_mcp_sbom_document(
     return _sbom.build_cyclonedx(inv, vulnerabilities=enriched_vulns, profile=profile)
 
 
+def _resolve_mcp_sbom_doc(
+    target: Path, inv: Any, args: dict[str, Any], enriched_vulns: list[dict[str, Any]],
+) -> tuple[dict[str, Any], str, str]:
+    import sbom_bridges as _sbr
+    fmt = str(args.get("format") or "cyclonedx").lower()
+    profile = str(args.get("profile") or "standard").lower()
+    image, artifact = str(args.get("image") or ""), str(args.get("artifact") or "")
+    default_eng = "auto" if (image or artifact) else "builtin"
+    engine = str(args.get("engine") or default_eng).lower()
+    if fmt in ("cyclonedx", "spdx") and (engine != "builtin" or image or artifact):
+        gen = _sbr.generate_sbom_with_engine(
+            target, engine=engine, fmt=fmt, profile=profile,
+            image=image, artifact=artifact, vulnerabilities=enriched_vulns,
+        )
+        return gen["document"], str(gen["engine"]), str(gen["mode"])
+    return _build_mcp_sbom_document(target, inv, fmt, profile, enriched_vulns), "builtin", "fallback"
+
+
+def _write_mcp_sbom_output(raw_out: Any, target: Path, default_root: Path, doc: dict[str, Any]) -> tuple[str | None, str]:
+    if not raw_out:
+        return None, ""
+    import reporters as _rep
+    try:
+        safe_out = _safe_output_path(raw_out, target, default_root)
+    except PermissionError as exc:
+        return None, str(exc)
+    return str(_rep.write_report_file(str(safe_out), json.dumps(doc, indent=2) + "\n")), ""
+
+
 def _mcp_generate_sbom(args: dict[str, Any], default_root: Path) -> dict[str, Any]:
     """Generate CycloneDX 1.6, SPDX 2.3/3.0.1, OpenVEX 0.2.0, or CSAF 2.0 VEX for `rg_generate_sbom`."""
     import reachability as _reach
-    import reporters as _rep
     import sbom as _sbom
+    import sbom_bridges as _sbr
     import sca as _sca
 
     target = resolve_target_path(args.get("path"), default_root)
@@ -154,24 +183,19 @@ def _mcp_generate_sbom(args: dict[str, Any], default_root: Path) -> dict[str, An
     summary = inv.to_summary_dict(vulns)
     _reach.enrich_sbom_and_vulns(target, summary, allow_network=include_sca)
     enriched_vulns = summary.get("vulnerabilities") or []
-    doc = _build_mcp_sbom_document(target, inv, fmt, profile, enriched_vulns)
 
-    written = None
-    if args.get("output_path"):
-        try:
-            safe_out = _safe_output_path(args["output_path"], target, default_root)
-        except PermissionError as exc:
-            return {"error": str(exc)}
-        out_p = _rep.write_report_file(str(safe_out), json.dumps(doc, indent=2) + "\n")
-        written = str(out_p)
+    doc, used_engine, mode = _resolve_mcp_sbom_doc(target, inv, args, enriched_vulns)
+    validation = _sbr.validate_sbom_external(doc) if bool(args.get("validate", False)) else None
+    written, write_err = _write_mcp_sbom_output(args.get("output_path"), target, default_root, doc)
+    if write_err:
+        return {"error": write_err}
     return {
-        "project_name": inv.project_name,
-        "format": fmt,
-        "profile": profile,
-        "components_count": len(inv.components),
+        "project_name": inv.project_name, "format": fmt, "profile": profile,
+        "engine": used_engine, "mode": mode,
+        "components_count": len(doc.get("components") or inv.components),
         "vulnerabilities_count": len(enriched_vulns),
-        "quality": summary.get("quality") or {},
-        "written_path": written,
+        "quality": summary.get("quality") or {}, "validation": validation,
+        "legal_note": _sbr.CRA_LEGAL_DISCLAIMER, "written_path": written,
         "document": doc if not written else None,
     }
 
