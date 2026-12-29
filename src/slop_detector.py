@@ -148,7 +148,7 @@ def _run_update_baseline(root: Path, files: list[Path], timeout: int) -> None:
     import security_bridge
     if not security_bridge.available():
         print(
-            "Error: semgrep not installed. Run: uv tool install semgrep  (or: pipx install semgrep)",
+            "Error: neither opengrep nor semgrep is installed (https://github.com/opengrep/opengrep/releases).",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -188,7 +188,7 @@ def _run_analysis(
     if not args.no_security:
         import security_bridge
         if not merge_security_findings(report, root, files, security_bridge, timeout=args.security_timeout):
-            print("  (semgrep not installed — skipping SAST; uv tool install semgrep)", file=sys.stderr)
+            print("  (opengrep/semgrep not installed — using built-in SAST; see https://github.com/opengrep/opengrep/releases)", file=sys.stderr)
     return report
 
 

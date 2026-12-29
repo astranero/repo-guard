@@ -30,8 +30,8 @@ import state_paths
 BASELINE_REL = Path(state_paths.STATE_DIR) / "security-baseline.json"
 DEFAULT_TIMEOUT = 60
 
-# Semgrep severity → our severity buckets.
-_SEV_MAP = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}
+# Opengrep/Semgrep severity → our severity buckets.
+_SEV_MAP = {"CRITICAL": "critical", "ERROR": "high", "WARNING": "medium", "INFO": "low"}
 
 
 @dataclass
@@ -85,9 +85,9 @@ def default_sast_config(config: str | None = None) -> str:
     env_cfg = os.environ.get("REPO_GUARD_SAST_CONFIG", "").strip()
     if env_cfg:
         return env_cfg
-    local_dir = security_feeds.cache_root() / "feeds" / "sast-rules"
-    if local_dir.is_dir() and any(local_dir.rglob("*.y*ml")):
-        return str(local_dir)
+    import sast_rules_sync
+    if sast_rules_sync.has_cached_sast_rules():
+        return str(sast_rules_sync.sast_rules_dir())
     return config or "auto"
 
 
@@ -309,6 +309,26 @@ def _parse_sast_stdout(stdout: str, engine: str) -> list:
     return parse_semgrep_json(data, engine=engine)
 
 
+def update_sast_engine(root: Path, engine: str = "opengrep", max_age_hours: float = 24, force: bool = False) -> bool:
+    """Best-effort ownership-aware upgrade for installed `opengrep` or `semgrep`."""
+    if engine == "semgrep":
+        return update_semgrep(root, max_age_hours=max_age_hours, force=force)
+    cmd = ownership_upgrade_command(engine)
+    if not cmd:
+        return False
+    marker = security_feeds.cache_root() / f".{engine}-update"
+    if not force and _recently_updated(marker, max_age_hours):
+        return False
+    if not _run_first_succeeding([cmd]):
+        return False
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(str(time.time()), encoding="utf-8")
+    except OSError:
+        return True
+    return True
+
+
 def run_sast_engine(
     paths,
     config: str = "auto",
@@ -321,8 +341,8 @@ def run_sast_engine(
     engine, exe = resolve_sast_engine(prefer)
     if not engine or not exe:
         return []
-    if auto_update and engine == "semgrep":
-        update_semgrep(root if root is not None else Path(paths[0] if paths else "."))
+    if auto_update:
+        update_sast_engine(root if root is not None else Path(paths[0] if paths else "."), engine=engine)
     target_paths = [str(p) for p in (paths or ["."])]
     cfg = default_sast_config(config)
     use_intra = _should_use_intrafile(engine)

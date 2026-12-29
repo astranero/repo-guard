@@ -439,14 +439,18 @@ def _normalize_semgrep_path(raw_path: str, root: Path | str) -> str:
         return raw_path
 
 
+def _is_external_sast_msg(msg: str) -> bool:
+    return " (semgrep: " in msg or " (opengrep: " in msg
+
+
 def _dedupe_overlapping_builtins(
     findings: list[SlopFinding],
     semgrep_sites: dict[tuple[str, int], list[SlopFinding]],
 ) -> list[SlopFinding]:
-    """Drop built-in security findings superseded by Semgrep, preserving max severity."""
+    """Drop built-in security findings superseded by Opengrep/Semgrep, preserving max severity."""
     kept: list[SlopFinding] = []
     for finding in findings:
-        if finding.category != "security" or " (semgrep: " in finding.message:
+        if finding.category != "security" or _is_external_sast_msg(finding.message):
             kept.append(finding)
             continue
         overlapping = semgrep_sites.get((finding.file, finding.line))
@@ -466,7 +470,7 @@ def merge_security_findings(
     bridge: Any,
     timeout: int = 60,
 ) -> bool:
-    """Merge Semgrep SAST findings (past-baseline only) into a report, then rescore."""
+    """Merge Opengrep/Semgrep SAST findings (past-baseline only) into a report, then rescore."""
     if not bridge.available():
         return False
 
@@ -479,10 +483,11 @@ def merge_security_findings(
     for sf in scan_results:
         cwe = f" [{sf.cwe[0]}]" if sf.cwe else ""
         rel = _normalize_semgrep_path(sf.path, root)
+        eng = str(getattr(sf, "engine", "") or "semgrep").strip().lower()
         finding = SlopFinding(
             severity=sf.severity,
             category="security",
-            message=f"{sf.message}{cwe} (semgrep: {sf.check_id})",
+            message=f"{sf.message}{cwe} ({eng}: {sf.check_id})",
             file=rel,
             line=sf.line,
             confidence=0.85,
