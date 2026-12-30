@@ -76,8 +76,10 @@ def extract_tar_safely(tar_bytes: bytes, dest: Path) -> None:
             if _cp.is_unsafe_relative_ref(member.name, allow_parent=False):
                 raise ValueError(f"Unsafe git archive member path: {member.name!r}")
             rel = PurePosixPath(member.name.replace("\\", "/"))
+            if not rel.parts:
+                raise ValueError(f"Unsafe git archive member path: {member.name!r}")
             target = (dest_resolved / Path(*rel.parts)).resolve()
-            if not target.is_relative_to(dest_resolved):
+            if target == dest_resolved or not target.is_relative_to(dest_resolved):
                 raise ValueError(f"Git archive member escapes temp directory: {member.name!r}")
             target.parent.mkdir(parents=True, exist_ok=True)
             extracted = tf.extractfile(member)

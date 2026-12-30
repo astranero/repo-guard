@@ -22,6 +22,7 @@ import contract_catalog_diff as _ccd
 import contract_guard as _cg
 import contract_perf as _cp
 import gitignore_filter
+import ts_engine
 
 _PY_EXTS = frozenset({".py"})
 _SOURCE_EXTS = frozenset({".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"})
@@ -35,7 +36,7 @@ _DB_ENV_RE = re.compile(
     r"(?:POSTGRES(?:QL)?|PG|MYSQL|MONGO(?:DB)?|REDIS)_(?:URL|URI|DSN)|SQLITE_(?:URL|PATH))$"
 )
 _JS_COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|//[^\n]*|/\*[\s\S]*?\*/')
-_JS_FROM_SPEC = r"(?:\*(?:\s+as\s+\w+)?|\{[^};]*\}|\w+(?:\s*,\s*(?:\*\s+as\s+\w+|\{[^};]*\}))?)"
+_JS_FROM_SPEC = r"(?:\*(?:\s+as\s+\w+)?|\{[^{};]*\}|\w+(?:\s*,\s*(?:\*\s+as\s+\w+|\{[^{};]*\}))?)"
 _JS_IMPORT_PATS = (
     re.compile(rf"""\b(?:import|export)\s+(?:type\s+)?{_JS_FROM_SPEC}\s+from\s+['"]([^'"]+)['"]"""),
     re.compile(r"""\bimport\s+['"]([^'"]+)['"]"""),
@@ -46,12 +47,8 @@ _JS_ENV_PATS = (
     re.compile(r"""\b(?:process|Bun|import\.meta)\.env(?:\?\.)?\s*\[\s*['"]([A-Z][A-Z0-9_]*)['"]\s*\]"""),
     re.compile(r"""\bDeno\.env\.get\s*\(\s*['"]([A-Z][A-Z0-9_]*)['"]\s*\)"""),
 )
-_JS_ENV_DESTRUCT_RE = re.compile(r"""\{([^};]*)\}\s*(?::[^=;]+)?=\s*(?:process|Bun|import\.meta)\.env\b""")
+_JS_ENV_DESTRUCT_RE = re.compile(r"""\{([^{};]*)\}\s*(?::[^=;]+)?=\s*(?:process|Bun|import\.meta)\.env\b""")
 _JS_DESTRUCT_KEY_RE = re.compile(r"""^\s*([A-Z][A-Z0-9_]*)(?:\s*(?:[:=]|$))""")
-_JS_DECL_DESTRUCT_RE = re.compile(r"""(?:(?:const|let|var)\s+|\(\s*)\{([^{};]*)\}\s*(?::[^{}=;]+)?(?:=|\b(?:of|in)\b)""")
-_JS_PARENS_HDR_RE = re.compile(r"""\(([^();]*)\)\s*(?::[^{};=]+)?(?:=>|\{)""")
-_JS_BRACE_RE = re.compile(r"""\{([^{};]*)\}""")
-_JS_IDENT_RE = re.compile(r"""[A-Za-z_$][A-Za-z0-9_$]*""")
 
 
 @dataclass(frozen=True)
@@ -347,10 +344,10 @@ def _check_undeclared_envs(
 
 
 def _load_external_openapi(file_part: str, frag: str, base_dir: Path | None, seen: frozenset[str]) -> tuple[Any, dict[str, Any], Path | None]:
-    if base_dir is None or _cp.is_unsafe_relative_ref(file_part, allow_parent=True):
-        return {}, {}, base_dir
-    cand = (base_dir / file_part).resolve()
-    if not cand.is_relative_to(_cp.resolve_ref_anchor(base_dir)) or not cand.is_file():
+    if base_dir is None:
+        return {}, {}, None
+    cand = _cp.safe_resolve_under(base_dir, file_part, allow_parent=True)
+    if cand is None or not cand.is_file():
         return {}, {}, base_dir
     try:
         ext = _cg.load_openapi_spec(cand)
@@ -473,16 +470,19 @@ def _py_field_access_line(node: ast.AST, targets: set[str]) -> tuple[int, str] |
     return _py_call_field_access(node, targets) if isinstance(node, ast.Call) else None
 
 
-def _js_destruct_field_hits(cleaned: str, targets: set[str]) -> set[tuple[int, str]]:
-    hits: set[tuple[int, str]] = set()
-    bodies: list[tuple[int, str]] = [(m.start(1), m.group(1)) for m in _JS_DECL_DESTRUCT_RE.finditer(cleaned)]
-    for pm in _JS_PARENS_HDR_RE.finditer(cleaned):
-        if "{" in pm.group(1):
-            bodies.extend((pm.start(1) + bm.start(1), bm.group(1)) for bm in _JS_BRACE_RE.finditer(pm.group(1)))
-    for offset, body in bodies:
-        for im in _JS_IDENT_RE.finditer(body):
-            if im.group(0) in targets:
-                hits.add((_line_at(cleaned, offset + im.start()), im.group(0)))
+def _js_destruct_field_hits(rel_posix: str, text: str, targets: set[str]) -> set[tuple[int, str]]:
+    tree, raw = ts_engine.parse_bytes(text, ts_engine.language_for_ext(PurePosixPath(rel_posix).suffix.lower()) or "typescript")
+    if tree is None:
+        return set()
+    hits, stack = set(), [tree.root_node]
+    while stack:
+        n = stack.pop()
+        if n.type == "ERROR":
+            continue
+        key = n if n.type == "shorthand_property_identifier_pattern" else (n.child_by_field_name("key") if n.type == "pair_pattern" else None)
+        if key is not None and (name := ts_engine.decode_node(key, raw).strip("'\"")) in targets:
+            hits.add((key.start_point[0] + 1, name))
+        stack.extend(n.children)
     return hits
 
 
@@ -499,7 +499,7 @@ def _find_field_accesses(rel_posix: str, text: str, targets: set[str]) -> list[t
     alt, na = "|".join(re.escape(t) for t in sorted(targets, key=len, reverse=True)), r"(?![A-Za-z0-9_$])"
     for pat in (re.compile(rf"(?<!\.)(?:\?\.|\.)({alt}){na}"), re.compile(rf"\[\s*['\"]({alt})['\"]\s*\]"), re.compile(rf"\.get\s*\(\s*['\"]({alt})['\"]")):
         hits.update((_line_at(cleaned, m.start()), m.group(1)) for m in pat.finditer(cleaned))
-    hits.update(_js_destruct_field_hits(cleaned, targets))
+    hits.update(_js_destruct_field_hits(rel_posix, text, targets))
     return sorted(hits)
 
 

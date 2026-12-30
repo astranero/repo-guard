@@ -9,7 +9,6 @@ import json
 import os
 import pathlib
 import socket
-import socketserver
 import stat
 import sys
 import tempfile
@@ -365,14 +364,27 @@ def test_daemon_error_responses_400_404_and_413(tmp_path: pathlib.Path):
 
 def test_daemon_works_when_unix_stream_server_unavailable(tmp_path: pathlib.Path):
     """Windows lacks socketserver.UnixStreamServer; daemon must import and serve HTTP cleanly."""
-    sock_path = tmp_path / "unused.sock"
+    import subprocess
+
+    existing_marker = tmp_path / "do_not_delete.sock"
+    existing_marker.write_text("keep", encoding="utf-8")
     with mock.patch.object(query_engine, "_ThreadingUnixHTTPServer", None):
-        with ResidentDaemon(tmp_path, port=0, unix_socket=sock_path) as daemon:
+        with ResidentDaemon(tmp_path, port=0, unix_socket=existing_marker) as daemon:
             code, health = _http_json(daemon.host, daemon.port, "GET", "/health")
             assert code == 200 and health["ok"] is True
             assert daemon._unix_server is None
-            assert not sock_path.exists()
-    # Guard source compiles cleanly even when UnixStreamServer is absent on socketserver
-    src = (ROOT / "src" / "query_engine.py").read_text(encoding="utf-8")
-    assert 'hasattr(socketserver, "UnixStreamServer")' in src
-    assert hasattr(socketserver, "ThreadingMixIn")
+    assert existing_marker.exists(), "stop() must not unlink unix_socket when no Unix server was started"
+
+    # Actually import query_engine in a fresh interpreter with socketserver.UnixStreamServer removed.
+    probe = (
+        "import socketserver, sys; "
+        "delattr(socketserver, 'UnixStreamServer') if hasattr(socketserver, 'UnixStreamServer') else None; "
+        f"sys.path.insert(0, {str(ROOT / 'src')!r}); "
+        "import query_engine; "
+        "assert query_engine._ThreadingUnixHTTPServer is None"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    )
+    assert proc.returncode == 0, f"Import failed without UnixStreamServer: {proc.stderr}"

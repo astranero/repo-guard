@@ -85,10 +85,10 @@ resolve_ref_anchor = _cp.resolve_ref_anchor
 
 
 def _load_external_ref(file_part: str, frag: str, base_dir: Path | None) -> tuple[Any, dict[str, Any], Path | None]:
-    if base_dir is None or _cp.is_unsafe_relative_ref(file_part, allow_parent=True):
-        return {}, {}, base_dir
-    cand = (base_dir / file_part).resolve()
-    if not cand.is_relative_to(resolve_ref_anchor(base_dir)) or not cand.is_file():
+    if base_dir is None:
+        return {}, {}, None
+    cand = _cp.safe_resolve_under(base_dir, file_part, allow_parent=True)
+    if cand is None or not cand.is_file():
         return {}, {}, base_dir
     try:
         ext_doc = load_openapi_spec(cand)

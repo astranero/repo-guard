@@ -52,6 +52,7 @@ __all__ = [
     "materialize_git_paths",
     "resolve_git_root",
     "resolve_ref_anchor",
+    "safe_resolve_under",
     "scan_boundary_file_cached",
     "validate_git_ref",
     "walk_json_pointer",
@@ -113,20 +114,34 @@ def load_spec_cached(path: Path, kind: str, loader_fn: Callable[[str, Path], dic
 
 
 def is_unc_or_drive_relative(raw: str) -> bool:
-    """Return True for UNC paths, NUL bytes, or Windows drive-relative refs (`C:foo`) before `.resolve()`."""
+    """Return True for UNC, NUL-byte, backslash-root, or Windows drive-relative refs before `.resolve()`."""
     s = raw.strip()
-    if not s or "\x00" in s or s.startswith(("\\\\", "//")):
+    if not s or "\x00" in s or s.startswith(("\\", "//", "/\\")) or (os.name == "nt" and s.startswith("/")):
         return True
     win = PureWindowsPath(s)
     return bool(win.drive and (win.drive.startswith("\\\\") or not win.root))
 
 
 def is_unsafe_relative_ref(raw: str, *, allow_parent: bool = False) -> bool:
-    """Reject absolute, root-relative, UNC, drive-qualified, NUL-byte, and optional `..` refs before glob/resolve."""
+    """Reject absolute, root-relative, UNC, drive, URI-scheme, NUL-byte, and optional `..` refs."""
     s = raw.strip()
-    if not s or "\x00" in s or s.startswith(("/", "\\")) or os.path.isabs(s) or PureWindowsPath(s).drive:
+    if not s or "\x00" in s or "://" in s or s.startswith(("/", "\\")) or os.path.isabs(s) or PureWindowsPath(s).drive:
         return True
     return (not allow_parent) and (".." in PurePosixPath(s.replace("\\", "/")).parts)
+
+
+def safe_resolve_under(
+    base_dir: Path, rel_ref: str, anchor: Path | None = None, *, allow_parent: bool = True,
+) -> Path | None:
+    """Resolve `base_dir / rel_ref` strictly under `anchor`, rejecting unsafe refs and `OSError`."""
+    if is_unsafe_relative_ref(rel_ref, allow_parent=allow_parent):
+        return None
+    try:
+        target_anchor = anchor if anchor is not None else resolve_ref_anchor(base_dir)
+        cand = (base_dir / rel_ref).resolve()
+    except OSError:
+        return None
+    return cand if cand.is_relative_to(target_anchor) else None
 
 
 def resolve_ref_anchor(base_dir: Path) -> Path:
@@ -224,10 +239,8 @@ def _extract_yaml_disk_refs(fp: Path, anchor: Path) -> tuple[list[Path], list[st
     existing: list[Path] = []
     missing: list[str] = []
     for ref in raw_refs:
-        if is_unsafe_relative_ref(ref, allow_parent=True):
-            continue
-        cand = (fp.parent / ref).resolve()
-        if not cand.is_relative_to(anchor):
+        cand = safe_resolve_under(fp.parent, ref, anchor, allow_parent=True)
+        if cand is None:
             continue
         if cand.is_file():
             existing.append(cand)
@@ -242,8 +255,8 @@ def _resolve_proto_import_disk(fp: Path, imp: str, anchor: Path) -> tuple[Path |
     cur = fp.parent.resolve()
     candidates: list[str] = []
     while cur.is_relative_to(anchor):
-        cand = (cur / imp).resolve()
-        if cand.is_relative_to(anchor):
+        cand = safe_resolve_under(cur, imp, anchor, allow_parent=True)
+        if cand is not None:
             if cand.is_file():
                 return cand, []
             candidates.append(cand.relative_to(anchor).as_posix())

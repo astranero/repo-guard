@@ -552,12 +552,13 @@ class ResidentDaemon:
         return self.host, self.port
     def stop(self) -> None:
         """Stop HTTP/Unix servers, unlink Unix socket, and close workspace stores."""
+        had_unix = self._unix_server is not None
         for srv in (self._http_server, self._unix_server):
             if srv is not None:
                 srv.shutdown()
                 srv.server_close()
         self._http_server = self._unix_server = None
-        if self.unix_socket is not None:
+        if had_unix and self.unix_socket is not None:
             self.unix_socket.unlink(missing_ok=True)
         with self._lock:
             for eng in self._engines.values():

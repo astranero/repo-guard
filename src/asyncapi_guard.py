@@ -61,10 +61,8 @@ def _resolve_external_ref(
 ) -> tuple[Any, _RefCtx]:
     if base_dir is None:
         return {}, ({}, None)
-    if _cp.is_unsafe_relative_ref(file_part, allow_parent=True):
-        return {}, ({}, base_dir)
-    cand = (base_dir / file_part).resolve()
-    if not cand.is_relative_to(_cp.resolve_ref_anchor(base_dir)) or not cand.is_file():
+    cand = _cp.safe_resolve_under(base_dir, file_part, allow_parent=True)
+    if cand is None or not cand.is_file():
         return {}, ({}, base_dir)
     ext_doc: dict[str, Any] | None = None
     try:
