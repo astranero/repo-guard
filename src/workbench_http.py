@@ -224,9 +224,22 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
             return None
         return parsed["data"]
 
+    def _drain_small_body(self, max_bytes: int = 65_536) -> None:
+        """Drain small unread POST bodies before early 4xx replies to prevent Windows TCP RST."""
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            return
+        if 0 < length <= max_bytes:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                return
+
     def check_host(self) -> bool:
         """Reject non-localhost Host headers to defend against DNS rebinding."""
         if not is_local_host_header(self.headers.get("Host", "")):
+            self._drain_small_body()
             self.send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden host header"})
             return False
         return True
@@ -235,14 +248,17 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
         """Enforce localhost Origin, Sec-Fetch-Site, and constant-time session token checks."""
         origin = self.headers.get("Origin") or ""
         if origin and not is_local_origin(origin):
+            self._drain_small_body()
             self.send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden cross-origin request"})
             return False
         fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if fetch_site and fetch_site not in ("same-origin", "none"):
+            self._drain_small_body()
             self.send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden cross-site request"})
             return False
         provided = extract_auth_token(self.headers)
         if not provided or not hmac.compare_digest(provided, self.state.auth_token):
+            self._drain_small_body()
             self.send_json(HTTPStatus.FORBIDDEN, {"error": "Missing or invalid session auth token"})
             return False
         return True
