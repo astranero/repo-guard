@@ -350,6 +350,12 @@ class TestP07bReproducerRceDefense(unittest.TestCase):
             self.assertFalse(r_denied["accepted"], r_denied)
             self.assertIn("allow_reproducer_exec", r_denied["failure_trace"])
 
+            # Seatbelt profile denies $HOME & resolved /etc/hosts while allowing ancestor metadata for sys.executable
+            prof = autofix_proofs._repro_seatbelt_profile(proj)
+            self.assertIn(str(Path("/etc/hosts").resolve()), prof)
+            self.assertIn("allow file-read-metadata (literal", prof)
+            self.assertIn(str(Path(sys.executable).parent), prof)
+
 
 if __name__ == "__main__":
     unittest.main()

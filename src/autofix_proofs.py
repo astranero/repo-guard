@@ -300,6 +300,16 @@ def _expand_path_variants(raw_paths: tuple[str, ...]) -> list[str]:
     return out
 
 
+def _ancestor_literals(paths: list[str]) -> list[str]:
+    ancs: list[str] = []
+    for raw in paths:
+        for parent in Path(raw).parents:
+            pstr = str(parent)
+            if pstr != "/" and pstr not in ancs:
+                ancs.append(pstr)
+    return ancs
+
+
 def _repro_seatbelt_profile(tmp_dir: Path) -> str:
     home = Path.home().resolve()
     raw_denies = (
@@ -308,12 +318,13 @@ def _repro_seatbelt_profile(tmp_dir: Path) -> str:
         "/etc/passwd", "/etc/hosts", "/etc/shadow", "/Library/Keychains",
     )
     allow_reads = _expand_path_variants((
-        str(tmp_dir), str(Path(sys.executable).resolve().parent),
+        str(tmp_dir), str(Path(sys.executable).parent), str(Path(sys.executable).resolve().parent),
         sys.prefix, sys.base_prefix, sys.exec_prefix, str(home / ".local" / "share" / "uv"),
     ))
     esc = lambda p: str(p).replace("\\", "\\\\").replace('"', '\\"')
     lines = ["(version 1)", "(allow default)", "(deny network*)"]
     lines.extend(f'(deny file-read* (subpath "{esc(p)}"))' for p in _expand_path_variants(raw_denies))
+    lines.extend(f'(allow file-read-metadata (literal "{esc(a)}"))' for a in _ancestor_literals(allow_reads))
     lines.extend(f'(allow file-read* (subpath "{esc(p)}"))' for p in allow_reads)
     lines.append("(deny file-write*)")
     lines.extend(f'(allow file-write* (subpath "{esc(w)}"))' for w in _expand_path_variants((str(tmp_dir),)))
