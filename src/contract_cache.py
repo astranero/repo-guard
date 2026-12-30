@@ -140,7 +140,7 @@ def _refresh_cached_sunsets(kind: str, new_file: Path, cached: dict[str, Any]) -
     spec = _cg.load_openapi_spec(new_file)
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     paths = spec.get("paths") if isinstance(spec.get("paths"), dict) else {}
-    cached["diff"]["expired_sunsets"] = _cg._check_sunset_expiry(paths, today)
+    cached["diff"]["expired_sunsets"] = _cg.check_sunset_expiry(paths, today)
 
 
 class ToolDiffCache:

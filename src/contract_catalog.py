@@ -110,10 +110,13 @@ def _resolve_one_location(ctx: _ScanCtx, cat_dir: Path, rel: str, name: str, raw
     if not target:
         return
     if any(ch in target for ch in ("*", "?", "[")):
-        if os.path.isabs(target) or ".." in Path(target).parts:
+        if _cp.is_unsafe_relative_ref(target, allow_parent=False):
             ctx.findings.append(_finding("location-target-outside-root", "high", rel, name, f"Location `{name}` glob target `{target}` escapes repository root.", "Keep Location targets relative inside the repository root."))
             return
         ctx.queue.extend(m.resolve() for m in sorted(cat_dir.glob(target)) if m.resolve().is_relative_to(ctx.root) and m.is_file())
+        return
+    if _cp.is_unsafe_relative_ref(target, allow_parent=True):
+        ctx.findings.append(_finding("location-target-outside-root", "high", rel, name, f"Location `{name}` target `{target}` escapes repository root.", "Keep Location targets relative inside the repository root."))
         return
     cand = (cat_dir / target).resolve()
     if not cand.is_relative_to(ctx.root):
@@ -134,6 +137,9 @@ def _resolve_api_definition(
         if not text_ref:
             ctx.findings.append(_finding("api-definition-missing", "high", rel, name, f"API `{name}` has an empty `$text` definition reference.", "Point `spec.definition.$text` to an existing contract spec file."))
             return empty
+        if _cp.is_unsafe_relative_ref(text_ref, allow_parent=True):
+            ctx.findings.append(_finding("api-definition-outside-root", "high", rel, name, f"API `{name}` `$text` reference `{text_ref}` escapes repository root.", "Keep contract definition files inside the repository root."))
+            return {**empty, "definition_ref": text_ref}
         cand = (cat_file.parent / text_ref).resolve()
         if not cand.is_relative_to(ctx.root):
             ctx.findings.append(_finding("api-definition-outside-root", "high", rel, name, f"API `{name}` `$text` reference `{text_ref}` escapes repository root.", "Keep contract definition files inside the repository root."))

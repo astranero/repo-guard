@@ -15,7 +15,7 @@ import re
 import subprocess
 import threading
 from collections import OrderedDict, deque
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
 from contract_cache import (
@@ -44,11 +44,15 @@ __all__ = [
     "git_preflight_parallel",
     "inspect_worktree_api_closure",
     "is_cache_enabled",
+    "is_unc_or_drive_relative",
+    "is_unsafe_relative_ref",
     "load_spec_cached",
     "materialize_git_paths",
     "resolve_git_root",
+    "resolve_ref_anchor",
     "scan_boundary_file_cached",
     "validate_git_ref",
+    "walk_json_pointer",
 ]
 
 _SPEC_CACHE_MAX = 512
@@ -106,6 +110,48 @@ def load_spec_cached(path: Path, kind: str, loader_fn: Callable[[str, Path], dic
     return data
 
 
+def is_unc_or_drive_relative(raw: str) -> bool:
+    """Return True for UNC paths, NUL bytes, or Windows drive-relative refs (`C:foo`) before `.resolve()`."""
+    s = raw.strip()
+    if not s or "\x00" in s or s.startswith(("\\\\", "//")):
+        return True
+    win = PureWindowsPath(s)
+    return bool(win.drive and (win.drive.startswith("\\\\") or not win.root))
+
+
+def is_unsafe_relative_ref(raw: str, *, allow_parent: bool = False) -> bool:
+    """Reject absolute, root-relative, UNC, drive-qualified, NUL-byte, and optional `..` refs before glob/resolve."""
+    s = raw.strip()
+    if not s or "\x00" in s or s.startswith(("/", "\\")) or os.path.isabs(s) or PureWindowsPath(s).drive:
+        return True
+    return (not allow_parent) and (".." in PurePosixPath(s.replace("\\", "/")).parts)
+
+
+def resolve_ref_anchor(base_dir: Path) -> Path:
+    """Return the enclosing repo/worktree/temp-extract root anchoring relative contract `$ref`s."""
+    resolved = base_dir.resolve()
+    for cur in (resolved, *resolved.parents)[:8]:
+        if cur.name.startswith(("rg-cat-base-", "rg-cat-head-")) or (cur / ".git").exists():
+            return cur
+    return resolved.parent if resolved.name in ("contracts", "openapi", "asyncapi", "specs", "api") else resolved
+
+
+def walk_json_pointer(doc: Any, pointer: str) -> Any:
+    """Resolve an RFC 6901 JSON Pointer (`a/b/c`) inside `doc`, returning `{}` if absent."""
+    cur = doc
+    for raw in pointer.lstrip("/").split("/"):
+        if not raw:
+            continue
+        key = raw.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict) and key in cur:
+            cur = cur[key]
+        elif isinstance(cur, list) and key.isdigit() and int(key) < len(cur):
+            cur = cur[int(key)]
+        else:
+            return {}
+    return cur
+
+
 def clear_caches() -> None:
     """Clear in-process parsed spec caches (used in tests)."""
     with _SPEC_CACHE_LOCK:
@@ -116,6 +162,8 @@ def git_cat_file_batch(git_root: Path, specs: list[str]) -> dict[str, bytes]:
     """Read multiple `<ref>:<path>` git blobs in ONE `git cat-file --batch` subprocess."""
     if not specs:
         return {}
+    if any("\n" in s or "\r" in s or "\x00" in s for s in specs):
+        raise ValueError("Invalid control character in git cat-file batch spec")
     stdin_bytes = ("\n".join(specs) + "\n").encode("utf-8", errors="surrogateescape")
     proc = subprocess.run(
         ["git", "cat-file", "--batch"],
@@ -161,15 +209,20 @@ def collect_yaml_file_refs(node: Any, out: list[str]) -> None:
 def _extract_yaml_disk_refs(fp: Path, anchor: Path) -> tuple[list[Path], list[str]]:
     import contract_guard as _cg
 
+    doc: dict[str, Any] | None = None
     try:
         doc = _cg.load_openapi_spec(fp)
     except (OSError, ValueError):
+        doc = None
+    if doc is None:
         return [], []
     raw_refs: list[str] = []
     collect_yaml_file_refs(doc, raw_refs)
     existing: list[Path] = []
     missing: list[str] = []
     for ref in raw_refs:
+        if is_unsafe_relative_ref(ref, allow_parent=True):
+            continue
         cand = (fp.parent / ref).resolve()
         if not cand.is_relative_to(anchor):
             continue
@@ -181,6 +234,8 @@ def _extract_yaml_disk_refs(fp: Path, anchor: Path) -> tuple[list[Path], list[st
 
 
 def _resolve_proto_import_disk(fp: Path, imp: str, anchor: Path) -> tuple[Path | None, list[str]]:
+    if is_unsafe_relative_ref(imp, allow_parent=True):
+        return None, []
     cur = fp.parent.resolve()
     candidates: list[str] = []
     while cur.is_relative_to(anchor):
@@ -196,9 +251,12 @@ def _resolve_proto_import_disk(fp: Path, imp: str, anchor: Path) -> tuple[Path |
 
 
 def _extract_proto_disk_refs(fp: Path, anchor: Path) -> tuple[list[Path], list[str]]:
+    txt: str | None = None
     try:
         txt = fp.read_text(encoding="utf-8", errors="replace")
     except OSError:
+        txt = None
+    if txt is None:
         return [], []
     cleaned = _PROTO_COMMENT_RE.sub("", txt)
     existing: list[Path] = []
@@ -367,7 +425,7 @@ def git_preflight_parallel(
             tasks["v_base"] = pool.submit(validate_git_ref, git_root, base)
             tasks["tracked"] = pool.submit(git_ls_tree_names, git_root, base)
             if head is None:
-                tasks["diff"] = pool.submit(_run_git_bytes, git_root, ["diff", "--name-only", "-z", base])
+                tasks["diff"] = pool.submit(_run_git_bytes, git_root, ["diff", "--name-only", "-z", base, "--"])
                 tasks["untracked"] = pool.submit(
                     _run_git_bytes, git_root, ["ls-files", "--others", "--exclude-standard", "-z"],
                 )
@@ -450,7 +508,7 @@ def inspect_worktree_api_closure(
         return False, "", rel_files
     resolved_new = new_file.resolve()
     new_rel = resolved_new.relative_to(git_root).as_posix() if resolved_new.is_relative_to(git_root) else ""
-    if base_tracked is not None and new_rel not in base_tracked:
+    if base_tracked is not None and (new_rel not in base_tracked or any(r not in base_tracked for r in rel_files)):
         return False, digest, rel_files
     dirty = _is_closure_dirty(resolved_new, kind, git_root, rel_files, missing_rels, changed_paths)
     return (not dirty), digest, rel_files

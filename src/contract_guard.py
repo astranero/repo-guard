@@ -80,39 +80,15 @@ _BACKTICK_RE = re.compile(r"`([^`]+)`")
 _SINGLETON_KINDS = frozenset({"removed_path", "removed_method", "request_body_became_required"})
 
 
-def _pointer_lookup(doc: Any, pointer: str) -> Any:
-    """Resolve an RFC 6901 JSON Pointer (`a/b/c`) inside `doc`, returning `{}` if absent."""
-    cur = doc
-    for raw in pointer.lstrip("/").split("/"):
-        if not raw:
-            continue
-        key = raw.replace("~1", "/").replace("~0", "~")
-        if isinstance(cur, dict) and key in cur:
-            cur = cur[key]
-        elif isinstance(cur, list) and key.isdigit() and int(key) < len(cur):
-            cur = cur[int(key)]
-        else:
-            return {}
-    return cur
-
-
-def _ref_anchor(base_dir: Path) -> Path:
-    resolved = base_dir.resolve()
-    cur = resolved
-    for _ in range(8):
-        if cur.name.startswith(("rg-cat-base-", "rg-cat-head-")) or (cur / ".git").exists():
-            return cur
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    return resolved.parent if resolved.name in ("contracts", "openapi", "specs", "api") else resolved
+_pointer_lookup = _cp.walk_json_pointer
+resolve_ref_anchor = _cp.resolve_ref_anchor
 
 
 def _load_external_ref(file_part: str, frag: str, base_dir: Path | None) -> tuple[Any, dict[str, Any], Path | None]:
-    if base_dir is None:
-        return {}, {}, None
+    if base_dir is None or _cp.is_unsafe_relative_ref(file_part, allow_parent=True):
+        return {}, {}, base_dir
     cand = (base_dir / file_part).resolve()
-    if not cand.is_relative_to(_ref_anchor(base_dir)) or not cand.is_file():
+    if not cand.is_relative_to(resolve_ref_anchor(base_dir)) or not cand.is_file():
         return {}, {}, base_dir
     try:
         ext_doc = load_openapi_spec(cand)
@@ -221,7 +197,7 @@ def _diff_openapi_operation(
     return breaks
 
 
-def _check_sunset_expiry(new_paths: dict[str, Any], today_iso: str) -> list[dict[str, Any]]:
+def check_sunset_expiry(new_paths: dict[str, Any], today_iso: str) -> list[dict[str, Any]]:
     expired: list[dict[str, Any]] = []
     for path_key, item in new_paths.items():
         if not isinstance(item, dict):
@@ -378,7 +354,7 @@ def diff_openapi_specs(
     return {
         "passed": len(breaks) == 0, "oasdiff_available": oas_res.available, "oasdiff_used": oas_res.used,
         "engine": "oasdiff" if oas_res.used else "builtin", "degraded": not oas_res.used, "tool_error": oas_res.error,
-        "breaking_changes": breaks, "expired_sunsets": _check_sunset_expiry(new_paths, today),
+        "breaking_changes": breaks, "expired_sunsets": check_sunset_expiry(new_paths, today),
     }
 
 
@@ -559,6 +535,8 @@ def check_if_this_then_that(root: Path | str, changed_files: list[str]) -> dict[
     changed_set = {_strip_dot_slash(f) for f in changed_files}
     violations: list[dict[str, Any]] = []
     for rel in sorted(changed_set):
+        if _cp.is_unsafe_relative_ref(rel, allow_parent=False):
+            continue
         cand = (root_path / rel).resolve()
         if not cand.is_relative_to(root_path) or not cand.is_file():
             continue

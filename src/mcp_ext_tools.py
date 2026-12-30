@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
+import contract_perf as _cp
+
 _SENSITIVE_DIR_NAMES = frozenset({
     ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".npmrc", ".pypirc", ".netrc", ".git-credentials",
 })
@@ -51,7 +53,10 @@ def resolve_safe_workspace_path(raw_path: Any, default_root: Path) -> Path:
     if not raw_path:
         resolved = base
     else:
-        cand = Path(str(raw_path)).expanduser()
+        raw_str = str(raw_path)
+        if _cp.is_unc_or_drive_relative(raw_str):
+            raise PermissionError(f"Unsafe network or drive-relative path is forbidden: {raw_path}")
+        cand = Path(raw_str).expanduser()
         resolved = cand.resolve() if cand.is_absolute() else (base / cand).resolve()
     if is_sensitive_host_path(resolved):
         raise PermissionError(f"Access to sensitive host credential path is forbidden: {raw_path}")
@@ -64,8 +69,11 @@ def resolve_safe_output_path(raw_out: Any, target: Path, workspace_root: Path | 
     """Resolve an optional MCP output path strictly inside the verified workspace/target root."""
     if not raw_out:
         return None
+    raw_str = str(raw_out)
+    if _cp.is_unc_or_drive_relative(raw_str):
+        raise PermissionError(f"Unsafe network or drive-relative output path is forbidden: {raw_out}")
     root_anchor = workspace_root.resolve() if workspace_root is not None else target.resolve()
-    cand = Path(str(raw_out)).expanduser()
+    cand = Path(raw_str).expanduser()
     resolved = cand.resolve() if cand.is_absolute() else (target.resolve() / cand).resolve()
     if is_sensitive_host_path(resolved):
         raise PermissionError(f"Output path targeting sensitive host location is forbidden: {raw_out}")
@@ -97,7 +105,10 @@ def _mcp_jit_context(args: dict[str, Any], default_root: Path) -> dict[str, Any]
 
 
 def _safe_contract_file(root: Path, raw_path: Any) -> Path:
-    cand = Path(str(raw_path)).expanduser()
+    raw_str = str(raw_path)
+    if _cp.is_unc_or_drive_relative(raw_str):
+        raise PermissionError(f"Unsafe network or drive-relative contract path is forbidden: {raw_path}")
+    cand = Path(raw_str).expanduser()
     resolved = cand.resolve() if cand.is_absolute() else (root / cand).resolve()
     if not resolved.is_relative_to(root):
         raise PermissionError(f"Contract path outside workspace root is forbidden: {raw_path}")

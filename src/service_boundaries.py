@@ -35,7 +35,7 @@ _DB_ENV_RE = re.compile(
     r"(?:POSTGRES(?:QL)?|PG|MYSQL|MONGO(?:DB)?|REDIS)_(?:URL|URI|DSN)|SQLITE_(?:URL|PATH))$"
 )
 _JS_COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|//[^\n]*|/\*[\s\S]*?\*/')
-_JS_FROM_SPEC = r"(?:\*\s*(?:as\s+\w+)?|\{[^};]*\}|\w+(?:\s*,\s*(?:\*\s*as\s+\w+|\{[^};]*\}))?)"
+_JS_FROM_SPEC = r"(?:\*(?:\s+as\s+\w+)?|\{[^};]*\}|\w+(?:\s*,\s*(?:\*\s+as\s+\w+|\{[^};]*\}))?)"
 _JS_IMPORT_PATS = (
     re.compile(rf"""\b(?:import|export)\s+(?:type\s+)?{_JS_FROM_SPEC}\s+from\s+['"]([^'"]+)['"]"""),
     re.compile(r"""\bimport\s+['"]([^'"]+)['"]"""),
@@ -48,6 +48,10 @@ _JS_ENV_PATS = (
 )
 _JS_ENV_DESTRUCT_RE = re.compile(r"""\{([^};]*)\}\s*(?::[^=;]+)?=\s*(?:process|Bun|import\.meta)\.env\b""")
 _JS_DESTRUCT_KEY_RE = re.compile(r"""^\s*([A-Z][A-Z0-9_]*)(?:\s*(?:[:=]|$))""")
+_JS_DECL_DESTRUCT_RE = re.compile(r"""(?:(?:const|let|var)\s+|\(\s*)\{([^{};]*)\}\s*(?::[^{}=;]+)?(?:=|\b(?:of|in)\b)""")
+_JS_PARENS_HDR_RE = re.compile(r"""\(([^();]*)\)\s*(?::[^{};=]+)?(?:=>|\{)""")
+_JS_BRACE_RE = re.compile(r"""\{([^{};]*)\}""")
+_JS_IDENT_RE = re.compile(r"""[A-Za-z_$][A-Za-z0-9_$]*""")
 
 
 @dataclass(frozen=True)
@@ -342,31 +346,17 @@ def _check_undeclared_envs(
     return hits
 
 
-def _walk_json_pointer(doc: Any, pointer: str) -> Any:
-    cur = doc
-    for raw in (p for p in pointer.lstrip("/").split("/") if p):
-        key = raw.replace("~1", "/").replace("~0", "~")
-        cur = cur[key] if isinstance(cur, dict) and key in cur else (cur[int(key)] if isinstance(cur, list) and key.isdigit() and int(key) < len(cur) else {})
-        if cur == {}:
-            return {}
-    return cur
-
-
 def _load_external_openapi(file_part: str, frag: str, base_dir: Path | None, seen: frozenset[str]) -> tuple[Any, dict[str, Any], Path | None]:
-    if base_dir is None:
-        return {}, {}, None
-    resolved, cand = base_dir.resolve(), (base_dir / file_part).resolve()
-    anchor = next(
-        (p for p in (resolved, *resolved.parents)[:8] if p.name.startswith(("rg-cat-base-", "rg-cat-head-")) or (p / ".git").exists()),
-        resolved.parent if resolved.name in ("contracts", "openapi", "specs", "api") else resolved,
-    )
-    if not cand.is_relative_to(anchor) or not cand.is_file():
+    if base_dir is None or _cp.is_unsafe_relative_ref(file_part, allow_parent=True):
+        return {}, {}, base_dir
+    cand = (base_dir / file_part).resolve()
+    if not cand.is_relative_to(_cp.resolve_ref_anchor(base_dir)) or not cand.is_file():
         return {}, {}, base_dir
     try:
         ext = _cg.load_openapi_spec(cand)
     except (OSError, ValueError):
         return {}, {}, base_dir
-    return _resolve_openapi_ref(_walk_json_pointer(ext, frag) if frag else ext, ext, cand.parent, seen)
+    return _resolve_openapi_ref(_cp.walk_json_pointer(ext, frag) if frag else ext, ext, cand.parent, seen)
 
 
 def _resolve_openapi_ref(node: Any, doc: dict[str, Any], base_dir: Path | None, seen: frozenset[str] = frozenset()) -> tuple[Any, dict[str, Any], Path | None]:
@@ -377,7 +367,7 @@ def _resolve_openapi_ref(node: Any, doc: dict[str, Any], base_dir: Path | None, 
         return {}, doc, base_dir
     file_part, _, frag = ref.partition("#")
     if not file_part:
-        return _resolve_openapi_ref(_walk_json_pointer(doc, frag), doc, base_dir, seen | {ref})
+        return _resolve_openapi_ref(_cp.walk_json_pointer(doc, frag), doc, base_dir, seen | {ref})
     return _load_external_openapi(file_part, frag, base_dir, seen | {ref})
 
 
@@ -483,6 +473,19 @@ def _py_field_access_line(node: ast.AST, targets: set[str]) -> tuple[int, str] |
     return _py_call_field_access(node, targets) if isinstance(node, ast.Call) else None
 
 
+def _js_destruct_field_hits(cleaned: str, targets: set[str]) -> set[tuple[int, str]]:
+    hits: set[tuple[int, str]] = set()
+    bodies: list[tuple[int, str]] = [(m.start(1), m.group(1)) for m in _JS_DECL_DESTRUCT_RE.finditer(cleaned)]
+    for pm in _JS_PARENS_HDR_RE.finditer(cleaned):
+        if "{" in pm.group(1):
+            bodies.extend((pm.start(1) + bm.start(1), bm.group(1)) for bm in _JS_BRACE_RE.finditer(pm.group(1)))
+    for offset, body in bodies:
+        for im in _JS_IDENT_RE.finditer(body):
+            if im.group(0) in targets:
+                hits.add((_line_at(cleaned, offset + im.start()), im.group(0)))
+    return hits
+
+
 def _find_field_accesses(rel_posix: str, text: str, targets: set[str]) -> list[tuple[int, str]]:
     if not targets:
         return []
@@ -493,16 +496,10 @@ def _find_field_accesses(rel_posix: str, text: str, targets: set[str]) -> list[t
             return []
         return sorted({hit for node in ast.walk(tree) if (hit := _py_field_access_line(node, targets))})
     cleaned, hits = _strip_js_comments(text), set()
-    alt, nb, na = "|".join(re.escape(t) for t in sorted(targets, key=len, reverse=True)), r"(?<![A-Za-z0-9_$])", r"(?![A-Za-z0-9_$])"
-    patterns = (
-        re.compile(rf"(?<!\.)(?:\?\.|\.)({alt}){na}"),
-        re.compile(rf"\[\s*['\"]({alt})['\"]\s*\]"),
-        re.compile(rf"\.get\s*\(\s*['\"]({alt})['\"]"),
-        re.compile(rf"(?:(?:const|let|var)\s+|\(\s*)\{{[^{{}};]*{nb}({alt}){na}[^{{}};]*\}}\s*(?::[^{{}}=;]+)?(?:=|\b(?:of|in)\b)"),
-        re.compile(rf"\([^();]*\{{[^{{}};]*{nb}({alt}){na}[^{{}};]*\}}[^();]*\)\s*(?::[^{{}};=]+)?(?:=>|\{{)"),
-    )
-    for pat in patterns:
+    alt, na = "|".join(re.escape(t) for t in sorted(targets, key=len, reverse=True)), r"(?![A-Za-z0-9_$])"
+    for pat in (re.compile(rf"(?<!\.)(?:\?\.|\.)({alt}){na}"), re.compile(rf"\[\s*['\"]({alt})['\"]\s*\]"), re.compile(rf"\.get\s*\(\s*['\"]({alt})['\"]")):
         hits.update((_line_at(cleaned, m.start()), m.group(1)) for m in pat.finditer(cleaned))
+    hits.update(_js_destruct_field_hits(cleaned, targets))
     return sorted(hits)
 
 
@@ -547,8 +544,11 @@ def _scan_service_sources(root: Path, services: list[_ServiceInfo]) -> tuple[dic
         loaded = []
         for fp in gitignore_filter.walk_files(svc_root, extensions=_SOURCE_EXTS, exclude_dirs=_EXCLUDE_DIRS, respect_gitignore=True):
             try:
-                loaded.append((fp.resolve().relative_to(root).as_posix(), fp.read_text(encoding="utf-8", errors="replace")))
-            except OSError:
+                resolved = fp.resolve()
+                if not resolved.is_relative_to(root):
+                    continue
+                loaded.append((resolved.relative_to(root).as_posix(), resolved.read_text(encoding="utf-8", errors="replace")))
+            except (OSError, ValueError):
                 continue
         svc_files[svc.name], total_files = loaded, total_files + len(loaded)
     return svc_files, total_files

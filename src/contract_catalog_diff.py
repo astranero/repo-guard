@@ -73,9 +73,9 @@ def extract_tar_safely(tar_bytes: bytes, dest: Path) -> None:
         for member in tf.getmembers():
             if not member.isfile():
                 continue
-            rel = PurePosixPath(member.name)
-            if rel.is_absolute() or ".." in rel.parts:
+            if _cp.is_unsafe_relative_ref(member.name, allow_parent=False):
                 raise ValueError(f"Unsafe git archive member path: {member.name!r}")
+            rel = PurePosixPath(member.name.replace("\\", "/"))
             target = (dest_resolved / Path(*rel.parts)).resolve()
             if not target.is_relative_to(dest_resolved):
                 raise ValueError(f"Git archive member escapes temp directory: {member.name!r}")
@@ -89,11 +89,14 @@ def _materialize_paths(git_root: Path, ref: str, paths: list[str], dest: Path, c
     _cp.materialize_git_paths(git_root, ref, paths, dest, cache, extract_tar_safely)
 
 def _norm_repo_rel(base_dir: str, rel_ref: str) -> str | None:
-    joined = posixpath.normpath(posixpath.join(base_dir, rel_ref)) if base_dir else posixpath.normpath(rel_ref)
+    if _cp.is_unsafe_relative_ref(rel_ref, allow_parent=True):
+        return None
+    norm_ref = rel_ref.replace("\\", "/")
+    joined = posixpath.normpath(posixpath.join(base_dir, norm_ref)) if base_dir else posixpath.normpath(norm_ref)
     return None if (not joined or joined in (".", "..") or joined.startswith(("/", "../"))) else joined
 
 def _glob_tracked(cat_dir: str, target: str, scope_prefix: str, tracked: set[str]) -> list[str]:
-    if target.startswith("/") or ".." in PurePosixPath(target).parts or not (pattern := _norm_repo_rel(cat_dir, target)):
+    if _cp.is_unsafe_relative_ref(target, allow_parent=False) or not (pattern := _norm_repo_rel(cat_dir, target)):
         return []
     return sorted(p for p in tracked if p.startswith(scope_prefix) and fnmatch.fnmatch(p, pattern))
 
@@ -532,7 +535,7 @@ def _run_git_diff(
     git_root, base, head = _resolve_git_root(root_path), opts["base"], opts["head"]
     scope_rel = "" if root_path == git_root else root_path.relative_to(git_root).as_posix()
     with tempfile.TemporaryDirectory(prefix="rg-cat-base-") as b_tmp, tempfile.TemporaryDirectory(prefix="rg-cat-head-") as h_tmp:
-        b_dir, h_dir = Path(b_tmp), Path(h_tmp)
+        b_dir, h_dir = Path(b_tmp).resolve(), Path(h_tmp).resolve()
         if head is None:
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 f_git = pool.submit(_cp.git_preflight_parallel, git_root, base, None)

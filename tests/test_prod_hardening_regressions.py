@@ -141,5 +141,178 @@ class TestWindowsEncodingAndHandles(unittest.TestCase):
             self.assertIn("repo-guard", proc.stdout)
 
 
+class TestPathSafetyReDoSSymlinkAndGitHardening(unittest.TestCase):
+    """H1, H2, H3, H6, M5, L5: Windows/UNC path-safety, ReDoS + multi-field destructuring, symlinks, git guards."""
+
+    _UNSAFE_REFS = ("/etc/*", "C:foo/*", "C:/evil", r"\\attacker.com\share\x", "//attacker.com/share/x")
+
+    def test_h1_h2_unsafe_relative_refs_blocked_before_resolve_or_glob(self) -> None:
+        import asyncapi_guard as ag
+        import contract_catalog as cc
+        import contract_catalog_diff as ccd
+        import contract_guard as cg
+        import contract_perf as cp
+        import service_boundaries as sb
+
+        for bad in self._UNSAFE_REFS:
+            with self.subTest(ref=bad):
+                self.assertTrue(cp.is_unsafe_relative_ref(bad, allow_parent=False))
+                self.assertTrue(cp.is_unsafe_relative_ref(bad, allow_parent=True))
+                self.assertEqual(ccd._glob_tracked("services/a", bad, "", {"etc/passwd", "C:/evil"}), [])
+                self.assertIsNone(ccd._norm_repo_rel("services/a", bad))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "services" / "a" / "contracts").mkdir(parents=True)
+            base_dir = root / "services" / "a" / "contracts"
+
+            # Catalog Location glob, non-glob Location, and API $text must reject BEFORE glob/resolve
+            for bad in self._UNSAFE_REFS:
+                with self.subTest(catalog_ref=bad):
+                    cat_ctx = cc._ScanCtx(root=root)
+                    cat_file = root / "catalog-info.yaml"
+                    cc._resolve_one_location(cat_ctx, root, "catalog-info.yaml", "loc", bad)
+                    self.assertTrue(
+                        any(f["rule_id"].endswith("location-target-outside-root") for f in cat_ctx.findings),
+                        f"Expected location-target-outside-root for {bad!r}, got {cat_ctx.findings}",
+                    )
+                    cat_ctx2 = cc._ScanCtx(root=root)
+                    cc._resolve_api_definition(cat_ctx2, cat_file, "catalog-info.yaml", "api", {"definition": {"$text": bad}})
+                    self.assertTrue(
+                        any(f["rule_id"].endswith("api-definition-outside-root") for f in cat_ctx2.findings),
+                        f"Expected api-definition-outside-root for {bad!r}, got {cat_ctx2.findings}",
+                    )
+
+            # External $ref loaders & proto import resolver & LINT.IfChange must block before resolve
+            for bad in self._UNSAFE_REFS:
+                with self.subTest(loader_ref=bad):
+                    with mock.patch.object(Path, "resolve", side_effect=AssertionError(f"resolve called for {bad!r}")):
+                        self.assertEqual(cg._load_external_ref(bad, "", base_dir), ({}, {}, base_dir))
+                        self.assertEqual(ag._resolve_external_ref(bad, "", base_dir, frozenset()), ({}, ({}, base_dir)))
+                        self.assertEqual(sb._load_external_openapi(bad, "", base_dir, frozenset()), ({}, {}, base_dir))
+                        self.assertEqual(cp._resolve_proto_import_disk(base_dir / "a.proto", bad, root), (None, []))
+
+            # check_if_this_then_that must not resolve unsafe relative paths
+            res_ittt = cg.check_if_this_then_that(root, list(self._UNSAFE_REFS))
+            self.assertTrue(res_ittt["passed"])
+
+            # extract_tar_safely must reject Windows drive, backslash traversal, and UNC member names
+            import io
+            import tarfile
+
+            for bad_member in ("/etc/passwd", "C:/evil.txt", "C:rel.txt", r"\\attacker.com\share\x", r"a\..\..\escape.txt"):
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w") as tf:
+                    info = tarfile.TarInfo(name=bad_member)
+                    info.size = 1
+                    tf.addfile(info, io.BytesIO(b"x"))
+                with self.assertRaises(ValueError, msg=f"tar member {bad_member!r} must raise ValueError"):
+                    ccd.extract_tar_safely(buf.getvalue(), root / "out")
+
+    def test_h2_mcp_blocks_unc_and_drive_relative_before_resolve(self) -> None:
+        import mcp_ext_tools
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for bad in (r"\\attacker.com\share\x", "//attacker.com/share/x", "C:foo/bar"):
+                with self.subTest(mcp_bad=bad):
+                    with self.assertRaises(PermissionError):
+                        mcp_ext_tools.resolve_safe_workspace_path(bad, root)
+                    with self.assertRaises(PermissionError):
+                        mcp_ext_tools.resolve_safe_output_path(bad, root, root)
+                    with self.assertRaises(PermissionError):
+                        mcp_ext_tools._safe_contract_file(root, bad)
+
+    def test_h3_service_boundaries_redos_linear_and_multi_field_destructuring(self) -> None:
+        import time
+
+        import service_boundaries as sb
+
+        t0 = time.perf_counter()
+        self.assertIsNone(sb._JS_IMPORT_PATS[0].search("export * " + " " * 30_000 + "x"))
+        self.assertEqual(sb._find_field_accesses("a.ts", "const {" + "nick," * 4_000 + "x", {"nick"}), [])
+        self.assertEqual(sb._find_field_accesses("a.ts", "(" + "{}" * 4_000 + "x", {"nick"}), [])
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.35, f"Potential ReDoS regression: took {elapsed:.3f}s")
+
+        js_src = (
+            "const { nick, bio, keep } = resp;\n"
+            "const render = ({ nick, bio }: User) => nick + bio;\n"
+        )
+        hits = sb._find_field_accesses("consumer.ts", js_src, {"nick", "bio"})
+        self.assertEqual(hits, [(1, "bio"), (1, "nick"), (2, "bio"), (2, "nick")])
+
+    def test_h6_service_boundaries_skips_escaping_symlink(self) -> None:
+        import service_boundaries as sb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            outside_file = outer / "secret.py"
+            outside_file.write_text("import os\n", encoding="utf-8")
+            repo = outer / "repo"
+            (repo / "services" / "svc" / "src").mkdir(parents=True)
+            (repo / "catalog-info.yaml").write_text(
+                "apiVersion: backstage.io/v1alpha1\nkind: Location\nmetadata:\n  name: root\n"
+                "spec:\n  targets:\n    - ./services/svc/catalog-info.yaml\n",
+                encoding="utf-8",
+            )
+            (repo / "services" / "svc" / "catalog-info.yaml").write_text(
+                "apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata:\n  name: svc\n"
+                "spec:\n  type: service\n  owner: team\n",
+                encoding="utf-8",
+            )
+            (repo / "services" / "svc" / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            escape_link = repo / "services" / "svc" / "src" / "escape.py"
+            try:
+                os.symlink(outside_file, escape_link)
+            except OSError:
+                return
+            rep = sb.analyze_service_boundaries(repo)
+            self.assertTrue(rep["passed"])
+            self.assertEqual(rep["files_scanned"], 1)
+
+    def test_m5_git_cat_file_rejects_newlines_diff_has_dashdash_and_closure_checks_all_tracked(self) -> None:
+        import contract_perf as cp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            with self.assertRaises(ValueError):
+                cp.git_cat_file_batch(root, ["HEAD:a.py\nHEAD:b.py"])
+            with self.assertRaises(ValueError):
+                cp.git_cat_file_batch(root, ["HEAD:a.py\rHEAD:b.py"])
+
+            # Verify inspect_worktree_api_closure detects untracked transitive $ref file
+            (root / "schemas").mkdir()
+            (root / "schemas" / "extra.yaml").write_text("Extra:\n  type: object\n", encoding="utf-8")
+            spec = root / "openapi.yaml"
+            spec.write_text(
+                "openapi: 3.1.0\ninfo:\n  title: A\n  version: 1.0.0\npaths:\n  /a:\n    get:\n"
+                "      responses:\n        '200':\n          description: ok\n          content:\n"
+                "            application/json:\n              schema:\n"
+                "                $ref: './schemas/extra.yaml#/Extra'\n",
+                encoding="utf-8",
+            )
+            unchanged, _digest, rels = cp.inspect_worktree_api_closure(
+                spec, "openapi", root, set(), base_tracked={"openapi.yaml"},
+            )
+            self.assertFalse(unchanged, f"Untracked transitive ref in {rels} must mark closure changed")
+
+            # Verify git_preflight_parallel appends "--" to `git diff --name-only -z <base> --`
+            seen_cmds: list[list[str]] = []
+
+            def _fake_git_bytes(_git_root: Path, args: list[str]) -> subprocess.CompletedProcess[bytes]:
+                seen_cmds.append(list(args))
+                return subprocess.CompletedProcess(["git", *args], 0, stdout=b"", stderr=b"")
+
+            with (
+                mock.patch.object(cp, "validate_git_ref"),
+                mock.patch.object(cp, "git_ls_tree_names", return_value=set()),
+                mock.patch.object(cp, "_run_git_bytes", side_effect=_fake_git_bytes),
+            ):
+                cp.git_preflight_parallel(root, "main", None)
+            diff_cmds = [c for c in seen_cmds if c and c[0] == "diff"]
+            self.assertTrue(diff_cmds and diff_cmds[0][-1] == "--", f"Expected '--' in diff cmd: {diff_cmds}")
+
+
 if __name__ == "__main__":
     unittest.main()

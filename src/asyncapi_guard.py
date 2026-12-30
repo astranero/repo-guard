@@ -53,31 +53,7 @@ def load_asyncapi_spec(path: Path) -> dict[str, Any]:
     return _cp.load_spec_cached(path, "asyncapi", _parse_asyncapi_raw)
 
 
-def _pointer_lookup(doc: Any, pointer: str) -> Any:
-    cur = doc
-    for raw in pointer.lstrip("/").split("/"):
-        if not raw:
-            continue
-        key = raw.replace("~1", "/").replace("~0", "~")
-        if isinstance(cur, dict) and key in cur:
-            cur = cur[key]
-        elif isinstance(cur, list) and key.isdigit() and int(key) < len(cur):
-            cur = cur[int(key)]
-        else:
-            return {}
-    return cur
-
-
-def _ref_anchor(base_dir: Path) -> Path:
-    resolved = base_dir.resolve()
-    cur = resolved
-    for _ in range(8):
-        if cur.name.startswith(("rg-cat-base-", "rg-cat-head-")) or (cur / ".git").exists():
-            return cur
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    return resolved.parent if resolved.name in ("contracts", "asyncapi", "specs", "api") else resolved
+_pointer_lookup = _cp.walk_json_pointer
 
 
 def _resolve_external_ref(
@@ -85,12 +61,17 @@ def _resolve_external_ref(
 ) -> tuple[Any, _RefCtx]:
     if base_dir is None:
         return {}, ({}, None)
-    cand = (base_dir / file_part).resolve()
-    if not cand.is_relative_to(_ref_anchor(base_dir)) or not cand.is_file():
+    if _cp.is_unsafe_relative_ref(file_part, allow_parent=True):
         return {}, ({}, base_dir)
+    cand = (base_dir / file_part).resolve()
+    if not cand.is_relative_to(_cp.resolve_ref_anchor(base_dir)) or not cand.is_file():
+        return {}, ({}, base_dir)
+    ext_doc: dict[str, Any] | None = None
     try:
         ext_doc = load_asyncapi_spec(cand)
     except (OSError, ValueError):
+        ext_doc = None
+    if ext_doc is None:
         return {}, ({}, base_dir)
     target = _pointer_lookup(ext_doc, frag) if frag else ext_doc
     return _resolve_ref(target, (ext_doc, cand.parent), seen)
