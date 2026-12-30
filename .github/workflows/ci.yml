@@ -29,6 +29,7 @@ jobs:
   test:
     name: tests (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       # One failing cell should not hide the others — that is the whole point
       # of running a matrix.
@@ -42,20 +43,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           python-version: ${{ matrix.python }}
 
-      - name: Install
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+      - name: Install (frozen lockfile)
+        run: uv sync --frozen --extra dev
 
       - name: Run the suite
-        run: python -m pytest tests/ -q
+        run: uv run --frozen python -m pytest tests/ -q
 
       - name: Self-check (the tool must pass its own gate)
-        run: python quality_check.py
+        run: uv run --frozen python quality_check.py
 
   clean-install:
     # Guards the "works out of the box" claim: an EMPTY environment, only the
@@ -63,6 +62,7 @@ jobs:
     # pyproject.toml is invisible in a dev checkout and fatal for a new user.
     name: clean-room install
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -82,7 +82,6 @@ jobs:
           VENV_DIR="${RUNNER_TEMP:-/tmp}/cleanenv"
           python -m venv "$VENV_DIR"
           if [ -d "$VENV_DIR/bin" ]; then BIN="$VENV_DIR/bin"; else BIN="$VENV_DIR/Scripts"; fi
-          "$BIN/python" -m pip install --quiet --upgrade pip
           "$BIN/python" -m pip install --quiet .
           # A real project to analyse, not an empty directory: an empty scan
           # exercises none of the parsing paths.
@@ -97,25 +96,26 @@ jobs:
     # in CI stops those numbers drifting away from reality as rules change.
     name: accuracy benchmarks
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           python-version: '3.12'
-      - run: pip install -e .
+      - run: uv sync --frozen
       - name: Security, built-in engine
-        run: python benchmark/run_benchmark.py
+        run: uv run --frozen python benchmark/run_benchmark.py
       - name: Security, with semgrep
         run: |
-          pipx install semgrep
-          python benchmark/run_benchmark.py --semgrep
+          uv tool install "semgrep>=1.100,<2"
+          uv run --frozen python benchmark/run_benchmark.py --semgrep
 
       # SPEC §2.1-2.5 — the rules that gate builds. Previously shipped with no
       # measured accuracy at all.
       - name: Maintainability rules
-        run: python benchmark/run_maintainability_benchmark.py
+        run: uv run --frozen python benchmark/run_maintainability_benchmark.py
 
   differential:
     # Independent oracles (radon, pylint, bandit). Agreement is evidence the
@@ -123,12 +123,15 @@ jobs:
     # a suite can only confirm the code does what its author expected.
     name: differential oracles
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           python-version: '3.12'
-      - run: pip install -e ".[dev]" radon pylint bandit
-      - run: python validation/differential_test.py
+      - run: |
+          uv sync --frozen --extra dev
+          uv pip install "radon>=6,<7" "pylint>=3,<4" "bandit>=1.7,<2"
+      - run: uv run --no-sync python validation/differential_test.py
