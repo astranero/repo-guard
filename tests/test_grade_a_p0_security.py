@@ -352,9 +352,10 @@ class TestP07bReproducerRceDefense(unittest.TestCase):
 
             # Seatbelt profile denies $HOME & resolved /etc/hosts while allowing ancestor metadata for sys.executable
             prof = autofix_proofs._repro_seatbelt_profile(proj)
-            self.assertIn(str(Path("/etc/hosts").resolve()), prof)
+            esc = lambda p: str(p).replace("\\", "\\\\")
+            self.assertIn(esc(Path("/etc/hosts").resolve()), prof)
             self.assertIn("allow file-read-metadata (literal", prof)
-            self.assertIn(str(Path(sys.executable).parent), prof)
+            self.assertIn(esc(Path(sys.executable).parent), prof)
 
 
 if __name__ == "__main__":
