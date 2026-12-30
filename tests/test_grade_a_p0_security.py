@@ -237,6 +237,79 @@ class TestP07bReproducerRceDefense(unittest.TestCase):
                 self.assertIn("-I", cmd)
                 self.assertEqual(env.get("PYTHONSAFEPATH"), "1")
 
+    def test_reproducer_purity_strict_allowlist_blocks_all_six_bypasses_and_third_party(self) -> None:
+        import autofix_proofs
+        import structural_autofix as sa
+
+        bypasses = [
+            "import timeit\ntimeit.timeit('__import__(\"os\").system(\"id\")', number=1)\n",
+            "import pydoc\npydoc.locate('os.system')('id')\n",
+            "import linecache\nlinecache.getline('/etc/passwd', 1)\n",
+            "import _io\n_io.open('/etc/passwd').read()\n",
+            "from _io import FileIO\n",
+            "import asyncio\nasyncio.run(asyncio.create_subprocess_exec('id'))\n",
+            "from asyncio import get_event_loop\n",
+            "from tempfile import NamedTemporaryFile\nNamedTemporaryFile(delete=False)\n",
+            "import csv\n",
+            "import inspect\n",
+            "import bdb\n",
+            "import zipimport\n",
+            "import pkgutil\n",
+            "import _posixsubprocess\n",
+        ]
+        for code in bypasses:
+            with self.subTest(code=code.splitlines()[0]):
+                res = autofix_proofs.check_reproducer_purity(code)
+                self.assertFalse(res["safe"], res)
+                self.assertTrue(res["violations"], res)
+
+        # Standalone calls (allowed_local_modules=None) reject known dangerous 3rd-party modules
+        for pkg in ("requests", "httpx", "aiohttp", "urllib3", "cffi", "dill", "cloudpickle", "paramiko", "pexpect", "psutil", "yaml", "fabric"):
+            with self.subTest(third_party=pkg):
+                res = autofix_proofs.check_reproducer_purity(f"import {pkg}\n")
+                self.assertFalse(res["safe"], res)
+
+        # With allowed_local_modules, ANY unlisted non-stdlib import is rejected; pure stdlib + local allowed
+        strict_bad = autofix_proofs.check_reproducer_purity(
+            "import mystery_pkg\n", allowed_local_modules=frozenset({"hashmod"}),
+        )
+        self.assertFalse(strict_bad["safe"], strict_bad)
+        strict_ok = autofix_proofs.check_reproducer_purity(
+            "import hashlib, json, math, re, hashmod\nassert math.sqrt(9) == 3\n",
+            allowed_local_modules=frozenset({"hashmod"}),
+        )
+        self.assertTrue(strict_ok["safe"], strict_ok)
+
+        # Direct Python API verify_patch_shadow fails closed by default without allow_reproducer_exec=True
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp).resolve()
+            old_src = "import hashlib\ndef digest(x: bytes) -> str:\n    return hashlib.md5(x).hexdigest()\n"
+            new_src = "import hashlib\ndef digest(x: bytes) -> str:\n    return hashlib.sha256(x).hexdigest()\n"
+            (proj / "hashmod.py").write_text(old_src, encoding="utf-8")
+            finding = {"file": "hashmod.py", "line": 3, "cwe": "CWE-328", "message": "hashlib.md5"}
+            repro = "import hashmod\nassert len(hashmod.digest(b'abc')) == 64\n"
+
+            denied = sa.verify_patch_shadow(
+                proj, "hashmod.py", old_src, new_src, finding,
+                run_tests=False, reproducer_code=repro,
+            )
+            self.assertFalse(denied["passed"], denied)
+            self.assertEqual(denied["failed_gate"], "reproducer")
+            self.assertIn("allow_reproducer_exec", denied["error"])
+
+            # verify_reproducer_proof restricts imports to discovered local repo modules (+ pure stdlib)
+            unlisted = autofix_proofs.verify_reproducer_proof(
+                proj, "hashmod.py", old_src, new_src, "import some_unknown_pkg\n",
+            )
+            self.assertFalse(unlisted["passed"], unlisted)
+            self.assertIn("purity gate", unlisted["error"])
+
+            # BoundedRepairSession also fails closed by default when reproducer_code is passed
+            sess_denied = sa.BoundedRepairSession(proj, finding, run_tests=False, reproducer_code=repro)
+            r_denied = sess_denied.submit_patch(new_src, commit=False)
+            self.assertFalse(r_denied["accepted"], r_denied)
+            self.assertIn("allow_reproducer_exec", r_denied["failure_trace"])
+
 
 if __name__ == "__main__":
     unittest.main()

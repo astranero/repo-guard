@@ -55,14 +55,13 @@ class TestAutofixProofs(unittest.TestCase):
                 "    return str(target)\n"
             )
             reproducer = (
-                "import tempfile, asset_mod\n"
-                "with tempfile.TemporaryDirectory() as d:\n"
-                "    try:\n"
-                "        asset_mod.resolve_asset(d, '../../etc/passwd')\n"
-                "    except ValueError:\n"
-                "        pass\n"
-                "    else:\n"
-                "        raise AssertionError('traversal not blocked')\n"
+                "import asset_mod\n"
+                "try:\n"
+                "    asset_mod.resolve_asset('assets', '../../etc/passwd')\n"
+                "except ValueError:\n"
+                "    pass\n"
+                "else:\n"
+                "    raise AssertionError('traversal not blocked')\n"
             )
             (root / "asset_mod.py").write_text(old_src, encoding="utf-8")
 
@@ -133,13 +132,21 @@ class TestAutofixProofs(unittest.TestCase):
             self.assertFalse(rej["passed"])
             self.assertEqual(rej["failed_gate"], "tests")
 
-            # Reproducer proof gate integrated cleanly
+            # Reproducer proof gate fails closed without allow_reproducer_exec=True
             repro = (
                 "import hashmod\n"
                 "assert len(hashmod.digest(b'abc')) == 64, 'still weak md5'\n"
             )
-            ok = sa.verify_patch_shadow(
+            denied = sa.verify_patch_shadow(
                 root, "hashmod.py", old_src, good_fix, finding, reproducer_code=repro,
+            )
+            self.assertFalse(denied["passed"])
+            self.assertEqual(denied["failed_gate"], "reproducer")
+
+            # Reproducer proof gate integrated cleanly with explicit opt-in
+            ok = sa.verify_patch_shadow(
+                root, "hashmod.py", old_src, good_fix, finding,
+                reproducer_code=repro, allow_reproducer_exec=True,
             )
             self.assertTrue(ok["passed"])
             self.assertEqual(ok["gates"]["tests"]["status"], "passed")

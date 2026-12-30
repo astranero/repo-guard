@@ -495,7 +495,7 @@ def _build_shadow_pipeline(ctx: dict[str, Any], target_finding: dict[str, Any], 
     ]
     repro_code = options.get("reproducer_code")
     if isinstance(repro_code, str) and repro_code.strip():
-        if not bool(options.get("allow_reproducer_exec", True)):
+        if not bool(options.get("allow_reproducer_exec", False)):
             pipeline.append(("reproducer", lambda: {"gate": "reproducer", "status": "failed", "passed": False, "error": "Reproducer execution requires allow_reproducer_exec=True."}))
         else:
             import autofix_proofs
@@ -531,6 +531,7 @@ class BoundedRepairSession:
         self.root, self.finding, self.max_attempts = Path(root).expanduser().resolve(), dict(finding), min(max(1, int(max_attempts)), self.MAX_ATTEMPTS)
         self.run_typecheck, self.run_tests, self.slice_info = bool(opts.get("run_typecheck", False)), bool(opts.get("run_tests", True)), extract_repair_slice(self.root, finding)
         self.reproducer_code: str | None = opts.get("reproducer_code")
+        self.allow_reproducer_exec: bool = bool(opts.get("allow_reproducer_exec", False))
         self.timeout: int = int(opts.get("timeout", 30))
         self.rel_file = _s(self.slice_info, "file")
         self.target_path = _safe_resolve_inside(self.root, self.rel_file)
@@ -561,7 +562,7 @@ class BoundedRepairSession:
             if not repl["ok"]:
                 return self._record_failure({"ok": False, "passed": False, "committed": False, "failed_gate": "syntax", "error": f"AST node replacement failed: {repl['error']}", "gates": {}})
             new_text = str(repl["new_source"])
-        ver = verify_patch_shadow(self.root, self.rel_file, self.original_text, new_text, self.finding, commit=commit, run_typecheck=self.run_typecheck, run_tests=self.run_tests, timeout=self.timeout, reproducer_code=self.reproducer_code)
+        ver = verify_patch_shadow(self.root, self.rel_file, self.original_text, new_text, self.finding, commit=commit, run_typecheck=self.run_typecheck, run_tests=self.run_tests, timeout=self.timeout, reproducer_code=self.reproducer_code, allow_reproducer_exec=self.allow_reproducer_exec)
         if ver["passed"]:
             self.resolved, self.state = True, "resolved"; self.history.append({"attempt": self.attempts, "state": "resolved", "passed": True, "failure_trace": ""})
             return {"ok": True, "accepted": True, "committed": ver["committed"], "attempt": self.attempts, "max_attempts": self.max_attempts, "state": "resolved", "verification": ver, "next_context": None}

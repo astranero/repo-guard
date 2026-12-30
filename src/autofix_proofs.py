@@ -59,12 +59,21 @@ def _target_mutates_external(targets: list[ast.AST]) -> bool:
 
 
 _SAFE_REPRODUCER_ENV_KEYS: tuple[str, ...] = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR")
-_FORBIDDEN_REPRODUCER_MODULES = frozenset({
-    "os", "subprocess", "socket", "urllib", "http", "shutil", "ctypes", "importlib",
-    "sys", "pathlib", "requests", "httpx", "sqlite3", "builtins", "pickle", "marshal",
-    "runpy", "code", "posix", "nt", "_posixsubprocess", "cffi", "pty", "fcntl", "signal",
-    "multiprocessing", "webbrowser", "ftplib", "smtplib", "telnetlib", "xmlrpc",
-    "shelve", "inspect", "gc", "io", "codecs", "glob", "logging",
+_ALLOWED_REPRODUCER_STDLIB = frozenset({
+    "abc", "bisect", "calendar", "collections", "copy", "dataclasses",
+    "datetime", "decimal", "difflib", "enum", "fractions", "functools",
+    "hashlib", "heapq", "hmac", "html", "ipaddress", "itertools", "json",
+    "math", "numbers", "operator", "pprint", "re", "statistics", "string",
+    "textwrap", "typing", "unicodedata", "unittest", "uuid",
+})
+_STDLIB_AND_BUILTIN_MODULES = frozenset(sys.stdlib_module_names) | frozenset(sys.builtin_module_names)
+_FORBIDDEN_THIRD_PARTY_MODULES = frozenset({
+    "requests", "httpx", "aiohttp", "urllib3", "cffi", "dill", "cloudpickle",
+    "paramiko", "pexpect", "psutil", "yaml", "fabric",
+})
+_LOCAL_SKIP_DIRS = frozenset({
+    ".git", ".venv", "venv", "env", "node_modules", "__pycache__",
+    ".pytest_cache", "target", "dist", "build",
 })
 _ISOLATED_REPRODUCER_BOOT = (
     "import runpy, sys\n"
@@ -127,17 +136,40 @@ def classify_function_purity(source: str, func_name: str) -> dict[str, Any]:
     }
 
 
-def _reproducer_import_violation(node: ast.AST) -> str | None:
-    if isinstance(node, ast.Import):
-        for alias in node.names:
-            root = alias.name.split(".", 1)[0]
-            if root in _FORBIDDEN_REPRODUCER_MODULES:
-                return f"forbidden_import:{root}"
-    elif isinstance(node, ast.ImportFrom):
-        root = (node.module or "").split(".", 1)[0]
-        if root in _FORBIDDEN_REPRODUCER_MODULES:
-            return f"forbidden_import:{root}"
+def _check_reproducer_module(
+    mod_name: str,
+    allowed_local_modules: frozenset[str] | None,
+) -> str | None:
+    parts = [p for p in (mod_name or "").split(".") if p]
+    if not parts:
+        return None
+    root = parts[0]
+    if any(p.startswith("_") for p in parts):
+        return f"forbidden_import:{root}"
+    if root in _STDLIB_AND_BUILTIN_MODULES:
+        return None if root in _ALLOWED_REPRODUCER_STDLIB else f"forbidden_import:{root}"
+    if allowed_local_modules is not None:
+        return None if root in allowed_local_modules else f"forbidden_import:{root}"
+    if root in _FORBIDDEN_THIRD_PARTY_MODULES:
+        return f"forbidden_import:{root}"
     return None
+
+
+def _reproducer_import_violations(
+    node: ast.AST,
+    allowed_local_modules: frozenset[str] | None,
+) -> list[str]:
+    if isinstance(node, ast.Import):
+        return [
+            hit for alias in node.names
+            if (hit := _check_reproducer_module(alias.name, allowed_local_modules)) is not None
+        ]
+    if isinstance(node, ast.ImportFrom):
+        if node.level > 0:
+            return ["forbidden_import:relative"]
+        hit = _check_reproducer_module(node.module or "", allowed_local_modules)
+        return [hit] if hit is not None else []
+    return []
 
 
 def _reproducer_call_violation(node: ast.Call) -> str | None:
@@ -145,31 +177,74 @@ def _reproducer_call_violation(node: ast.Call) -> str | None:
         return "dynamic_subscript_call"
     dotted = ast.unparse(node.func)
     root_sym, leaf_sym = dotted.split(".", 1)[0], dotted.rsplit(".", 1)[-1]
-    if root_sym == "tempfile":
-        return None if (leaf_sym == "TemporaryDirectory" and not node.args and not node.keywords) else f"unsafe_tempfile:{dotted}"
     if root_sym in _IMPURE_CALL_PREFIXES or leaf_sym in _IMPURE_METHODS:
         return f"impure_call:{dotted or leaf_sym}"
     return None
 
 
-def _reproducer_node_violation(node: ast.AST) -> str | None:
-    if imp := _reproducer_import_violation(node):
-        return imp
+def _reproducer_node_violations(
+    node: ast.AST,
+    allowed_local_modules: frozenset[str] | None,
+) -> list[str]:
+    if imps := _reproducer_import_violations(node, allowed_local_modules):
+        return imps
     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-        if node.id in (_IMPURE_CALL_PREFIXES - {"tempfile"}) or (node.id.startswith("__") and node.id.endswith("__")):
-            return f"impure_reference:{node.id}"
+        if node.id in _IMPURE_CALL_PREFIXES or (node.id.startswith("__") and node.id.endswith("__")):
+            return [f"impure_reference:{node.id}"]
     if isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
-        return f"dunder_attr:{node.attr}"
-    return _reproducer_call_violation(node) if isinstance(node, ast.Call) else None
+        return [f"dunder_attr:{node.attr}"]
+    if isinstance(node, ast.Call):
+        hit = _reproducer_call_violation(node)
+        return [hit] if hit is not None else []
+    return []
 
 
-def check_reproducer_purity(reproducer_code: str) -> dict[str, Any]:
+def _dir_local_modules(base: Path) -> set[str]:
+    if not base.is_dir():
+        return set()
+    found: set[str] = set()
+    for entry in base.iterdir():
+        name = entry.name
+        if name.startswith((".", "_")) or name in _LOCAL_SKIP_DIRS:
+            continue
+        if entry.is_file() and entry.suffix == ".py":
+            found.add(entry.stem)
+        elif entry.is_dir() and ((entry / "__init__.py").is_file() or any(entry.glob("*.py"))):
+            found.add(name)
+    return found
+
+
+def _rel_file_module(rel_file: str) -> str:
+    parts = [p for p in Path(rel_file).parts if p not in (".", "")] if rel_file else []
+    if len(parts) > 1 and parts[0] == "src":
+        parts = parts[1:]
+    if not parts:
+        return ""
+    top = Path(parts[0]).stem if len(parts) == 1 and parts[0].endswith(".py") else parts[0]
+    return "" if top.startswith((".", "_")) else top
+
+
+def _discover_local_modules(src_root: Path, rel_file: str = "") -> frozenset[str]:
+    """Collect top-level `.py` module stems and package dirs inside `src_root` and `src_root/src`."""
+    found = _dir_local_modules(src_root) | _dir_local_modules(src_root / "src")
+    if rel_mod := _rel_file_module(rel_file):
+        found.add(rel_mod)
+    return frozenset(found)
+
+
+def check_reproducer_purity(
+    reproducer_code: str,
+    *,
+    allowed_local_modules: frozenset[str] | None = None,
+) -> dict[str, Any]:
     """Statically verify that `reproducer_code` contains no impure I/O, RCE, or dunder escapes."""
     try:
         tree = ast.parse(reproducer_code)
     except SyntaxError as exc:
         return {"safe": False, "violations": [f"syntax_error:{exc.msg}"]}
-    violations = sorted({v for n in ast.walk(tree) if (v := _reproducer_node_violation(n)) is not None})
+    violations = sorted({
+        v for n in ast.walk(tree) for v in _reproducer_node_violations(n, allowed_local_modules)
+    })
     return {"safe": not violations, "violations": violations}
 
 
@@ -225,7 +300,10 @@ def verify_reproducer_proof(
     src_root = Path(root).expanduser().resolve()
     if _resolve_shadow_file(src_root, rel_file) is None:
         return {"gate": "reproducer", "status": "failed", "passed": False, "failed_before": False, "passed_after": False, "before_output": "", "after_output": "", "error": "Path traversal outside shadow root is forbidden"}
-    purity = check_reproducer_purity(reproducer_code)
+    purity = check_reproducer_purity(
+        reproducer_code,
+        allowed_local_modules=_discover_local_modules(src_root, rel_file),
+    )
     if not purity["safe"]:
         return {
             "gate": "reproducer", "status": "failed", "passed": False,
