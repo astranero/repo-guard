@@ -101,7 +101,14 @@ def run_git(root: Path, args: list[str], timeout: float = 5.0) -> tuple[int, str
     rc, stdout = 1, ""
     try:
         proc = subprocess.run(
-            cmd, cwd=str(root), capture_output=True, text=True, timeout=timeout, check=False,
+            cmd,
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
         )
         rc, stdout = proc.returncode, proc.stdout
     except (OSError, subprocess.SubprocessError) as exc:

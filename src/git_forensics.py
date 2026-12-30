@@ -47,7 +47,7 @@ def _resolve_git_root(root: Path) -> Path | None:
     try:
         proc = subprocess.run(
             ["git", "-C", str(probe), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=5, errors="replace",
+            capture_output=True, text=True, timeout=5, encoding="utf-8", errors="replace",
         )
     except (subprocess.SubprocessError, OSError):
         return None
@@ -81,7 +81,7 @@ def _collect_working_tree_status(git_root: Path | None) -> dict[str, Any]:
     try:
         proc = subprocess.run(
             ["git", "-C", str(git_root), "status", "--porcelain", "-b"],
-            capture_output=True, text=True, timeout=5, errors="replace",
+            capture_output=True, text=True, timeout=5, encoding="utf-8", errors="replace",
         )
     except (subprocess.SubprocessError, OSError):
         return {**empty, "has_git": True}
@@ -169,7 +169,7 @@ def _collect_commits_git(root: Path, days: int, max_commits: int) -> list[dict[s
                 "git", "-C", str(git_root), "log", f"--since={since}", f"-n{max_commits}",
                 f"--pretty=format:{fmt}", "--numstat", "--no-renames",
             ],
-            capture_output=True, text=True, timeout=15, errors="replace",
+            capture_output=True, text=True, timeout=15, encoding="utf-8", errors="replace",
         )
     except (subprocess.SubprocessError, OSError):
         return []
