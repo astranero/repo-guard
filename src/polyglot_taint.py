@@ -516,7 +516,8 @@ def _step_call(caller: FunctionTaintSummary, idx: int, ctx: dict[str, Any]) -> b
     if callee is None: return False
     caller.meta["mut"], caller.meta["auth"] = caller.meta["mut"] or callee.meta["mut"], caller.meta["auth"] or callee.meta["auth"]; return _prop_sinks(caller, idx, callee, ctx)
 def _tfind(sk: str, tr: list[dict[str, Any]], det: str, slbl: str) -> dict[str, Any]:
-    cwe, owasp, title, fix = _SINK_META[sk]; pre = "cross-file-" if len({h["file"] for h in tr}) >= 2 else ""
+    cwe, owasp, title, fix = _SINK_META[sk]
+    pre = "cross-file-" if len({h["file"] for h in tr}) >= 2 else ""
     chain = " -> ".join(f"{h['file']}:{h['line']} ({h['symbol']})" for h in tr)
     return _sec_finding(f"repo-guard/taint/{pre}{sk}", cwe, owasp, f"{title}: untrusted {slbl} reaches `{det}` ({chain})", tr, fix)
 def _push_find(key: tuple[str, int, str], finding: dict[str, Any], seen: set[tuple[str, int, str]], out: list[dict[str, Any]]) -> None:

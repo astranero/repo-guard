@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 from contract_cache import (
     BoundaryScanCache,
+    ContractPairRequest,
     ToolDiffCache,
     boundary_engine_fp,
     cached_diff_contract_pair,
@@ -29,6 +30,7 @@ from contract_cache import (
 
 __all__ = [
     "BoundaryScanCache",
+    "ContractPairRequest",
     "ToolDiffCache",
     "boundary_engine_fp",
     "cached_diff_contract_pair",
@@ -158,21 +160,8 @@ def clear_caches() -> None:
         _SPEC_CACHE.clear()
 
 
-def git_cat_file_batch(git_root: Path, specs: list[str]) -> dict[str, bytes]:
-    """Read multiple `<ref>:<path>` git blobs in ONE `git cat-file --batch` subprocess."""
-    if not specs:
-        return {}
-    if any("\n" in s or "\r" in s or "\x00" in s for s in specs):
-        raise ValueError("Invalid control character in git cat-file batch spec")
-    stdin_bytes = ("\n".join(specs) + "\n").encode("utf-8", errors="surrogateescape")
-    proc = subprocess.run(
-        ["git", "cat-file", "--batch"],
-        cwd=git_root, input=stdin_bytes, capture_output=True, timeout=60, check=False,
-    )
-    if proc.returncode != 0:
-        return {}
-    buf, pos, total = proc.stdout, 0, len(proc.stdout)
-    out: dict[str, bytes] = {}
+def _parse_cat_file_batch(specs: list[str], buf: bytes) -> dict[str, bytes]:
+    pos, total, out = 0, len(buf), {}
     for spec in specs:
         nl = buf.find(b"\n", pos)
         if nl == -1:
@@ -189,6 +178,20 @@ def git_cat_file_batch(git_root: Path, specs: list[str]) -> dict[str, bytes]:
         if parts[1] == "blob":
             out[spec] = raw
     return out
+
+
+def git_cat_file_batch(git_root: Path, specs: list[str]) -> dict[str, bytes]:
+    """Read multiple `<ref>:<path>` git blobs in ONE `git cat-file --batch` subprocess."""
+    if not specs:
+        return {}
+    if any("\n" in s or "\r" in s or "\x00" in s for s in specs):
+        raise ValueError("Invalid control character in git cat-file batch spec")
+    stdin_bytes = ("\n".join(specs) + "\n").encode("utf-8", errors="surrogateescape")
+    proc = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        cwd=git_root, input=stdin_bytes, capture_output=True, timeout=60, check=False,
+    )
+    return _parse_cat_file_batch(specs, proc.stdout) if proc.returncode == 0 else {}
 
 
 def collect_yaml_file_refs(node: Any, out: list[str]) -> None:

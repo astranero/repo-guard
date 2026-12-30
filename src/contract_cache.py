@@ -17,6 +17,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -108,12 +109,12 @@ def _flush_and_close_kv(conn: sqlite3.Connection | None, pending: list[tuple[str
             pass
 
 
-def _tool_is_real_and_unmocked(tool_name: str) -> tuple[bool, str]:
+def _tool_is_real_and_unmocked(tool_name: str) -> str | None:
     if not is_cache_enabled() or bridge_registry.run_cli_tool is not _ORIG_RUN_CLI_TOOL:
-        return False, ""
+        return None
     exe = shutil.which(tool_name)
     if not exe:
-        return False, ""
+        return None
     try:
         resolved = Path(exe).resolve()
         st = resolved.stat()
@@ -121,8 +122,8 @@ def _tool_is_real_and_unmocked(tool_name: str) -> tuple[bool, str]:
         if st.st_size <= _WRAPPER_HASH_MAX_BYTES:
             extra = ":" + hashlib.sha256(resolved.read_bytes()).hexdigest()[:12]
     except OSError:
-        return False, ""
-    return True, f"{resolved}:{st.st_mtime_ns}:{st.st_size}{extra}"
+        return None
+    return f"{resolved}:{st.st_mtime_ns}:{st.st_size}{extra}"
 
 
 def _refresh_cached_sunsets(kind: str, new_file: Path, cached: dict[str, Any]) -> None:
@@ -135,6 +136,7 @@ def _refresh_cached_sunsets(kind: str, new_file: Path, cached: dict[str, Any]) -
     except OSError:
         return
     from datetime import datetime, timezone
+
     import contract_guard as _cg
 
     spec = _cg.load_openapi_spec(new_file)
@@ -150,7 +152,7 @@ class ToolDiffCache:
         self._conn = _open_kv_db(f"contract-tools-{_SCHEMA_VER}.sqlite", check_same_thread=False)
         self._lock = threading.Lock()
         self._pending: list[tuple[str, str, int]] = []
-        self._tool_sigs: dict[str, tuple[bool, str]] = {}
+        self._tool_sigs: dict[str, str | None] = {}
         self._which_cache: dict[str, str | None] = {}
 
     def which(self, tool_name: str) -> str | None:
@@ -165,12 +167,10 @@ class ToolDiffCache:
         if not old_hash or not new_hash:
             return None
         with self._lock:
-            sig = self._tool_sigs.get(tool_name)
-            if sig is None:
-                sig = _tool_is_real_and_unmocked(tool_name)
-                self._tool_sigs[tool_name] = sig
-        ok, exe_sig = sig
-        if not ok:
+            if tool_name not in self._tool_sigs:
+                self._tool_sigs[tool_name] = _tool_is_real_and_unmocked(tool_name)
+            exe_sig = self._tool_sigs[tool_name]
+        if not exe_sig:
             return None
         raw = f"{_SCHEMA_VER}|{tool_name}|{exe_sig}|{old_hash}|{new_hash}".encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
@@ -292,31 +292,38 @@ def _store_cached_diff(
         tool_cache.put(cache_key, info)
 
 
+@dataclass(frozen=True)
+class ContractPairRequest:
+    """Grouped parameters for one cached contract diff pair."""
+
+    kind: str
+    old_file: Path
+    new_file: Path
+    anchors: tuple[Path, Path]
+    bridge_policy: Any = None
+    precomputed_new_hash: str | None = None
+
+
 def cached_diff_contract_pair(
-    kind: str,
-    old_file: Path,
-    new_file: Path,
-    anchors: tuple[Path, Path],
-    bridge_policy: Any,
+    req: ContractPairRequest,
     diff_fn: Callable[[str, Path, Path, Any], dict[str, Any]],
     *,
     tool_cache: ToolDiffCache | None = None,
-    precomputed_new_hash: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Run `diff_fn` with closure-hash SQLite caching and identical-closure fast path."""
     old_hash, new_hash, closure_changed = _compute_pair_hashes(
-        kind, old_file, new_file, anchors, precomputed_new_hash,
+        req.kind, req.old_file, req.new_file, req.anchors, req.precomputed_new_hash,
     )
-    policy_mode = getattr(bridge_policy, "mode", "auto") if bridge_policy is not None else "auto"
-    tool_name, cache_key = _make_cache_key(kind, old_hash, new_hash, policy_mode, tool_cache)
-    cached = _lookup_cached_diff(tool_cache, cache_key, tool_name, kind, new_file)
+    policy_mode = getattr(req.bridge_policy, "mode", "auto") if req.bridge_policy is not None else "auto"
+    tool_name, cache_key = _make_cache_key(req.kind, old_hash, new_hash, policy_mode, tool_cache)
+    cached = _lookup_cached_diff(tool_cache, cache_key, tool_name, req.kind, req.new_file)
     if cached is not None:
         return cached, closure_changed
-    if not closure_changed and kind == "asyncapi" and _diff_fn_unmocked(kind):
-        fast = _unchanged_asyncapi_fast(new_file, policy_mode, tool_cache)
+    if not closure_changed and req.kind == "asyncapi" and _diff_fn_unmocked(req.kind):
+        fast = _unchanged_asyncapi_fast(req.new_file, policy_mode, tool_cache)
         if fast is not None:
             return fast, False
-    info = diff_fn(kind, old_file, new_file, bridge_policy)
+    info = diff_fn(req.kind, req.old_file, req.new_file, req.bridge_policy)
     _store_cached_diff(tool_cache, cache_key, tool_name, info)
     return info, closure_changed
 

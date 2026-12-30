@@ -9,7 +9,6 @@ APIs, duplicate entity names, broken/escaping `$text` or `Location` references).
 """
 from __future__ import annotations
 
-import os
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path

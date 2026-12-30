@@ -313,6 +313,22 @@ class TestPathSafetyReDoSSymlinkAndGitHardening(unittest.TestCase):
             diff_cmds = [c for c in seen_cmds if c and c[0] == "diff"]
             self.assertTrue(diff_cmds and diff_cmds[0][-1] == "--", f"Expected '--' in diff cmd: {diff_cmds}")
 
+    def test_l1_l2_m2_shared_anchor_public_sunset_and_grouped_pair_params(self) -> None:
+        import inspect
+
+        import asyncapi_guard as ag
+        import contract_cache as cc
+        import contract_guard as cg
+        import contract_perf as cp
+
+        self.assertIs(cg.resolve_ref_anchor, cp.resolve_ref_anchor)
+        self.assertTrue(callable(cg.check_sunset_expiry))
+        self.assertFalse(hasattr(ag, "_ref_anchor"))
+        self.assertFalse(hasattr(cg, "_ref_anchor"))
+        sig = inspect.signature(cc.cached_diff_contract_pair)
+        self.assertLessEqual(len(sig.parameters), 6, f"Too many params: {sig}")
+        self.assertIs(cp.ContractPairRequest, cc.ContractPairRequest)
+
 
 if __name__ == "__main__":
     unittest.main()

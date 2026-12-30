@@ -142,10 +142,11 @@ def test_cached_diff_refreshes_expired_sunsets(tmp_path: Path, monkeypatch: pyte
             assert key is not None
             tc.put(key, fake_cached)
         with contract_perf.ToolDiffCache() as tc2:
+            req = contract_perf.ContractPairRequest("openapi", spec, spec, (repo, repo), None, h)
             info, changed = contract_perf.cached_diff_contract_pair(
-                "openapi", spec, spec, (repo, repo), None,
+                req,
                 lambda *_a: (_ for _ in ()).throw(AssertionError("cache miss")),
-                tool_cache=tc2, precomputed_new_hash=h,
+                tool_cache=tc2,
             )
     assert not changed
     assert len(info["diff"]["expired_sunsets"]) == 1

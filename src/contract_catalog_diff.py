@@ -420,10 +420,8 @@ def _evaluate_one_api(api: dict[str, Any], ctx: dict[str, Any]) -> tuple[dict[st
     if old_file is None:
         return _base_api_record(api, status="added"), [], None
     new_anchor = ctx["head_dir"] if ctx.get("head") else ctx["git_root"]
-    info, closure_changed = _cp.cached_diff_contract_pair(
-        kind, old_file, new_file, (old_anchor, new_anchor), ctx["bridge_policy"], _diff_contract_pair,
-        tool_cache=ctx.get("tool_cache"), precomputed_new_hash=new_hash,
-    )
+    pair_req = _cp.ContractPairRequest(kind, old_file, new_file, (old_anchor, new_anchor), ctx["bridge_policy"], new_hash)
+    info, closure_changed = _cp.cached_diff_contract_pair(pair_req, _diff_contract_pair, tool_cache=ctx.get("tool_cache"))
     oa_pair = (api, old_file, new_file) if (kind == "openapi" and closure_changed) else None
     adr = _adr_annotation(api)
     status, waived, findings = _governance_findings(api, info, adr, ctx["allow_degraded"])
