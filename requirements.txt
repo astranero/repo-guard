@@ -2,8 +2,8 @@
 # verified by installing into an empty virtualenv and running every subcommand
 # against real repositories with nothing else on PATH.
 libcst>=1.0.0
-tree-sitter>=0.21
-tree-sitter-language-pack>=1.0,<=1.14.1
+tree-sitter>=0.25.2
+tree-sitter-language-pack>=0.10.0,<1.0
 
 # ── Optional extras ──────────────────────────────────────────────────────────
 # Everything below is optional. Without it the corresponding check degrades

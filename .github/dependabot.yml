@@ -9,10 +9,10 @@ updates:
       timezone: "UTC"
     open-pull-requests-limit: 5
     ignore:
-      # Preserve offline/air-gapped grammar pin: >1.14.1 downloads grammars at runtime
-      # and 2.x removed `get_parser`.
+      # Preserve offline/air-gapped grammar pin: >=1.0 downloads grammars at runtime
+      # (and lacks a windows-x86_64 bundle) and 2.x removed `get_parser`.
       - dependency-name: "tree-sitter-language-pack"
-        versions: ["> 1.14.1"]
+        versions: [">= 1.0"]
 
   - package-ecosystem: "npm"
     directory: "/frontend"

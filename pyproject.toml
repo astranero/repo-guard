@@ -11,10 +11,10 @@ license = {text = "MIT"}
 requires-python = ">=3.11"
 dependencies = [
     "libcst>=1.0.0",
-    "tree-sitter>=0.21",
-    # Pin <=1.14.1: newer releases download grammars over HTTPS at runtime
-    # and 2.x removed `get_parser`, breaking air-gapped offline analysis.
-    "tree-sitter-language-pack>=1.0,<=1.14.1",
+    "tree-sitter>=0.25.2",
+    # Pin <1.0 (0.13.0): 1.x downloads grammars over HTTPS at runtime (and lacks
+    # a windows-x86_64 bundle) and 2.x removed `get_parser`, breaking offline analysis.
+    "tree-sitter-language-pack>=0.10.0,<1.0",
 ]
 
 [project.optional-dependencies]
