@@ -26,8 +26,9 @@ ROOT = pathlib.Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "benchmark"))
 
-import config  # noqa: E402
 import run_maintainability_benchmark as bench  # noqa: E402
+
+import config  # noqa: E402
 
 
 def totals(per_rule):

@@ -288,6 +288,7 @@ class TestTaintEdgeCasesAndAdversarialFuzzing(unittest.TestCase):
 
     def test_analysis_cache_prunes_oldest_entries_above_max_cap(self):
         import sqlite3
+
         from slop_models import SlopFinding
 
         with tempfile.TemporaryDirectory() as tmp_cache:

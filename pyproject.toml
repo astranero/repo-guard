@@ -186,5 +186,8 @@ extend-select = ["I", "N", "W"]
 [tool.ruff.lint.per-file-ignores]
 "src/ai_repo_cli.py" = ["F822"]
 
+[tool.ruff.lint.pep8-naming]
+extend-ignore-names = ["visit_*", "leave_*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

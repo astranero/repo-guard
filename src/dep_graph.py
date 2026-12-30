@@ -173,7 +173,7 @@ def _collect_file_edges(
 ) -> set[str]:
     """Resolve all intra-project import targets for a single file."""
     try:
-        src = filepath.read_text(errors="replace")
+        src = filepath.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return set()
     me_path = PurePosixPath(me)

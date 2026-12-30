@@ -380,7 +380,7 @@ def _audit_python_extra_index(root: Path) -> list[dict[str, Any]]:
 def _audit_ci_workflow_npm_scripts(wf: Path, rel: str) -> list[dict[str, Any]]:
     """Audit one GitHub Actions workflow file for `npm install`/`ci` without `--ignore-scripts`."""
     findings: list[dict[str, Any]] = []
-    for line_no, line in enumerate(wf.read_text(errors="replace").splitlines(), 1):
+    for line_no, line in enumerate(wf.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
         if not line.lstrip().startswith("#") and _NPM_INSTALL_NO_IGNORE_RE.search(line):
             findings.append({
                 "severity": "low",
@@ -414,7 +414,7 @@ def audit_supply_chain_malware_and_confusion(root: Path) -> list[dict[str, Any]]
     findings: list[dict[str, Any]] = []
     setup_py = root / "setup.py"
     if setup_py.is_file():
-        findings.extend(_check_capability_combo(setup_py.read_text(errors="replace"), "setup.py", "setup.py install hook"))
+        findings.extend(_check_capability_combo(setup_py.read_text(encoding="utf-8", errors="replace"), "setup.py", "setup.py install hook"))
     findings.extend(_audit_package_json_supply_chain(root))
     findings.extend(_audit_python_extra_index(root))
     findings.extend(_audit_ci_npm_ignore_scripts(root))

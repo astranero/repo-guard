@@ -360,7 +360,7 @@ def test_check_diff_json_does_not_leak_inproc_stderr(tmp_path: Path) -> None:
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(ROOT / "src")}
     proc = subprocess.run(
         [sys.executable, "-m", "ai_repo_cli", "check", str(repo), "--diff", "HEAD", "--no-sca", "--no-security", "--format", "json"],
-        env=env, capture_output=True, text=True, check=False,
+        env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
     )
     assert "Loaded taste profile" not in proc.stderr
     assert "no changed files in diff" not in proc.stderr

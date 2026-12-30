@@ -70,6 +70,7 @@ class TestReassessmentV2Regressions(unittest.TestCase):
 
     def test_p03_mcp_proxy_two_way_ifc_wal_and_unsolicited_list_changed(self) -> None:
         import sqlite3
+
         import mcp_proxy_cli
         import mcp_trust
 
@@ -161,6 +162,7 @@ class TestReassessmentV2Regressions(unittest.TestCase):
     def test_p06_fail_closed_reachability_vex_sigstore_and_autofix_sandbox(self) -> None:
         import os
         from unittest import mock
+
         import autofix_codemods
         import autofix_proofs
         import compliance_v4
@@ -278,10 +280,11 @@ class TestReassessmentV2Regressions(unittest.TestCase):
             self.assertEqual(drep.findings, [])
 
     def test_p12_sbom_parsers_feed_trust_malware_magic_and_rule_governance(self) -> None:
+        import io
         import os
         import tarfile
-        import io
         from unittest import mock
+
         import feed_trust
         import package_malware
         import rule_governance
@@ -345,6 +348,7 @@ class TestReassessmentV2Regressions(unittest.TestCase):
     def test_p13_datalog_scoping_repomem_cache_and_proto_nested_braces(self) -> None:
         import os
         from unittest import mock
+
         import contract_guard
         import datalog_ir
         import jit_context

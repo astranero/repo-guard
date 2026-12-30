@@ -92,7 +92,7 @@ def scan_py_defs_and_uses(
 ) -> None:
     """Parse one Python file and record module-level private defs and referenced names."""
     try:
-        tree = _ast.parse(filepath.read_text(errors="replace"))
+        tree = _ast.parse(filepath.read_text(encoding="utf-8", errors="replace"))
     except (SyntaxError, OSError):
         return
     rel = str(filepath.relative_to(root))

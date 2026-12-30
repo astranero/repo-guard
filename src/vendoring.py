@@ -125,7 +125,7 @@ def load_gitattributes(root: Path | str) -> set[str]:
     if not path.is_file():
         return patterns
     try:
-        for line in path.read_text(errors="replace").splitlines():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             if line.strip().startswith("#"):
                 continue
             match = _ATTR_VENDORED.match(line)
@@ -142,7 +142,7 @@ def looks_minified(path: Path | str) -> bool:
     if any(name.endswith(sfx) for sfx in _MINIFIED_SUFFIXES):
         return True
     try:
-        with open(path, "r", errors="replace") as handle:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
             head = [next(handle, "") for _ in range(50)]
     except OSError:
         return False
@@ -155,7 +155,7 @@ def looks_minified(path: Path | str) -> bool:
 def looks_generated(path: Path | str) -> bool:
     """Return True if the file's opening lines carry a code-generator marker."""
     try:
-        with open(path, "r", errors="replace") as handle:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
             head = "".join(next(handle, "") for _ in range(_GENERATED_SCAN_LINES)).lower()
     except OSError:
         return False

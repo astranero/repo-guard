@@ -165,7 +165,7 @@ def _measure_source_file(filepath: Path) -> dict | None:
     if name.startswith("test_") or name.endswith(("_test.py", "_test.go", ".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx")):
         return None
     try:
-        src = filepath.read_text(errors="replace")
+        src = filepath.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     measured = file_metrics(src, lang)

@@ -17,9 +17,7 @@ if str(ROOT / "src") not in sys.path:
 
 import mcp_trust  # noqa: E402
 
-
 _FAKE_UPSTREAM_SERVER = """
-import contextlib
 import json, sys
 
 tools_v1 = [
@@ -122,8 +120,6 @@ class TestHardenedMcpProxyAndLiveStdio(unittest.TestCase):
             self.assertFalse(blocked["allowed"])
 
     def test_live_stdio_mcp_proxy_blocks_tainted_call_rugpull_and_writes_shared_ifc_db(self) -> None:
-        import mcp_proxy_cli
-
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             srv_script = root / "fake_mcp.py"

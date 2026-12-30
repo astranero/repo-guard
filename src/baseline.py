@@ -62,7 +62,7 @@ def write(root, findings) -> Path:
         "version": VERSION,
         "count": len({fingerprint(f) for f in findings}),
         "fingerprints": sorted({fingerprint(f) for f in findings}),
-    }, indent=2))
+    }, indent=2), encoding="utf-8")
     return p
 
 

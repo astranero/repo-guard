@@ -110,12 +110,49 @@ class TestWindowsEncodingAndHandles(unittest.TestCase):
     def test_quality_check_feedback_and_formats_do_not_dirty_repo(self) -> None:
         import importlib.util
 
+        agents = ROOT / "AGENTS.md"
+        cursorrules = ROOT / ".cursorrules"
+        feedback_log = ROOT / ".repo-guard" / "feedback-log.json"
+        agents_before = agents.read_bytes() if agents.exists() else None
+        cursor_before = cursorrules.exists()
+        fb_before = feedback_log.read_bytes() if feedback_log.exists() else None
+
         spec = importlib.util.spec_from_file_location("quality_check_mod", str(ROOT / "quality_check.py"))
         assert spec and spec.loader
-        src = (ROOT / "quality_check.py").read_text(encoding="utf-8")
-        self.assertIn("TemporaryDirectory", src)
-        self.assertNotIn('".", "--feedback"', src)
-        self.assertNotIn('".", "--format", fmt', src)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.test_feedback()
+        mod.test_formats()
+
+        self.assertEqual(agents.read_bytes() if agents.exists() else None, agents_before)
+        self.assertEqual(cursorrules.exists(), cursor_before)
+        self.assertEqual(feedback_log.read_bytes() if feedback_log.exists() else None, fb_before)
+
+    def test_core_cli_emits_zero_encoding_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            (proj / "app.py").write_text('"""Café — →."""\ndef add(a: int, b: int) -> int:\n    return a + b\n', encoding="utf-8")
+            env = {
+                **os.environ,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": str(SRC_DIR),
+                "PYTHONWARNDEFAULTENCODING": "1",
+            }
+            for args in (
+                ["quality", str(proj), "--threshold", "0", "--no-security"],
+                ["drift", str(proj), "--threshold", "0"],
+                ["reflect", str(proj)],
+                ["taste", str(proj), "--format", "json"],
+            ):
+                with self.subTest(cmd=args[0]):
+                    proc = subprocess.run(
+                        [sys.executable, "-X", "warn_default_encoding", str(SRC_DIR / "ai_repo_cli.py"), *args],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace",
+                        env=env, timeout=60, check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
+                    ew = [ln for ln in proc.stderr.splitlines() if "EncodingWarning" in ln]
+                    self.assertEqual(ew, [], f"Unexpected EncodingWarnings: {ew}")
 
     def test_ai_repo_sh_resolves_python_fallback_when_python3_fails(self) -> None:
         if os.name == "nt":
@@ -140,11 +177,36 @@ class TestWindowsEncodingAndHandles(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
             self.assertIn("repo-guard", proc.stdout)
 
+            # A Python 2 stub that accepts `-c ""` but fails a Python 3 version check must be rejected.
+            py2_dir = Path(tmp) / "py2only"
+            py2_dir.mkdir()
+            fake_py2 = py2_dir / "python"
+            fake_py2.write_text('#!/bin/sh\n[ "$2" = "" ] && exit 0 || exit 1\n', encoding="utf-8")
+            fake_py2.chmod(fake_py2.stat().st_mode | stat.S_IXUSR)
+            proc2 = subprocess.run(
+                ["bash", str(ROOT / "ai-repo.sh"), "--help"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env={**os.environ, "PATH": f"{py2_dir}:/bin"}, timeout=30, check=False,
+            )
+            self.assertEqual(proc2.returncode, 127, f"Expected exit 127 for Python 2 stub, got {proc2.returncode}")
+
 
 class TestPathSafetyReDoSSymlinkAndGitHardening(unittest.TestCase):
     """H1, H2, H3, H6, M5, L5: Windows/UNC path-safety, ReDoS + multi-field destructuring, symlinks, git guards."""
 
-    _UNSAFE_REFS = ("/etc/*", "C:foo/*", "C:/evil", r"\\attacker.com\share\x", "//attacker.com/share/x")
+    _UNSAFE_REFS = (
+        "/etc/*",
+        r"\etc\*",
+        "C:foo/*",
+        "C:/evil",
+        r"\\attacker.com\share\x",
+        "//attacker.com/share/x",
+        r"/\attacker.com/share/x",
+        r"\/attacker.com\share\x",
+        r"\\?\C:\evil",
+        r"\\.\pipe\foo",
+        "file:///etc/passwd",
+    )
 
     def test_h1_h2_unsafe_relative_refs_blocked_before_resolve_or_glob(self) -> None:
         import asyncapi_guard as ag
@@ -200,7 +262,10 @@ class TestPathSafetyReDoSSymlinkAndGitHardening(unittest.TestCase):
             import io
             import tarfile
 
-            for bad_member in ("/etc/passwd", "C:/evil.txt", "C:rel.txt", r"\\attacker.com\share\x", r"a\..\..\escape.txt"):
+            for bad_member in (
+                "/etc/passwd", "C:/evil.txt", "C:rel.txt", r"\\attacker.com\share\x",
+                r"a\..\..\escape.txt", ".", "./", "file:///etc/passwd",
+            ):
                 buf = io.BytesIO()
                 with tarfile.open(fileobj=buf, mode="w") as tf:
                     info = tarfile.TarInfo(name=bad_member)
@@ -210,11 +275,22 @@ class TestPathSafetyReDoSSymlinkAndGitHardening(unittest.TestCase):
                     ccd.extract_tar_safely(buf.getvalue(), root / "out")
 
     def test_h2_mcp_blocks_unc_and_drive_relative_before_resolve(self) -> None:
+        import contract_perf as cp
         import mcp_ext_tools
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            for bad in (r"\\attacker.com\share\x", "//attacker.com/share/x", "C:foo/bar"):
+            bad_paths = (
+                r"\\attacker.com\share\x",
+                "//attacker.com/share/x",
+                r"/\attacker.com",
+                r"\/attacker.com",
+                r"\Windows\System32",
+                r"\\?\C:\evil",
+                r"\\.\pipe\foo",
+                "C:foo/bar",
+            )
+            for bad in bad_paths:
                 with self.subTest(mcp_bad=bad):
                     with self.assertRaises(PermissionError):
                         mcp_ext_tools.resolve_safe_workspace_path(bad, root)
@@ -222,6 +298,10 @@ class TestPathSafetyReDoSSymlinkAndGitHardening(unittest.TestCase):
                         mcp_ext_tools.resolve_safe_output_path(bad, root, root)
                     with self.assertRaises(PermissionError):
                         mcp_ext_tools._safe_contract_file(root, bad)
+            # On Windows (os.name == "nt"), root-relative "/etc/passwd" has no drive letter and must be rejected.
+            with mock.patch.object(cp.os, "name", "nt"):
+                self.assertTrue(cp.is_unc_or_drive_relative("/etc/passwd"))
+                self.assertFalse(cp.is_unc_or_drive_relative(r"C:\Users\dev\repo"))
 
     def test_h3_service_boundaries_redos_linear_and_multi_field_destructuring(self) -> None:
         import time
@@ -230,6 +310,8 @@ class TestPathSafetyReDoSSymlinkAndGitHardening(unittest.TestCase):
 
         t0 = time.perf_counter()
         self.assertIsNone(sb._JS_IMPORT_PATS[0].search("export * " + " " * 30_000 + "x"))
+        self.assertEqual(sb._JS_IMPORT_PATS[0].findall("import {" * 3_000), [])
+        self.assertEqual(sb._JS_ENV_DESTRUCT_RE.findall("{" * 15_000), [])
         self.assertEqual(sb._find_field_accesses("a.ts", "const {" + "nick," * 4_000 + "x", {"nick"}), [])
         self.assertEqual(sb._find_field_accesses("a.ts", "(" + "{}" * 4_000 + "x", {"nick"}), [])
         elapsed = time.perf_counter() - t0
@@ -238,9 +320,20 @@ class TestPathSafetyReDoSSymlinkAndGitHardening(unittest.TestCase):
         js_src = (
             "const { nick, bio, keep } = resp;\n"
             "const render = ({ nick, bio }: User) => nick + bio;\n"
+            "const { user: { nick }, bio } = nested;\n"
+            "function show({ nick, bio }: { nick: string; bio: string }) { return 1; }\n"
         )
         hits = sb._find_field_accesses("consumer.ts", js_src, {"nick", "bio"})
-        self.assertEqual(hits, [(1, "bio"), (1, "nick"), (2, "bio"), (2, "nick")])
+        self.assertEqual(
+            hits,
+            [(1, "bio"), (1, "nick"), (2, "bio"), (2, "nick"), (3, "bio"), (3, "nick"), (4, "bio"), (4, "nick")],
+        )
+        # Local alias and TS parameter type annotation must NOT trigger false positives for removed field `bio`.
+        non_hit_src = (
+            "const { ok: bio } = resp;\n"
+            "const f = ({ ok }: { bio: string }) => ok;\n"
+        )
+        self.assertEqual(sb._find_field_accesses("alias.ts", non_hit_src, {"bio"}), [])
 
     def test_h6_service_boundaries_skips_escaping_symlink(self) -> None:
         import service_boundaries as sb

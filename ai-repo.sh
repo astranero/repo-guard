@@ -13,9 +13,10 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 CLI="$SCRIPT_DIR/src/ai_repo_cli.py"
 
 _resolve_python() {
-  if command -v python3 >/dev/null 2>&1 && python3 -c "" >/dev/null 2>&1; then
+  local probe='import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)'
+  if command -v python3 >/dev/null 2>&1 && python3 -c "$probe" >/dev/null 2>&1; then
     printf '%s' python3
-  elif command -v python >/dev/null 2>&1 && python -c "" >/dev/null 2>&1; then
+  elif command -v python >/dev/null 2>&1 && python -c "$probe" >/dev/null 2>&1; then
     printf '%s' python
   else
     echo -e "${RED}ERROR: Python 3 is required (neither python3 nor python is executable)${NC}" >&2

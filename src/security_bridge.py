@@ -121,7 +121,7 @@ def load_baseline(root: Path) -> set:
     if not path.exists():
         return set()
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
         return set(data.get("fingerprints", []))
     except Exception:
         return set()
@@ -142,7 +142,7 @@ def write_baseline(root: Path, findings: list) -> Path:
         "version": 1,
         "fingerprints": sorted({f.fingerprint() for f in findings}),
     }
-    path.write_text(json.dumps(payload, indent=2))
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return path
 
 
@@ -281,7 +281,7 @@ def _build_sast_cmd(
 def _exec_sast_json(cmd: list[str], engine: str, timeout: int) -> tuple[str, int]:
     """Run one SAST invocation and return `(stdout, returncode)` with timeout safety."""
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         sys.stderr.write(
             f"  ({engine} timed out after {timeout}s — skipping SAST; "

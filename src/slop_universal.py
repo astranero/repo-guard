@@ -73,7 +73,7 @@ class UniversalSlopDetector:
             source = raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         except (OSError, UnicodeDecodeError, AttributeError):
             try:
-                source = filepath.read_text()
+                source = filepath.read_text(encoding="utf-8", errors="replace")
                 raw_bytes = source.encode("utf-8", errors="replace")
             except (OSError, UnicodeDecodeError):
                 return

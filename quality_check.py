@@ -8,8 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-# Change to script's directory and prevent __pycache__ writes in cloud-synced workspaces
-os.chdir(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.abspath(__file__))
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 for _stream in (sys.stdout, sys.stderr):
     _reconf = getattr(_stream, "reconfigure", None)
@@ -105,16 +104,17 @@ def _make_isolated_sample(dest: str) -> None:
     src_dir = os.path.join(dest, "src")
     os.makedirs(src_dir, exist_ok=True)
     for fname in ("taste_extractor.py", "slop_models.py", "state_paths.py"):
-        shutil.copy2(os.path.join("src", fname), os.path.join(src_dir, fname))
+        shutil.copy2(os.path.join(ROOT, "src", fname), os.path.join(src_dir, fname))
 
 
 # 7. Feedback loop
 def test_feedback():
     """Confirm taste feedback recording works without dirtying the repo."""
+    taste_script = os.path.join(ROOT, "src", "taste_extractor.py")
     with tempfile.TemporaryDirectory(prefix="rg-qc-fb-") as tmp:
         _make_isolated_sample(tmp)
         r = subprocess.run(
-            [sys.executable, "src/taste_extractor.py", tmp, "--feedback", "accept naming:test"],
+            [sys.executable, taste_script, tmp, "--feedback", "accept naming:test"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
         )
         assert r.returncode == 0, f"Feedback failed: {r.stderr}"
@@ -125,11 +125,12 @@ def test_feedback():
 # 8. All output formats
 def test_formats():
     """Confirm all taste output formats render without dirtying tracked repo files."""
+    taste_script = os.path.join(ROOT, "src", "taste_extractor.py")
     with tempfile.TemporaryDirectory(prefix="rg-qc-fmt-") as tmp:
         _make_isolated_sample(tmp)
         for fmt in ["taste", "claude", "cursor", "agents", "skills", "conventions", "json"]:
             r = subprocess.run(
-                [sys.executable, "src/taste_extractor.py", tmp, "--format", fmt],
+                [sys.executable, taste_script, tmp, "--format", fmt],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
             )
             assert r.returncode == 0, f"Format {fmt} failed: {r.stderr}"
@@ -151,24 +152,32 @@ def test_files():
     for f in required:
         assert os.path.exists(f), f"{f} missing"
 
-print("ai-repo quality check")
-print("=" * 40)
+def main() -> int:
+    """Run all 10 quality checks from the repository root."""
+    global errors
+    errors = 0
+    os.chdir(ROOT)
+    print("ai-repo quality check")
+    print("=" * 40)
 
-check("Syntax check", test_syntax)
-check("Unit tests", test_unit)
-check("Self: taste extraction", test_taste)
-check("Self: drift detection", test_drift)
-check("Self: slop detection", test_slop)
-check("Convention files present", test_agents)
-check("Feedback loop", test_feedback)
-check("All output formats", test_formats)
-check("Code Health >= 70", test_drift_self)
-check("Required files", test_files)
+    check("Syntax check", test_syntax)
+    check("Unit tests", test_unit)
+    check("Self: taste extraction", test_taste)
+    check("Self: drift detection", test_drift)
+    check("Self: slop detection", test_slop)
+    check("Convention files present", test_agents)
+    check("Feedback loop", test_feedback)
+    check("All output formats", test_formats)
+    check("Code Health >= 70", test_drift_self)
+    check("Required files", test_files)
 
-print()
-if errors == 0:
-    print(f"✅ All {10} checks passed.")
-    sys.exit(0)
-else:
+    print()
+    if errors == 0:
+        print(f"✅ All {10} checks passed.")
+        return 0
     print(f"❌ {errors}/10 checks failed.")
-    sys.exit(1)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

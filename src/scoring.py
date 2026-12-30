@@ -96,7 +96,7 @@ def count_lines(root: Path | str, rel_paths: Iterable[str]) -> int:
     total = 0
     for rel in rel_paths:
         try:
-            total += len(Path(root, rel).read_text(errors="replace").splitlines())
+            total += len(Path(root, rel).read_text(encoding="utf-8", errors="replace").splitlines())
         except OSError:
             continue
     return total

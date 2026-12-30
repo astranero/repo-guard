@@ -256,6 +256,7 @@ class TestAuditHardeningRegressions(unittest.TestCase):
 
     def test_cli_version_verify_secrets_and_owasp_bench(self) -> None:
         import run_owasp_bench
+
         import v4_cli
 
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(SRC_DIR)}
@@ -335,9 +336,10 @@ class TestAuditHardeningRegressions(unittest.TestCase):
         self.assertIn("&quot;", injected)
 
     def test_ci_gates_inline_rule_id_slopsquat_and_secret_expiry(self) -> None:
+        import datetime
+
         import agent_runtime
         import ci_gates
-        import datetime
         import secret_verifier
         import slopsquat_guard
 
