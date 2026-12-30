@@ -1,0 +1,8 @@
+# repo-guard project configuration
+# Ignore synthetic test/benchmark secret fixtures and archived research notes;
+# all production code (src/, frontend/, crates/, packaging/, .github/) is scanned in full.
+security:
+  ignore_paths:
+    - tests/
+    - benchmark/
+    - research/

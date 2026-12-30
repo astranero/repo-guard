@@ -13,8 +13,9 @@ import json
 import shutil
 import tempfile
 from dataclasses import dataclass
+from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import bridge_registry
 import secret_verifier
@@ -92,12 +93,47 @@ def _first_str(*vals: Any, default: str = "") -> str:
     return default
 
 
-def _leaks_item_to_finding(it: dict[str, Any], tool: str) -> dict[str, Any]:
+def _strip_prefix(raw: str, prefix: str) -> str | None:
+    clean = prefix.lstrip("/").rstrip("/")
+    if clean and (raw == clean or raw.startswith(clean + "/")):
+        return raw[len(clean):].lstrip("/") or "."
+    return None
+
+
+def _relativize_abs_path(cand: Path, base: Path) -> str | None:
+    if not cand.is_absolute():
+        return None
+    for c_try, b_try in ((cand, base), (cand.resolve(), base.resolve())):
+        try:
+            return c_try.relative_to(b_try).as_posix() or "."
+        except (ValueError, OSError):
+            continue
+    return None
+
+
+def _normalize_leaks_path(fpath: str, root: Path | None) -> str:
+    """Relativize absolute, `./`-prefixed, or leading-slash-stripped leak paths against `root`."""
+    raw = str(fpath or "").strip().replace("\\", "/")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    if not raw or raw == ".":
+        return "."
+    if root is None:
+        return raw.lstrip("/") or "."
+    cand = Path(raw)
+    for base in (root, root.resolve()):
+        rel = _relativize_abs_path(cand, base) or _strip_prefix(raw, base.as_posix())
+        if rel is not None:
+            return rel
+    return raw.lstrip("/") or "."
+
+
+def _leaks_item_to_finding(it: dict[str, Any], tool: str, *, root: Path | None = None) -> dict[str, Any]:
     loc = it.get("location") if isinstance(it.get("location"), dict) else {}
     match_obj = it.get("match") if isinstance(it.get("match"), dict) else {}
     attrs = it.get("attributes") if isinstance(it.get("attributes"), dict) else {}
     rule_id = _first_str(it.get("RuleID"), it.get("rule_id"), default="secret")
-    fpath = _first_str(it.get("File"), loc.get("path"), default=".")
+    fpath = _normalize_leaks_path(_first_str(it.get("File"), loc.get("path"), default="."), root)
     lineno = int(it.get("StartLine") or loc.get("start_line") or 1)
     raw = _first_str(it.get("Secret"), match_obj.get("value"), match_obj.get("full"), it.get("Match"))
     desc = _first_str(it.get("Description"), it.get("description"), default=rule_id)
@@ -110,10 +146,15 @@ def _leaks_item_to_finding(it: dict[str, Any], tool: str) -> dict[str, Any]:
 
 def _is_git_internal_path(fpath: str) -> bool:
     norm = fpath.replace("\\", "/")
-    return norm.startswith(".git/") or "/.git/" in norm
+    return (
+        norm.startswith(".git/") or "/.git/" in norm
+        or norm.startswith("__pycache__/") or "/__pycache__/" in norm
+    )
 
 
-def _parse_leaks_json(stdout: str, tool: str, *, skip_git_internals: bool = False) -> list[dict[str, Any]]:
+def _parse_leaks_json(
+    stdout: str, tool: str, *, root: Path | None = None, skip_git_internals: bool = False,
+) -> list[dict[str, Any]]:
     """Parse `betterleaks` v2 (`{findings: [...]}`) or `gitleaks` JSON array into redacted findings."""
     try:
         parsed = json.loads((stdout or "").strip() or "[]")
@@ -122,7 +163,7 @@ def _parse_leaks_json(stdout: str, tool: str, *, skip_git_internals: bool = Fals
     items = parsed.get("findings") if isinstance(parsed, dict) else parsed
     if not isinstance(items, list):
         return []
-    hits = [_leaks_item_to_finding(it, tool) for it in items if isinstance(it, dict)]
+    hits = [_leaks_item_to_finding(it, tool, root=root) for it in items if isinstance(it, dict)]
     return [h for h in hits if not (skip_git_internals and _is_git_internal_path(str(h.get("file") or "")))]
 
 
@@ -133,10 +174,10 @@ def _run_leaks_cli(
     use_git = bool(scan_history and (root / ".git").exists())
     if tool == "betterleaks":
         subcmd = "git" if use_git else "filesystem"
-        args = [subcmd, str(root), "--output", "-", "--silent"]
+        args = [subcmd, ".", "--output", "-", "--silent"]
     else:
         subcmd = "git" if use_git else "dir"
-        args = [subcmd, str(root), "--report-format", "json", "--report-path", "-", "--no-banner"]
+        args = [subcmd, ".", "--report-format", "json", "--report-path", "-", "--no-banner"]
     timeout = bridge_registry.bridge_timeout(policy, tool, fallback=45)
     run = bridge_registry.run_cli_tool(tool, args, cwd=root, timeout=timeout)
     if not run.available or run.error:
@@ -144,7 +185,7 @@ def _run_leaks_cli(
             tool=tool, domain="secrets", available=run.available, used=False,
             mode="fallback", elapsed_ms=run.elapsed_ms, error=run.error,
         )
-    hits = _parse_leaks_json(run.stdout, tool, skip_git_internals=not use_git)
+    hits = _parse_leaks_json(run.stdout, tool, root=root, skip_git_internals=not use_git)
     return bridge_registry.BridgeResult(
         tool=tool, domain="secrets", available=True, used=True, mode="oss",
         findings=hits, artifacts={"history_unlimited": use_git}, elapsed_ms=run.elapsed_ms,
@@ -185,13 +226,13 @@ def _extract_kingfisher_entries(stdout: str) -> list[dict[str, Any]]:
     return entries
 
 
-def _kf_item_to_finding(it: dict[str, Any]) -> dict[str, Any]:
+def _kf_item_to_finding(it: dict[str, Any], *, root: Path | None = None) -> dict[str, Any]:
     rule_obj = it.get("rule") if isinstance(it.get("rule"), dict) else {}
     find_obj = it.get("finding") if isinstance(it.get("finding"), dict) else it
     val_meta = find_obj.get("validation") if isinstance(find_obj.get("validation"), dict) else {}
     validated = str(val_meta.get("outcome") or "").strip().lower() == "valid"
     rule_id = _first_str(rule_obj.get("id"), it.get("ruleId"), it.get("rule_id"), default="secret")
-    fpath = _first_str(find_obj.get("path"), find_obj.get("file"), default=".")
+    fpath = _normalize_leaks_path(_first_str(find_obj.get("path"), find_obj.get("file"), default="."), root)
     raw = _first_str(find_obj.get("snippet"), find_obj.get("secret"), find_obj.get("match"))
     desc = _first_str(rule_obj.get("description"), it.get("description"), default=rule_id)
     return _make_secret_finding(_SecretHit(
@@ -201,9 +242,9 @@ def _kf_item_to_finding(it: dict[str, Any]) -> dict[str, Any]:
     ))
 
 
-def _parse_kingfisher_json(stdout: str) -> list[dict[str, Any]]:
+def _parse_kingfisher_json(stdout: str, *, root: Path | None = None) -> list[dict[str, Any]]:
     """Map `kingfisher scan --format json` output into redacted findings."""
-    return [_kf_item_to_finding(it) for it in _extract_kingfisher_entries(stdout)]
+    return [_kf_item_to_finding(it, root=root) for it in _extract_kingfisher_entries(stdout)]
 
 
 def run_kingfisher_cli(
@@ -243,7 +284,7 @@ def _exec_kingfisher(
             tool="kingfisher", domain="secrets", available=run.available, used=False,
             mode="fallback", elapsed_ms=run.elapsed_ms, error=run.error,
         )
-    hits = _parse_kingfisher_json(run.stdout)
+    hits = _parse_kingfisher_json(run.stdout, root=cwd)
     return bridge_registry.BridgeResult(
         tool="kingfisher", domain="secrets", available=True, used=True, mode="oss",
         findings=hits, artifacts={"history_unlimited": scan_history}, elapsed_ms=run.elapsed_ms,
@@ -260,8 +301,9 @@ def _trufflehog_location(item: dict[str, Any]) -> tuple[str, int, str]:
     return str(src.get("file") or "."), int(src.get("line") or 1), str(src.get("commit") or "")
 
 
-def _th_item_to_finding(item: dict[str, Any]) -> dict[str, Any]:
+def _th_item_to_finding(item: dict[str, Any], *, root: Path | None = None) -> dict[str, Any]:
     fpath, lineno, commit = _trufflehog_location(item)
+    fpath = _normalize_leaks_path(fpath, root)
     verified = bool(item.get("Verified"))
     det = str(item.get("DetectorName") or "secret")
     return _make_secret_finding(_SecretHit(
@@ -272,12 +314,12 @@ def _th_item_to_finding(item: dict[str, Any]) -> dict[str, Any]:
     ))
 
 
-def _parse_trufflehog_ndjson(stdout: str) -> list[dict[str, Any]]:
+def _parse_trufflehog_ndjson(stdout: str, *, root: Path | None = None) -> list[dict[str, Any]]:
     """Parse TruffleHog NDJSON lines (ignoring non-JSON info lines) into redacted findings."""
     findings: list[dict[str, Any]] = []
     for obj in _decode_json_objects(stdout or ""):
         if obj.get("DetectorName") or obj.get("Raw"):
-            findings.append(_th_item_to_finding(obj))
+            findings.append(_th_item_to_finding(obj, root=root))
     return findings
 
 
@@ -300,7 +342,7 @@ def _run_trufflehog_cli(
             tool="trufflehog", domain="secrets", available=run.available, used=False,
             mode="fallback", elapsed_ms=run.elapsed_ms, error=run.error,
         )
-    hits = _parse_trufflehog_ndjson(run.stdout)
+    hits = _parse_trufflehog_ndjson(run.stdout, root=root)
     return bridge_registry.BridgeResult(
         tool="trufflehog", domain="secrets", available=True, used=True, mode="oss",
         findings=hits, artifacts={"history_unlimited": use_git}, elapsed_ms=run.elapsed_ms,
@@ -333,25 +375,87 @@ def scan_secrets(
     return _run_trufflehog_cli(root_path, eff_policy, scan_history, verify)
 
 
+def _collect_secret_ignore_paths(cfg: dict[str, Any] | None) -> tuple[str, ...]:
+    if not isinstance(cfg, dict):
+        return ()
+    buckets = (
+        (cfg.get("security") or {}).get("ignore_paths") if isinstance(cfg.get("security"), dict) else None,
+        (cfg.get("secrets") or {}).get("ignore_paths") if isinstance(cfg.get("secrets"), dict) else None,
+        cfg.get("ignore_paths"),
+        cfg.get("exclude_paths"),
+    )
+    out: list[str] = []
+    for raw in buckets:
+        if isinstance(raw, (list, tuple, set)):
+            out.extend(str(p).strip() for p in raw if str(p or "").strip())
+    return tuple(out)
+
+
+def _matches_ignore_pattern(rel: str, pattern: str) -> bool:
+    pat = pattern.replace("\\", "/").lstrip("./")
+    if not pat:
+        return False
+    base = pat.rstrip("/")
+    if rel == base or rel.startswith(base + "/"):
+        return True
+    return fnmatch(rel, pat) or fnmatch(rel, base + "/*")
+
+
+def _filter_secret_hits(
+    hits: Sequence[dict[str, Any]],
+    tpath: Path,
+    changed_rels: set[str] | None,
+    ignore_paths: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    kept: list[dict[str, Any]] = []
+    for item in hits:
+        norm = _normalize_leaks_path(str(item.get("file") or ""), tpath)
+        if changed_rels is not None and norm not in changed_rels:
+            continue
+        if any(_matches_ignore_pattern(norm, pat) for pat in ignore_paths):
+            continue
+        kept.append({**item, "file": norm} if item.get("file") != norm else item)
+    return kept
+
+
 def enrich_check_secrets(
     tpath: Path,
     parsed: Any,
     policy: bridge_registry.BridgePolicy,
     receipts: list[dict[str, Any]],
+    *,
+    cfg: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Run OSS secret bridge (or built-in K8s + git-history fallback) for `check_runner`."""
     if getattr(parsed, "no_security", False):
         return []
+    diff_range = getattr(parsed, "diff_range", None)
+    changed_rels: set[str] | None = None
+    if diff_range:
+        import slop_models
+        changed_rels = {
+            _normalize_leaks_path(str(p), tpath)
+            for p in slop_models.get_changed_files(tpath, diff_range)
+        }
+        if not changed_rels:
+            return []
     scan_hist = bool(getattr(parsed, "scan_history", False))
     res = scan_secrets(tpath, policy=policy, scan_history=scan_hist, verify=False)
-    receipts.append(res.to_receipt())
+    receipt = res.to_receipt()
+    receipts.append(receipt)
     if res.used:
-        return res.findings
-    import secret_engine
-    fallback = list(secret_engine.scan_repo_k8s_secrets(tpath))
-    if scan_hist:
-        fallback.extend(secret_engine.scan_git_history_secrets(tpath))
-    return fallback
+        raw_hits: Sequence[dict[str, Any]] = res.findings
+    else:
+        import secret_engine
+        raw_hits = list(secret_engine.scan_repo_k8s_secrets(tpath))
+        if scan_hist:
+            raw_hits = [*raw_hits, *secret_engine.scan_git_history_secrets(tpath)]
+    import config as _config
+    eff_cfg = cfg if cfg is not None else _config.load(tpath)
+    filtered = _filter_secret_hits(raw_hits, tpath, changed_rels, _collect_secret_ignore_paths(eff_cfg))
+    if res.used:
+        receipt["findings_count"] = len(filtered)
+    return filtered
 
 
 __all__ = [

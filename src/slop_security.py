@@ -473,6 +473,8 @@ def merge_security_findings(
     """Merge Opengrep/Semgrep SAST findings (past-baseline only) into a report, then rescore."""
     if not bridge.available():
         return False
+    if not files:
+        return True
 
     scan_results = (
         bridge.scan(root, paths=files, timeout=timeout)

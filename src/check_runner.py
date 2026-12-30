@@ -548,7 +548,7 @@ def assemble_check_context(
     })
     arch_health_summary, value_stream_summary = _run_enrichment_if_full(parsed, tpath, enrich_state)
     import secret_bridges as _sb
-    sec_hits = _sb.enrich_check_secrets(tpath, parsed, enrich_state["bridge_policy"], enrich_state["bridge_receipts"])
+    sec_hits = _sb.enrich_check_secrets(tpath, parsed, enrich_state["bridge_policy"], enrich_state["bridge_receipts"], cfg=cfg)
     findings = _br.dedupe_findings(findings, sec_hits)
     if getattr(parsed, "deep", False):
         import datalog_ir as _datalog_ir

@@ -85,6 +85,8 @@ DEFAULTS = {
     "security": {
         # Wall-clock timeout in seconds for the optional Semgrep SAST subprocess.
         "timeout": 60,
+        # Relative path prefixes/globs ignored by secret scanners (e.g. synthetic fixtures).
+        "ignore_paths": [],
     },
     "sbom": {
         # Supply-chain, EU CRA, SSVC exposure & license policy controls.
@@ -122,18 +124,96 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return out
 
 
+def _coerce_yaml_scalar(val: str):
+    low = val.lower()
+    if low in ("true", "false"):
+        return low == "true"
+    if val.startswith("[") and val.endswith("]"):
+        return [p.strip().strip("'\"") for p in val[1:-1].split(",") if p.strip()]
+    if val.isdigit():
+        return int(val)
+    return val.strip("'\"")
+
+
+def _append_yaml_list_item(
+    root: dict, section: str | None, list_target: list | None, stripped: str,
+) -> list | None:
+    if list_target is None and section is not None and root.get(section) == {}:
+        root[section] = []
+        list_target = root[section]
+    if list_target is not None:
+        list_target.append(stripped[2:].strip().strip("'\""))
+    return list_target
+
+
+def _apply_yaml_kv(
+    root: dict, section: str | None, indent: int, key: str, val: str,
+) -> tuple[str | None, list | None]:
+    if indent == 0:
+        root[key] = _coerce_yaml_scalar(val) if val else root.get(key, {})
+        return key, None
+    sec_map = root.get(section) if section is not None else None
+    if not isinstance(sec_map, dict):
+        return section, None
+    if val:
+        sec_map[key] = _coerce_yaml_scalar(val)
+        return section, None
+    items: list = []
+    sec_map[key] = items
+    return section, items
+
+
+def _parse_simple_yaml_fallback(text: str) -> dict:
+    """Minimal stdlib YAML subset parser for flat/1-nested maps and string lists."""
+    root: dict = {}
+    section: str | None = None
+    list_target: list | None = None
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("- "):
+            list_target = _append_yaml_list_item(root, section, list_target, stripped)
+        elif ":" in stripped:
+            key, val = (p.strip() for p in stripped.split(":", 1))
+            section, list_target = _apply_yaml_kv(root, section, len(line) - len(line.lstrip(" ")), key, val)
+    return root
+
+
+def _load_root_yaml(root) -> dict:
+    root_path = Path(root)
+    for name in (".repo-guard.yml", ".repo-guard.yaml"):
+        ypath = root_path / name
+        if not ypath.is_file():
+            continue
+        try:
+            text = ypath.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return {}
+        try:
+            import yaml
+            loaded = yaml.safe_load(text)
+            return loaded if isinstance(loaded, dict) else {}
+        except ImportError:
+            return _parse_simple_yaml_fallback(text)
+        except Exception:
+            return {}
+    return {}
+
+
 def load(root) -> dict:
-    """Return effective config for `root` (defaults + `.repo-guard/config.json` or `.ai/config.json`)."""
-    base = copy.deepcopy(DEFAULTS)
+    """Return effective config for `root` (defaults + `.repo-guard.yml` + `.repo-guard/config.json`)."""
+    merged = _deep_merge(copy.deepcopy(DEFAULTS), _load_root_yaml(root))
     path = state_paths.resolve_read_path(root, "config.json")
     if not path.exists():
-        return base
+        return merged
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         user = raw if isinstance(raw, dict) else {}
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         user = {}
-    return _deep_merge(base, user)
+    return _deep_merge(merged, user)
 
 
 def is_disabled(cfg: dict, category: str) -> bool:

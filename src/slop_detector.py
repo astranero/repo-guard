@@ -122,6 +122,13 @@ def _fail_discover(message: str, quiet: bool) -> None:
     sys.exit(1)
 
 
+def _discover_diff_files(root: Path, diff_range: str, quiet: bool) -> list[Path]:
+    files = [f for f in get_changed_files(root, diff_range) if f.exists()]
+    if not files and not quiet:
+        _fail_discover(f"Error: no changed files in diff '{diff_range}'", quiet)
+    return files
+
+
 def _discover_target_files(
     args: argparse.Namespace,
     root: Path,
@@ -131,23 +138,19 @@ def _discover_target_files(
 ) -> list[Path]:
     """Resolve the list of existing source files to analyze."""
     if args.diff:
-        files = get_changed_files(root, args.diff)
+        return _discover_diff_files(root, args.diff, quiet)
+    if args.files:
+        files = [f for f in (root / p for p in args.files) if f.exists()]
         if not files:
-            _fail_discover(f"Error: no changed files in diff '{args.diff}'", quiet)
-    elif args.files:
-        files = [root / f for f in args.files]
-    elif single_file is not None:
-        files = [single_file]
-    else:
-        scan_exts = set(ts_engine.EXT_LANG) | {".py"}
-        files = gitignore_filter.walk_files(
-            root, extensions=scan_exts, exclude_dirs=_EXCLUDE_DIRS, respect_gitignore=True,
-        )
-
-    files = [f for f in files if f.exists()]
-    if not files and (args.diff or args.files):
-        _fail_discover("Error: No files to analyze", quiet)
-    return files
+            _fail_discover("Error: No files to analyze", quiet)
+        return files
+    if single_file is not None:
+        return [single_file] if single_file.exists() else []
+    scan_exts = set(ts_engine.EXT_LANG) | {".py"}
+    files = gitignore_filter.walk_files(
+        root, extensions=scan_exts, exclude_dirs=_EXCLUDE_DIRS, respect_gitignore=True,
+    )
+    return [f for f in files if f.exists()]
 
 
 def _run_update_baseline(root: Path, files: list[Path], timeout: int) -> None:
@@ -162,6 +165,14 @@ def _run_update_baseline(root: Path, files: list[Path], timeout: int) -> None:
     sec = security_bridge.run_semgrep(files, timeout=timeout)
     path = security_bridge.write_baseline(root, sec)
     print(f"Baseline written: {path.relative_to(root).as_posix()} ({len(sec)} findings suppressed going forward)")
+
+
+def _apply_optional_sast(report: SlopReport, root: Path, files: list[Path], args: argparse.Namespace) -> None:
+    if args.no_security or not files:
+        return
+    import security_bridge
+    if not merge_security_findings(report, root, files, security_bridge, timeout=args.security_timeout):
+        print("  (opengrep/semgrep not installed — using built-in SAST; see https://github.com/opengrep/opengrep/releases)", file=sys.stderr)
 
 
 def _run_analysis(
@@ -191,11 +202,7 @@ def _run_analysis(
         merged.extend(custom_rules.scan_custom_rules(root, files, cfg))
     report.findings = merged
     _rescore(report, root)
-
-    if not args.no_security:
-        import security_bridge
-        if not merge_security_findings(report, root, files, security_bridge, timeout=args.security_timeout):
-            print("  (opengrep/semgrep not installed — using built-in SAST; see https://github.com/opengrep/opengrep/releases)", file=sys.stderr)
+    _apply_optional_sast(report, root, files, args)
     return report
 
 

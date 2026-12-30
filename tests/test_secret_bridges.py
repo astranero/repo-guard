@@ -373,6 +373,131 @@ class TestCheckRunnerSecretBridgeIntegration(unittest.TestCase):
             self.assertNotIn(RAW_GH, json.dumps(findings))
             self.assertTrue(ctx["gate_failed"])
 
+    def test_leaks_cli_uses_dot_arg_and_normalizes_absolute_and_stripped_paths(self) -> None:
+        import bridge_registry as br
+        import secret_bridges as sb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            abs_p = (root / "src" / "app.py").as_posix()
+            res_p = (root.resolve() / "src" / "app.py").as_posix()
+            stripped_p = res_p.lstrip("/")
+
+            self.assertEqual(sb._normalize_leaks_path(abs_p, root), "src/app.py")
+            self.assertEqual(sb._normalize_leaks_path(res_p, root), "src/app.py")
+            self.assertEqual(sb._normalize_leaks_path(stripped_p, root), "src/app.py")
+            self.assertEqual(sb._normalize_leaks_path("./src/app.py", root), "src/app.py")
+            fake_root = Path("/Users/esta/proj")
+            self.assertEqual(sb._normalize_leaks_path("Users/esta/proj/src/foo.py", fake_root), "src/foo.py")
+
+            payload = json.dumps({
+                "findings": [
+                    {"RuleID": "github-pat", "File": abs_p, "StartLine": 3, "Secret": RAW_GH, "Description": "gh"},
+                    {"RuleID": "github-pat", "File": stripped_p, "StartLine": 4, "Secret": RAW_GH, "Description": "gh"},
+                ],
+            })
+            fake_bl = mock.Mock(returncode=1, stdout=payload, stderr="")
+            with mock.patch("shutil.which", side_effect=lambda n: "/opt/bin/betterleaks" if n == "betterleaks" else None), \
+                 mock.patch("subprocess.run", return_value=fake_bl) as run_mock:
+                res = sb.scan_secrets(root, policy=br.BridgePolicy(mode="auto"), scan_history=False)
+
+            argv = run_mock.call_args.args[0]
+            self.assertEqual(argv[:3], ["/opt/bin/betterleaks", "filesystem", "."])
+            self.assertEqual([h["file"] for h in res.findings], ["src/app.py", "src/app.py"])
+
+            fake_gl = mock.Mock(returncode=1, stdout=payload, stderr="")
+            with mock.patch("shutil.which", side_effect=lambda n: "/opt/bin/gitleaks" if n == "gitleaks" else None), \
+                 mock.patch("subprocess.run", return_value=fake_gl) as gl_mock:
+                gl_res = sb.scan_secrets(root, policy=br.BridgePolicy(mode="auto"), scan_history=False)
+            self.assertEqual(gl_mock.call_args.args[0][:3], ["/opt/bin/gitleaks", "dir", "."])
+            self.assertEqual([h["file"] for h in gl_res.findings], ["src/app.py", "src/app.py"])
+
+    def test_enrich_check_secrets_scopes_to_diff_and_honors_ignore_paths_and_empty_diff_head(self) -> None:
+        import ai_repo_cli
+        import bridge_registry as br
+        import check_runner
+        import secret_bridges as sb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for cmd in (
+                ["git", "init", "-q", "-b", "main"],
+                ["git", "config", "user.email", "t@example.invalid"],
+                ["git", "config", "user.name", "t"],
+                ["git", "config", "commit.gpgsign", "false"],
+            ):
+                subprocess.run(cmd, cwd=root, check=True, capture_output=True)
+            (root / "README.md").write_text("# Demo\nRun tests with `pytest`.\n", encoding="utf-8")
+            (root / "AGENTS.md").write_text("# Agents\n- Run `pytest` after edits.\n", encoding="utf-8")
+            (root / "unchanged.py").write_text("X = 1\n", encoding="utf-8")
+            (root / "tests").mkdir()
+            (root / "tests" / "test_fixture.py").write_text("def test_ok():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+            (root / ".repo-guard.yml").write_text("security:\n  ignore_paths:\n    - tests/\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=root, check=True, capture_output=True)
+
+            # Empty --diff HEAD MUST return passed: True with 0 detector crashes and 0 unrelated secret hits
+            fake_payload = json.dumps({
+                "findings": [
+                    {"RuleID": "github-pat", "File": "unchanged.py", "StartLine": 1, "Secret": RAW_GH, "Description": "gh"},
+                    {"RuleID": "github-pat", "File": "tests/test_fixture.py", "StartLine": 1, "Secret": RAW_GH, "Description": "gh"},
+                ],
+            })
+            fake_bl = mock.Mock(returncode=1, stdout=fake_payload, stderr="")
+            real_run = subprocess.run
+
+            def _only_bl(argv, *a, **kw):
+                if argv and "betterleaks" in str(argv[0]):
+                    return fake_bl
+                return real_run(argv, *a, **kw)
+
+            import io
+            from contextlib import redirect_stdout
+            buf = io.StringIO()
+            with mock.patch("shutil.which", side_effect=lambda n: "/opt/bin/betterleaks" if n == "betterleaks" else None), \
+                 mock.patch("subprocess.run", side_effect=_only_bl), \
+                 redirect_stdout(buf):
+                rc = ai_repo_cli.cmd_check([str(root), "--no-sca", "--diff", "HEAD", "--format", "json"])
+            out_data = json.loads(buf.getvalue())
+            self.assertEqual(rc, 0, out_data)
+            self.assertTrue(out_data["passed"], out_data["gate"])
+            self.assertEqual(out_data["gate"]["reasons"], [])
+            self.assertEqual(out_data["findings"], [])
+
+            # Non-empty diff scopes secret bridge hits strictly to changed files AND honors .repo-guard.yml ignore_paths
+            (root / "changed.py").write_text("Z = 3\n", encoding="utf-8")
+            subprocess.run(["git", "add", "changed.py"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-q", "-m", "add changed"], cwd=root, check=True, capture_output=True)
+
+            diff_payload = json.dumps({
+                "findings": [
+                    {"RuleID": "github-pat", "File": "unchanged.py", "StartLine": 1, "Secret": RAW_GH, "Description": "gh"},
+                    {"RuleID": "github-pat", "File": "changed.py", "StartLine": 1, "Secret": RAW_GH, "Description": "gh"},
+                    {"RuleID": "github-pat", "File": "tests/test_fixture.py", "StartLine": 1, "Secret": RAW_GH, "Description": "gh"},
+                ],
+            })
+            parsed_diff, _ = check_runner.parse_check_args([str(root), "--no-sca", "--diff", "HEAD~1..HEAD"])
+            receipts: list[dict] = []
+            fake_diff_bl = mock.Mock(returncode=1, stdout=diff_payload, stderr="")
+
+            def _only_diff_bl(argv, *a, **kw):
+                if argv and "betterleaks" in str(argv[0]):
+                    return fake_diff_bl
+                return real_run(argv, *a, **kw)
+
+            with mock.patch("shutil.which", side_effect=lambda n: "/opt/bin/betterleaks" if n == "betterleaks" else None), \
+                 mock.patch("subprocess.run", side_effect=_only_diff_bl):
+                diff_hits = sb.enrich_check_secrets(root, parsed_diff, br.BridgePolicy(mode="auto"), receipts)
+            self.assertEqual([h["file"] for h in diff_hits], ["changed.py"])
+
+            # Full scan (no diff) honors .repo-guard.yml ignore_paths (drops tests/fixture.py, keeps unchanged.py & changed.py)
+            parsed_full, _ = check_runner.parse_check_args([str(root), "--no-sca"])
+            receipts_full: list[dict] = []
+            with mock.patch("shutil.which", side_effect=lambda n: "/opt/bin/betterleaks" if n == "betterleaks" else None), \
+                 mock.patch("subprocess.run", side_effect=_only_diff_bl):
+                full_hits = sb.enrich_check_secrets(root, parsed_full, br.BridgePolicy(mode="auto"), receipts_full)
+            self.assertEqual(sorted(h["file"] for h in full_hits), ["changed.py", "unchanged.py"])
+
 
 if __name__ == "__main__":
     unittest.main()
