@@ -98,9 +98,9 @@ _CI_WORKFLOW_TEMPLATE = (
     "jobs:\n  quality:\n    runs-on: ubuntu-latest\n"
     "    permissions:\n      contents: read\n      pull-requests: write\n"
     "    steps:\n"
-    "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\n"
+    "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
     "        with:\n          fetch-depth: 0\n          persist-credentials: false\n\n"
-    "      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5\n"
+    "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0\n"
     "        with:\n          python-version: '3.12'\n\n"
     "      - name: Install repo-guard\n        run: |\n"
     "          pip install --quiet uv\n          uv tool install repo-guard\n"
@@ -117,7 +117,7 @@ _CI_WORKFLOW_TEMPLATE = (
     '          repo-guard check . \\\n            --diff "origin/$BASE_REF...HEAD" \\\n'
     '            --threshold "$THRESHOLD" \\\n            2>&1 | tee check_output.txt\n\n'
     "      - name: Comment on the pull request\n        if: always()\n"
-    "        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7\n"
+    "        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0\n"
     "        with:\n          script: |\n            const fs = require('fs');\n"
     "            if (!fs.existsSync('check_output.txt')) return;\n"
     "            const output = fs.readFileSync('check_output.txt', 'utf8');\n"
