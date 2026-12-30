@@ -95,7 +95,7 @@ _CI_WORKFLOW_TEMPLATE = (
     "name: AI Quality Check\n\n"
     "on:\n  pull_request:\n    branches: [main, master, dev]\n\n"
     "permissions:\n  contents: read\n\n"
-    "jobs:\n  quality:\n    runs-on: ubuntu-latest\n"
+    "jobs:\n  quality:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n"
     "    permissions:\n      contents: read\n      pull-requests: write\n"
     "    steps:\n"
     "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
@@ -116,7 +116,7 @@ _CI_WORKFLOW_TEMPLATE = (
     '          THRESHOLD: "__THRESHOLD__"\n        run: |\n          set -o pipefail\n'
     '          repo-guard check . \\\n            --diff "origin/$BASE_REF...HEAD" \\\n'
     '            --threshold "$THRESHOLD" \\\n            2>&1 | tee check_output.txt\n\n'
-    "      - name: Comment on the pull request\n        if: always()\n"
+    "      - name: Comment on the pull request\n        if: always() && github.event.pull_request.head.repo.full_name == github.repository\n"
     "        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0\n"
     "        with:\n          script: |\n            const fs = require('fs');\n"
     "            if (!fs.existsSync('check_output.txt')) return;\n"
@@ -475,7 +475,7 @@ def _scaffold_python(target: Path, name: str) -> None:
     if shutil.which("uv"):
         subprocess.run(
             ["uv", "init", name, "--app", "--python", "3.12"],
-            cwd=target.parent, capture_output=True, check=False,
+            cwd=target.parent, capture_output=True, timeout=60, check=False,
         )
         (target / "src").mkdir(parents=True, exist_ok=True)
         (target / "tests").mkdir(parents=True, exist_ok=True)
@@ -500,7 +500,7 @@ def _scaffold_typescript(target: Path, name: str) -> None:
     (target / "src").mkdir(parents=True, exist_ok=True)
     (target / "tests").mkdir(parents=True, exist_ok=True)
     if shutil.which("npm"):
-        subprocess.run(["npm", "init", "-y"], cwd=target, capture_output=True, check=False)
+        subprocess.run(["npm", "init", "-y"], cwd=target, capture_output=True, timeout=60, check=False)
         print("  ✓ TypeScript project (npm init)")
     else:
         (target / "package.json").write_text("{}\n", encoding="utf-8")
@@ -511,7 +511,7 @@ def _scaffold_typescript(target: Path, name: str) -> None:
 def _scaffold_rust(target: Path, name: str) -> None:
     """Scaffold a starter Rust project."""
     if shutil.which("cargo"):
-        subprocess.run(["cargo", "init", str(target)], capture_output=True, check=False)
+        subprocess.run(["cargo", "init", str(target)], capture_output=True, timeout=60, check=False)
         print("  ✓ Rust project (cargo init)")
         return
     (target / "src").mkdir(parents=True, exist_ok=True)
@@ -527,7 +527,7 @@ def _scaffold_go(target: Path, name: str) -> None:
     """Scaffold a starter Go project."""
     (target / "src").mkdir(parents=True, exist_ok=True)
     if shutil.which("go"):
-        subprocess.run(["go", "mod", "init", name], cwd=target, capture_output=True, check=False)
+        subprocess.run(["go", "mod", "init", name], cwd=target, capture_output=True, timeout=60, check=False)
         print("  ✓ Go project (go mod init)")
         return
     (target / "go.mod").write_text(f"module {name}\n\ngo 1.23\n", encoding="utf-8")

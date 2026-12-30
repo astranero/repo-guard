@@ -7,7 +7,7 @@ import sqlite3, statistics, tempfile, time, tracemalloc, urllib.parse
 from pathlib import Path
 from typing import Any
 
-DEFAULT_FLEET_DB, DEFAULT_CUTOFF_DATE = Path(".repo-guard") / "fleet.sqlite", "2025-01-01"
+DEFAULT_FLEET_DB, DEFAULT_CUTOFF_DATE = Path.home() / ".cache" / "repo-guard" / "fleet.sqlite", "2025-01-01"
 _CWE_RE, _PKG_SPEC_RE = re.compile(r"\b(CWE-\d+)\b", re.IGNORECASE), re.compile(r"^\s*(@?[^@\s]+?)(?:@(>=|<=|==|>|<)?\s*([^\s]+))?\s*$")
 _SARIF_SEV, _VER_OPS = {"error": "high", "warning": "medium", "note": "low", "none": "info"}, {">=": operator.ge, "<=": operator.le, "==": operator.eq, ">": operator.gt, "<": operator.lt}
 _TRUE_STRS = frozenset({"1", "true", "yes", "reachable", "reachable function", "reachable dependency", "reachable by inclusion"})
@@ -178,10 +178,16 @@ class FleetStore:
     def __init__(self, db_path: Path | str = DEFAULT_FLEET_DB) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), timeout=5.0)
-        self._conn.row_factory = sqlite3.Row
-        for stmt in ("PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL", "PRAGMA busy_timeout=5000", *_SCHEMA_SQL): self._conn.execute(stmt)
-        self._conn.commit()
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        try:
+            conn.row_factory = sqlite3.Row
+            for stmt in ("PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL", *_SCHEMA_SQL):
+                conn.execute(stmt)
+            conn.commit()
+        except Exception:
+            conn.close()
+            raise
+        self._conn = conn
     def close(self) -> None:
         """Close the SQLite connection."""
         self._conn.close()

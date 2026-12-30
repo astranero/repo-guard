@@ -267,10 +267,22 @@ def _repomem_db_path(root: Path) -> Path:
     return security_feeds.cache_root() / "repomem" / f"{repo_hash}.sqlite"
 
 
+def _open_repomem_sqlite(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
+
 def _ensure_repomem_db(root: Path, head_sha: str, max_commits: int = 300) -> Path:
     db_path = _repomem_db_path(root)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+    with contextlib.closing(_open_repomem_sqlite(db_path)) as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
         conn.execute("CREATE TABLE IF NOT EXISTS episodes (sha TEXT, msg TEXT, file TEXT)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_ep_file ON episodes(file)")
@@ -317,7 +329,7 @@ def query_repomem(
     q_tokens = _tokenize_query(query)
     scores: Counter[str] = Counter()
     recent_msgs: dict[str, list[str]] = {}
-    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+    with contextlib.closing(_open_repomem_sqlite(db_path)) as conn:
         for msg, fpath in conn.execute("SELECT msg, file FROM episodes"):
             tokens = _tokenize_query(f"{msg} {fpath}")
             overlap = len(q_tokens & tokens)

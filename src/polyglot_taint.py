@@ -453,10 +453,17 @@ def _barrel(tgt: str, sym: str, gs: dict[str, FileStackGraph], seen: set[tuple[s
     if hit := ex.get(sym): return _barrel(hit.split(":", 2)[1], hit.split(":", 2)[2], gs, seen, d + 1) if hit.startswith("reexport:") else hit
     return next((x for k, v in ex.items() if k.startswith("*:") and v.startswith("reexport_star:") and (x := _barrel(v.split(":", 1)[1], sym, gs, seen, d + 1))), "")
 def _find_meth(cls: str, meth: str, ctx: dict[str, Any]) -> FunctionTaintSummary | None:
-    bases, seen, q = {k: v for g in ctx["gs"].values() for k, v in g.meta["bases"].items()}, [], [cls]
+    meths = ctx.setdefault("meths", {(s.meta["cls"], s.symbol_id.rsplit(".", 1)[-1]): s for s in ctx["by"].values() if s.meta["cls"] and "." in s.symbol_id})
+    if (hit := meths.get((cls, meth))) is not None: return hit
+    bases = ctx.setdefault("bases", {k: v for g in ctx["gs"].values() for k, v in g.meta["bases"].items()})
+    if cls not in bases: return None
+    seen, q = {cls}, list(bases.get(cls, ()))
     while q:
-        if (c := q.pop(0)) and c not in seen: seen.append(c); q.extend(bases.get(c, []))
-    return next((s for b in seen for s in ctx["by"].values() if s.meta["cls"] == b and s.symbol_id.endswith(f".{meth}")), None)
+        if not (c := q.pop(0)) or c in seen: continue
+        seen.add(c)
+        if (hit := meths.get((c, meth))) is not None: return hit
+        q.extend(bases.get(c, ()))
+    return None
 def _resolve_go_dir(gdir: str, sym: str, ctx: dict[str, Any]) -> FunctionTaintSummary | None:
     return next((ctx["by"][gg.exports[sym]] for gf, gg in ctx["gs"].items() if gg.lang == "go" and Path(gf).parent.as_posix().lstrip(".") == gdir and sym in gg.exports and gg.exports[sym] in ctx["by"]), None)
 def _resolve_qual(caller: FunctionTaintSummary, head: str, tail: str, ctx: dict[str, Any]) -> FunctionTaintSummary | None:
@@ -573,11 +580,18 @@ def _solve(sums: list[FunctionTaintSummary], ctx: dict[str, Any], max_iters: int
     for s in sums: _emit_caller(s, ctx, seen, findings)
     return findings
 
+def _build_ctx(gs: dict[str, FileStackGraph], sums: list[FunctionTaintSummary], max_hops: int) -> dict[str, Any]:
+    return {
+        "gs": gs, "by": {s.symbol_id: s for s in sums}, "ch": {}, "ps": {}, "cnt": set(), "res": 0, "unres": 0, "mh": max_hops,
+        "bases": {k: v for g in gs.values() for k, v in g.meta["bases"].items()},
+        "meths": {(s.meta["cls"], s.symbol_id.rsplit(".", 1)[-1]): s for s in sums if s.meta["cls"] and "." in s.symbol_id},
+    }
+
 def analyze_polyglot_taint(root: Path | str, *, max_hops: int = 6, max_iters: int = 3) -> dict[str, Any]:
     """Run file-incremental Stack-Graph & bounded cross-file taint analysis across Python, TS/JS, Go, and Rust."""
     tp = Path(root).expanduser().resolve()
     files = [fp for fp in gitignore_filter.walk_files(tp, extensions=_SCAN_EXTS, exclude_dirs=_EXCL, respect_gitignore=True) if not _is_test(fp.relative_to(tp).as_posix())]
     cfg = _load_repo_cfg(tp, files); gs = {g.file: g for fp in files if (g := build_file_stack_graph(fp, tp, cfg)) is not None}; sums = [s for g in gs.values() for s in g.summaries]
-    ctx: dict[str, Any] = {"gs": gs, "by": {s.symbol_id: s for s in sums}, "ch": {}, "ps": {}, "cnt": set(), "res": 0, "unres": 0, "mh": max_hops}
+    ctx = _build_ctx(gs, sums, max_hops)
     findings = _solve(sums, ctx, max_iters); bh = _boundary(gs, sums, ctx)
     return {"findings": findings, "files_scanned": len(gs), "functions_summarized": len(sums), "cross_file_count": sum(1 for f in findings if len({h["file"] for h in f.get("taint_trace", [])}) >= 2), "unresolved_calls_count": ctx["unres"], "call_resolution_pct": bh["call_resolution_pct"], "boundary_honesty": bh}

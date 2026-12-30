@@ -146,6 +146,7 @@ class AnalysisCache:
         self.enabled = is_cache_enabled() if enabled is None else enabled
         self._conn: sqlite3.Connection | None = None
         self._pending: list[tuple[str, str, int]] = []
+        self._touched: dict[str, int] = {}
         self.hits = 0
         self.misses = 0
         if self.enabled:
@@ -155,8 +156,11 @@ class AnalysisCache:
         conn: sqlite3.Connection | None = None
         try:
             db_path = _cache_db_path()
+            is_new = not db_path.exists()
             conn = sqlite3.connect(str(db_path), timeout=3.0)
             conn.execute("PRAGMA busy_timeout=3000")
+            if is_new:
+                conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute(
@@ -168,6 +172,7 @@ class AnalysisCache:
                 )
                 """
             )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_file_findings_last_used ON file_findings(last_used)")
             self._conn = conn
         except (sqlite3.Error, OSError) as exc:
             _LOGGER.debug("SQLite analysis cache unavailable: %s", exc)
@@ -207,6 +212,7 @@ class AnalysisCache:
                 self.misses += 1
                 return None
             self.hits += 1
+            self._touched[key] = int(time.time())
             return _deserialize_findings(row[0])
         except (sqlite3.Error, json.JSONDecodeError, ValueError, IndexError, TypeError) as exc:
             _LOGGER.debug("SQLite cache read failed for %s: %s", key, exc)
@@ -222,17 +228,23 @@ class AnalysisCache:
             _LOGGER.debug("SQLite cache serialize skipped for %s: %s", key, exc)
 
     def flush(self) -> None:
-        """Commit queued writes and prune oldest entries if cache exceeds cap."""
-        if self._conn is None or not self._pending:
+        """Commit queued writes and LRU touches, and prune oldest entries if cache exceeds cap."""
+        if self._conn is None or (not self._pending and not self._touched):
             return
         try:
             with self._conn:
-                self._conn.executemany(
-                    "INSERT OR REPLACE INTO file_findings (cache_key, payload, last_used) "
-                    "VALUES (?, ?, ?)",
-                    self._pending,
-                )
+                if self._pending:
+                    self._conn.executemany(
+                        "INSERT OR REPLACE INTO file_findings (cache_key, payload, last_used) VALUES (?, ?, ?)",
+                        self._pending,
+                    )
+                if self._touched:
+                    self._conn.executemany(
+                        "UPDATE file_findings SET last_used = ? WHERE cache_key = ?",
+                        [(ts, k) for k, ts in self._touched.items()],
+                    )
             self._pending.clear()
+            self._touched.clear()
             count_row = self._conn.execute("SELECT COUNT(*) FROM file_findings").fetchone()
             if count_row and count_row[0] > _MAX_ENTRIES:
                 excess = int(count_row[0]) - _MAX_ENTRIES + 2000
@@ -245,6 +257,7 @@ class AnalysisCache:
         except (sqlite3.Error, OSError) as exc:
             _LOGGER.debug("SQLite cache flush failed: %s", exc)
             self._pending.clear()
+            self._touched.clear()
 
     def close(self) -> None:
         """Flush pending entries and close the SQLite connection."""

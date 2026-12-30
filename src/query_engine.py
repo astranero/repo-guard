@@ -88,15 +88,19 @@ def _default_db_path() -> Path:
 def _open_sqlite(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=5.0, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.execute("PRAGMA mmap_size=67108864")
-    conn.execute("CREATE TABLE IF NOT EXISTS files (file_id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, mtime_ns INTEGER NOT NULL, content_hash TEXT NOT NULL, durability INTEGER NOT NULL)")
-    conn.execute("CREATE TABLE IF NOT EXISTS query_memo (qkey TEXT PRIMARY KEY, verified_at INTEGER NOT NULL, changed_at INTEGER NOT NULL, value_hash TEXT NOT NULL, deps_json TEXT NOT NULL, durability INTEGER NOT NULL)")
-    conn.execute("CREATE TABLE IF NOT EXISTS blobs (bkey TEXT PRIMARY KEY, payload BLOB NOT NULL)")
-    conn.commit()
-    return conn
+    try:
+        for stmt in (
+            "PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL", "PRAGMA mmap_size=67108864",
+            "CREATE TABLE IF NOT EXISTS files (file_id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, mtime_ns INTEGER NOT NULL, content_hash TEXT NOT NULL, durability INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS query_memo (qkey TEXT PRIMARY KEY, verified_at INTEGER NOT NULL, changed_at INTEGER NOT NULL, value_hash TEXT NOT NULL, deps_json TEXT NOT NULL, durability INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS blobs (bkey TEXT PRIMARY KEY, payload BLOB NOT NULL)",
+        ):
+            conn.execute(stmt)
+        conn.commit()
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 class HybridStore:
     """SQLite WAL metadata store with single-writer lock and optional LMDB blob tier."""

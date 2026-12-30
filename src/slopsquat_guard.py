@@ -93,41 +93,59 @@ def _parse_iso_days_ago(raw: str | None) -> int | None:
 
 
 _MAX_REGISTRY_BYTES = 4 * 1024 * 1024
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_NPM_COMPACT_ACCEPT = "application/vnd.npm.install-v1+json, application/json;q=0.5"
+_PYPI_SIMPLE_ACCEPT = "application/vnd.pypi.simple.v1+json"
+
+
+def _read_https_response(resp: http.client.HTTPResponse, max_bytes: int) -> tuple[int, dict[str, Any] | None, str]:
+    status = int(resp.status)
+    if status in _REDIRECT_STATUSES:
+        return status, None, str(resp.getheader("Location") or "").strip()
+    cl_raw = resp.getheader("Content-Length")
+    if cl_raw and cl_raw.isdigit() and int(cl_raw) > max_bytes:
+        return 413, None, ""
+    raw_bytes = resp.read(max_bytes + 1)
+    if len(raw_bytes) > max_bytes:
+        return 413, None, ""
+    return (status, json.loads(raw_bytes.decode("utf-8", errors="replace")), "") if status == 200 else (status, None, "")
+
+
+def _https_fetch_once(url: str, timeout: float, max_bytes: int, accept: str) -> tuple[int, dict[str, Any] | None, str]:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return 0, None, ""
+    target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    conn = http.client.HTTPSConnection(  # nosemgrep: python.lang.security.audit.httpsconnection-detected.httpsconnection-detected
+        parsed.hostname, parsed.port or 443, timeout=timeout, context=ssl.create_default_context(),
+    )
+    try:
+        conn.request("GET", target, headers={"User-Agent": "repo-guard-slopsquat/4.0", "Accept": accept})
+        return _read_https_response(conn.getresponse(), max_bytes)
+    except (http.client.HTTPException, OSError, ValueError) as exc:
+        _LOG.debug("Registry HTTPS request to %s failed: %s", url, exc)
+        return 0, None, ""
+    finally:
+        conn.close()
 
 
 def _http_get_json(
     url: str, timeout: float = 4.0, *, max_bytes: int = _MAX_REGISTRY_BYTES,
+    accept: str = "application/json", max_redirects: int = 3,
 ) -> tuple[int, dict[str, Any] | None]:
-    """Fetch JSON strictly over HTTPS (blocks file:// and custom schemes); returns `(status, data)`."""
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname:
-        return 0, None
-    target = parsed.path or "/"
-    if parsed.query:
-        target = f"{target}?{parsed.query}"
-    conn = http.client.HTTPSConnection(  # nosemgrep: python.lang.security.audit.httpsconnection-detected.httpsconnection-detected
-        parsed.hostname, parsed.port or 443, timeout=timeout, context=ssl.create_default_context()
-    )
-    status: int = 0
-    payload: dict[str, Any] | None = None
-    try:
-        conn.request("GET", target, headers={"User-Agent": "repo-guard-slopsquat/3.0", "Accept": "application/json"})
-        resp = conn.getresponse()
-        status = int(resp.status)
-        cl_raw = resp.getheader("Content-Length")
-        if cl_raw and cl_raw.isdigit() and int(cl_raw) > max_bytes:
-            return 413, None
-        raw_bytes = resp.read(max_bytes + 1)
-        if len(raw_bytes) > max_bytes:
-            return 413, None
-        if status == 200:
-            payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-    except (http.client.HTTPException, OSError, ValueError) as exc:
-        _LOG.debug("Registry HTTPS request to %s failed: %s", url, exc)
-        status, payload = 0, None
-    finally:
-        conn.close()
-    return status, payload
+    """Fetch JSON strictly over HTTPS following up to 3 HTTPS redirects; returns `(status, data)`."""
+    cur_url = url
+    for _ in range(max(0, max_redirects) + 1):
+        status, payload, location = _https_fetch_once(cur_url, timeout, max_bytes, accept)
+        if status not in _REDIRECT_STATUSES:
+            return status, payload
+        if not location:
+            return 0, None
+        nxt = urllib.parse.urljoin(cur_url, location)
+        if urllib.parse.urlparse(nxt).scheme != "https":
+            return 0, None
+        cur_url = nxt
+    return 0, None
 
 
 def _extract_pypi_earliest_upload(releases: dict[str, Any]) -> str | None:
@@ -159,17 +177,27 @@ def _parse_pypi_response(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _parse_npm_response(payload: dict[str, Any]) -> dict[str, Any]:
-    """Parse npm registry metadata into a normalized package reputation record."""
-    times = payload.get("time") or {}
-    created = times.get("created")
-    has_repo = bool(payload.get("repository") or payload.get("homepage"))
+def _parse_pypi_simple_response(payload: dict[str, Any]) -> dict[str, Any]:
+    files = payload.get("files") if isinstance(payload.get("files"), list) else []
+    dates = [str(f.get("upload-time")) for f in files if isinstance(f, dict) and f.get("upload-time")]
     return {
-        "checked": True,
-        "exists": True,
+        "checked": True, "exists": True, "abbreviated": True,
+        "age_days": _parse_iso_days_ago(min(dates) if dates else None),
+        "version_count": len(files), "has_repo_url": bool(len(files) >= 5),
+    }
+
+
+def _parse_npm_response(payload: dict[str, Any]) -> dict[str, Any]:
+    """Parse npm full or compact `install-v1` packument into a normalized reputation record."""
+    times = payload.get("time") or {}
+    created = times.get("created") if isinstance(times, dict) else None
+    versions = payload.get("versions") or {}
+    abbreviated = not bool(times)
+    has_repo = bool(payload.get("repository") or payload.get("homepage") or (abbreviated and len(versions) >= 5))
+    return {
+        "checked": True, "exists": True, "abbreviated": abbreviated,
         "age_days": _parse_iso_days_ago(str(created) if created else None),
-        "version_count": len(payload.get("versions") or {}),
-        "has_repo_url": has_repo,
+        "version_count": len(versions), "has_repo_url": has_repo,
     }
 
 
@@ -185,13 +213,20 @@ def _parse_crates_response(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _fetch_registry_info(url: str, parser: Any, timeout: float) -> dict[str, Any]:
+def _registry_error_note(status: int) -> str:
+    if status == 413: return "registry payload exceeded 4 MB size cap (HTTP 413)"
+    if status == 429: return "registry rate-limited request (HTTP 429)"
+    if status >= 500: return f"registry server error (HTTP {status})"
+    return "registry unreachable (offline/DNS/TLS/timeout)" if status == 0 else f"unexpected HTTP status {status}"
+
+
+def _fetch_registry_info(url: str, parser: Any, timeout: float, *, accept: str = "application/json") -> dict[str, Any]:
     """Fetch HTTPS registry JSON and normalize HTTP 404 / 200 / error states."""
-    status, payload = _http_get_json(url, timeout=timeout)
+    status, payload = _http_get_json(url, timeout=timeout, accept=accept) if accept != "application/json" else _http_get_json(url, timeout=timeout)
     if status == 404:
         return {"checked": True, "exists": False}
     if status != 200 or not isinstance(payload, dict):
-        return {"checked": False, "exists": None}
+        return {"checked": False, "exists": None, "status": status, "error": _registry_error_note(status)}
     return parser(payload)
 
 
@@ -200,12 +235,15 @@ def _query_registry(ecosystem: str, name: str, timeout: float = 4.0) -> dict[str
     eco = ecosystem.lower()
     quoted = urllib.parse.quote(name, safe="@/")
     if eco == "pypi":
-        return _fetch_registry_info(f"https://pypi.org/pypi/{quoted}/json", _parse_pypi_response, timeout)
+        res = _fetch_registry_info(f"https://pypi.org/pypi/{quoted}/json", _parse_pypi_response, timeout)
+        if not res.get("checked") and res.get("status") == 413:
+            return _fetch_registry_info(f"https://pypi.org/simple/{quoted}/", _parse_pypi_simple_response, timeout, accept=_PYPI_SIMPLE_ACCEPT)
+        return res
     if eco == "npm":
-        return _fetch_registry_info(f"https://registry.npmjs.org/{quoted}", _parse_npm_response, timeout)
+        return _fetch_registry_info(f"https://registry.npmjs.org/{quoted}", _parse_npm_response, timeout, accept=_NPM_COMPACT_ACCEPT)
     if eco in ("cargo", "crates", "crates.io", "rust"):
         return _fetch_registry_info(f"https://crates.io/api/v1/crates/{quoted}", _parse_crates_response, timeout)
-    return {"checked": False, "exists": None}
+    return {"checked": False, "exists": None, "error": f"unsupported ecosystem {ecosystem!r}"}
 
 
 def _normalize_ecosystem(ecosystem: str) -> str:
@@ -280,6 +318,8 @@ def _evaluate_existing_package(
             [f"Package '{pkg}' is {age}d old (< {cooldown_days}d release-age cooldown) — verify maintainer before installing."],
         )
     if age is None:
+        if reg_info.get("abbreviated") and int(reg_info.get("version_count") or 0) >= 5:
+            return current_verdict, [], []
         next_verdict = "warn" if current_verdict == "allow" else current_verdict
         return next_verdict, [], [f"Package '{pkg}' has no verified release timestamp (cannot confirm {cooldown_days}d cooldown)."]
     if not has_repo:
@@ -307,6 +347,19 @@ def _evaluate_live_registry(
     return reg_info, verdict, [], [], False
 
 
+def _is_valid_pkg(pkg: str) -> bool:
+    return bool(pkg) and ".." not in pkg and bool(_VALID_PKG_RE.match(pkg))
+
+
+def _unverified_warning(eco_norm: str, allow_network: bool, reg_info: dict[str, Any]) -> str:
+    if not allow_network:
+        return "Live registry verification was skipped (allow_network=False); package existence and release age are unverified."
+    if eco_norm not in ("PyPI", "npm", "crates.io"):
+        return f"Live registry verification is not supported for ecosystem '{eco_norm}'; package is unverified."
+    detail = str(reg_info.get("error") or "network or registry error")
+    return f"Live {eco_norm} registry check could not complete ({detail}); package existence and release-age cooldown are unverified."
+
+
 def verify_package(
     ecosystem: str,
     name: str,
@@ -320,51 +373,34 @@ def verify_package(
 
     eco_norm = _normalize_ecosystem(ecosystem)
     pkg = (name or "").strip()
-    if not pkg or ".." in pkg or not _VALID_PKG_RE.match(pkg):
-        return {
-            "ecosystem": eco_norm, "package": pkg, "safe": False, "verdict": "block",
-            "reasons": ["Invalid or malformed package name."], "registry_checked": False,
-        }
-
+    if not _is_valid_pkg(pkg):
+        return {"ecosystem": eco_norm, "package": pkg, "safe": False, "verdict": "block", "reasons": ["Invalid or malformed package name."], "registry_checked": False}
     reasons: list[str] = []
     warnings: list[str] = []
     verdict = "allow"
-
-    # 1. Offline typosquatting check
     suspect = sbom.find_typosquat_match(eco_norm, pkg)
     if suspect:
         verdict = "block"
         reasons.append(f"Potential slopsquatting/typosquatting of popular {eco_norm} package '{suspect}'.")
-
-    # 2. Offline cross-ecosystem hallucination check
     offline_warn = _check_offline_cross_collision(eco_norm, pkg)
     cross_collision = offline_warn is not None
     if offline_warn:
         warnings.append(offline_warn)
-
-    # 3. Live registry check (cached 24h)
     reg_info: dict[str, Any] = {"checked": False, "exists": None}
     if allow_network and eco_norm in ("PyPI", "npm", "crates.io"):
-        reg_info, verdict, live_reasons, live_warnings, adj_collision = _evaluate_live_registry(
-            eco_norm, pkg, cooldown_days, timeout, verdict,
-        )
+        reg_info, verdict, live_reasons, live_warnings, adj_collision = _evaluate_live_registry(eco_norm, pkg, cooldown_days, timeout, verdict)
         reasons.extend(live_reasons)
         warnings.extend(live_warnings)
-        cross_collision = cross_collision or adj_collision
-
+        cross_collision = bool(cross_collision | adj_collision)
+    if verdict == "allow" and not reg_info.get("checked"):
+        verdict = "unverified"
+        warnings.append(_unverified_warning(eco_norm, allow_network, reg_info))
     return {
-        "ecosystem": eco_norm,
-        "package": pkg,
-        "safe": verdict == "allow",
-        "verdict": verdict,
-        "suspected_target": suspect,
-        "cross_ecosystem_collision": cross_collision,
-        "registry_checked": bool(reg_info.get("checked")),
-        "exists": reg_info.get("exists"),
-        "age_days": reg_info.get("age_days"),
-        "has_repo_url": reg_info.get("has_repo_url"),
-        "reasons": reasons,
-        "warnings": warnings,
+        "ecosystem": eco_norm, "package": pkg, "safe": verdict == "allow", "verdict": verdict,
+        "suspected_target": suspect, "cross_ecosystem_collision": cross_collision,
+        "registry_checked": bool(reg_info.get("checked")), "exists": reg_info.get("exists"),
+        "age_days": reg_info.get("age_days"), "has_repo_url": reg_info.get("has_repo_url"),
+        "reasons": reasons, "warnings": warnings,
     }
 
 

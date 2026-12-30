@@ -31,7 +31,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import mcp_trust
 
 SECURITY_DENY_CODE = -32003
-DEFAULT_IFC_DB = Path(tempfile.gettempdir()) / "agent-os-airlock" / "ifc-state.sqlite"
+DEFAULT_IFC_DB = Path(tempfile.gettempdir()) / f"agent-os-airlock-{getattr(os, 'getuid', lambda: 'user')()}" / "ifc-state.sqlite"
 _IFC_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT NOT NULL,
@@ -82,12 +82,20 @@ def _workspace_hash(root: Path) -> str:
 
 
 def _open_ifc_db(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "posix":
+        with contextlib.suppress(OSError):
+            os.chmod(db_path.parent, 0o700)
     conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.executescript(_IFC_SCHEMA_SQL)
-    return conn
+    try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.executescript(_IFC_SCHEMA_SQL)
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 
 def _sync_ifc_from_db(
@@ -179,6 +187,7 @@ class _ByteLineReader:
     def __init__(self, pipe: Any) -> None:
         self._pipe = pipe
         self._buf = bytearray()
+        self.eof = False
 
     def pop_buffered_line(self) -> str | None:
         nl = self._buf.find(b"\n")
@@ -193,7 +202,7 @@ class _ByteLineReader:
         lines: list[str] = []
         while (line := self.pop_buffered_line()) is not None:
             lines.append(line)
-        if os.name != "posix":
+        if os.name != "posix" or self.eof:
             return lines
         while True:
             ready, _, _ = select.select([self._pipe], [], [], 0.0)
@@ -201,30 +210,42 @@ class _ByteLineReader:
                 break
             chunk = os.read(self._pipe.fileno(), 4096)
             if not chunk:
+                self.eof = True
                 break
             self._buf.extend(chunk)
             while (line := self.pop_buffered_line()) is not None:
                 lines.append(line)
         return lines
 
+    def _read_chunk(self, deadline: float) -> bytes | None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        if os.name == "posix":
+            ready, _, _ = select.select([self._pipe], [], [], remaining)
+            if not ready:
+                return None
+        return os.read(self._pipe.fileno(), 4096)
+
+    def _flush_eof_buf(self) -> str | None:
+        self.eof = True
+        if not self._buf:
+            return None
+        rest = bytes(self._buf)
+        self._buf.clear()
+        return rest.decode("utf-8", errors="replace")
+
     def readline(self, deadline: float) -> str | None:
         while True:
             if (line := self.pop_buffered_line()) is not None:
                 return line
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if self.eof:
                 return None
-            if os.name == "posix":
-                ready, _, _ = select.select([self._pipe], [], [], remaining)
-                if not ready:
-                    return None
-            chunk = os.read(self._pipe.fileno(), 4096)
+            chunk = self._read_chunk(deadline)
+            if chunk is None:
+                return None
             if not chunk:
-                if self._buf:
-                    rest = bytes(self._buf)
-                    self._buf.clear()
-                    return rest.decode("utf-8", errors="replace")
-                return None
+                return self._flush_eof_buf()
             self._buf.extend(chunk)
 
 
@@ -357,12 +378,13 @@ def _pump_bidirectional(
     client_reader = _ByteLineReader(sys.stdin.buffer)
     stdin_fd, stdout_fd = sys.stdin.fileno(), proc.stdout.fileno()
     while True:
-        ready, _, _ = select.select([stdin_fd, stdout_fd], [], [], 0.25)
+        watch = [stdin_fd] if reader.eof else [stdin_fd, stdout_fd]
+        ready, _, _ = select.select(watch, [], [], 0.25)
         if stdout_fd in ready:
             _drain_unsolicited_server_messages(reader, proxy, cfg)
         if stdin_fd in ready and not _drain_client_chunk(stdin_fd, client_reader, proc, reader, proxy, cfg):
             break
-        if proc.poll() is not None and not ready:
+        if proc.poll() is not None and (reader.eof or not ready):
             _drain_unsolicited_server_messages(reader, proxy, cfg)
             break
 
