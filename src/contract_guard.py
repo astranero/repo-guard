@@ -482,10 +482,10 @@ def _find_buf_root(path: Path) -> Path:
 def _exec_buf(
     old_text: str, new_text: str, timeout: int, old_path: Path | None, new_path: Path | None,
 ) -> bridge_registry.CliRunOutcome:
-    same_dir = bool(old_path and new_path and old_path.is_file() and new_path.is_file() and old_path.parent.resolve() == new_path.parent.resolve())
-    if old_path and new_path and old_path.exists() and new_path.exists() and not same_dir:
+    if old_path and new_path and old_path.exists() and new_path.exists():
         old_d, new_d = _find_buf_root(old_path), _find_buf_root(new_path)
-        return bridge_registry.run_cli_tool("buf", ["breaking", str(new_d), "--against", str(old_d), "--error-format", "json"], timeout=timeout)
+        if old_d.resolve() != new_d.resolve():
+            return bridge_registry.run_cli_tool("buf", ["breaking", str(new_d), "--against", str(old_d), "--error-format", "json"], timeout=timeout)
     with tempfile.TemporaryDirectory(prefix="rg-buf-") as tmp:
         old_d, new_d = Path(tmp) / "old", Path(tmp) / "new"
         old_d.mkdir(); new_d.mkdir()

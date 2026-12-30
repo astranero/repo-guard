@@ -233,6 +233,24 @@ class TestItem8ContractGuard(unittest.TestCase):
             self.assertEqual(Path(seen_args[0][1]).resolve(), new_mod.resolve())
             self.assertEqual(Path(seen_args[0][3]).resolve(), old_mod.resolve())
 
+            # Shared ancestor buf.yaml with v1/a.proto vs v2/a.proto MUST stage into distinct temp dirs (no self-diff)
+            shared = root / "shared_mod"
+            (shared / "v1").mkdir(parents=True)
+            (shared / "v2").mkdir(parents=True)
+            (shared / "buf.yaml").write_text("version: v1\n", encoding="utf-8")
+            sv1 = shared / "v1" / "a.proto"
+            sv2 = shared / "v2" / "a.proto"
+            sv1.write_text('syntax = "proto3";\npackage s.v1;\nmessage M { string id = 1; }\n', encoding="utf-8")
+            sv2.write_text('syntax = "proto3";\npackage s.v1;\nmessage M {}\n', encoding="utf-8")
+            seen_args.clear()
+            with mock.patch.object(br, "run_cli_tool", side_effect=_fake_cli):
+                cg._exec_buf(sv1.read_text(), sv2.read_text(), 15, sv1, sv2)
+            self.assertEqual(len(seen_args), 1)
+            s_new, s_against = Path(seen_args[0][1]).resolve(), Path(seen_args[0][3]).resolve()
+            self.assertNotEqual(s_new, s_against)
+            self.assertNotEqual(s_new, shared.resolve())
+            self.assertNotEqual(s_against, shared.resolve())
+
     def test_openapi_31_type_narrowing_nested_props_and_per_status_response(self) -> None:
         import bridge_registry as br
         import contract_guard as cg
