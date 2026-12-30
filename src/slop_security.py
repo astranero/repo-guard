@@ -466,14 +466,14 @@ def _dedupe_overlapping_builtins(
 def merge_security_findings(
     report: SlopReport,
     root: Path | str,
-    files: list[Path],
+    files: list[Path] | None,
     bridge: Any,
     timeout: int = 60,
 ) -> bool:
     """Merge Opengrep/Semgrep SAST findings (past-baseline only) into a report, then rescore."""
     if not bridge.available():
         return False
-    if not files:
+    if files is not None and not files:
         return True
 
     scan_results = (
