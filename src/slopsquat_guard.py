@@ -193,7 +193,7 @@ def _parse_npm_response(payload: dict[str, Any]) -> dict[str, Any]:
     created = times.get("created") if isinstance(times, dict) else None
     versions = payload.get("versions") or {}
     abbreviated = not bool(times)
-    has_repo = bool(payload.get("repository") or payload.get("homepage") or (abbreviated and len(versions) >= 5))
+    has_repo = bool(payload.get("repository") or payload.get("homepage"))
     return {
         "checked": True, "exists": True, "abbreviated": abbreviated,
         "age_days": _parse_iso_days_ago(str(created) if created else None),
@@ -240,7 +240,11 @@ def _query_registry(ecosystem: str, name: str, timeout: float = 4.0) -> dict[str
             return _fetch_registry_info(f"https://pypi.org/simple/{quoted}/", _parse_pypi_simple_response, timeout, accept=_PYPI_SIMPLE_ACCEPT)
         return res
     if eco == "npm":
-        return _fetch_registry_info(f"https://registry.npmjs.org/{quoted}", _parse_npm_response, timeout, accept=_NPM_COMPACT_ACCEPT)
+        url = f"https://registry.npmjs.org/{quoted}"
+        res = _fetch_registry_info(url, _parse_npm_response, timeout)
+        if not res.get("checked") and res.get("status") == 413:
+            return _fetch_registry_info(url, _parse_npm_response, timeout, accept=_NPM_COMPACT_ACCEPT)
+        return res
     if eco in ("cargo", "crates", "crates.io", "rust"):
         return _fetch_registry_info(f"https://crates.io/api/v1/crates/{quoted}", _parse_crates_response, timeout)
     return {"checked": False, "exists": None, "error": f"unsupported ecosystem {ecosystem!r}"}
@@ -318,8 +322,6 @@ def _evaluate_existing_package(
             [f"Package '{pkg}' is {age}d old (< {cooldown_days}d release-age cooldown) — verify maintainer before installing."],
         )
     if age is None:
-        if reg_info.get("abbreviated") and int(reg_info.get("version_count") or 0) >= 5:
-            return current_verdict, [], []
         next_verdict = "warn" if current_verdict == "allow" else current_verdict
         return next_verdict, [], [f"Package '{pkg}' has no verified release timestamp (cannot confirm {cooldown_days}d cooldown)."]
     if not has_repo:

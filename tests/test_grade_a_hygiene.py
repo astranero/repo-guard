@@ -94,14 +94,24 @@ class TestItem6SlopsquatHardening(unittest.TestCase):
             st_bad, data_bad = sg._http_get_json("https://registry.npmjs.org/pkg")
         self.assertEqual((st_bad, data_bad), (0, None))
 
-    def test_npm_uses_compact_packument_and_pypi_falls_back_to_simple_json_on_413(self) -> None:
+    def test_npm_queries_full_first_then_413_compact_fallback_and_pypi_413_simple_json(self) -> None:
         import slopsquat_guard as sg
 
         seen_calls: list[tuple[str, str]] = []
 
         def _fake_get(url: str, timeout: float = 4.0, **kw):
-            seen_calls.append((url, kw.get("accept", "application/json")))
-            if "registry.npmjs.org" in url:
+            accept = kw.get("accept", "application/json")
+            seen_calls.append((url, accept))
+            if url.endswith("/established-npm"):
+                return 200, {
+                    "name": "established-npm",
+                    "time": {"created": "2020-01-01T00:00:00Z"},
+                    "repository": {"url": "https://github.com/org/established-npm"},
+                    "versions": {"1.0.0": {}, "2.0.0": {}},
+                }
+            if url.endswith("/typescript"):
+                if "install-v1" not in accept:
+                    return 413, None
                 return 200, {"name": "typescript", "versions": {f"{i}.0.0": {} for i in range(12)}, "modified": "2026-01-01T00:00:00Z"}
             if "/pypi/" in url:
                 return 413, None
@@ -110,15 +120,67 @@ class TestItem6SlopsquatHardening(unittest.TestCase):
         with mock.patch.object(sg, "_http_get_json", side_effect=_fake_get), \
              mock.patch.object(sg, "_load_cache", return_value={}), \
              mock.patch.object(sg, "_save_cache"):
-            npm_res = sg.verify_package("npm", "typescript", allow_network=True)
+            full_npm = sg.verify_package("npm", "established-npm", allow_network=True)
+            npm_413 = sg.verify_package("npm", "typescript", allow_network=True)
             pypi_res = sg.verify_package("PyPI", "botocore", allow_network=True)
 
-        self.assertTrue(npm_res["registry_checked"], npm_res)
-        self.assertEqual(npm_res["verdict"], "allow", npm_res)
-        self.assertTrue(any("application/vnd.npm.install-v1+json" in acc for _, acc in seen_calls), seen_calls)
+        # Full packument succeeds on first call without compact header
+        self.assertTrue(full_npm["registry_checked"], full_npm)
+        self.assertEqual(full_npm["verdict"], "allow", full_npm)
+        est_calls = [acc for u, acc in seen_calls if u.endswith("/established-npm")]
+        self.assertEqual(est_calls, ["application/json"])
+
+        # npm falls back to compact install-v1 ONLY on HTTP 413, and warns (no verified release timestamp)
+        ts_calls = [acc for u, acc in seen_calls if u.endswith("/typescript")]
+        self.assertEqual(len(ts_calls), 2, ts_calls)
+        self.assertEqual(ts_calls[0], "application/json")
+        self.assertIn("application/vnd.npm.install-v1+json", ts_calls[1])
+        self.assertTrue(npm_413["registry_checked"], npm_413)
+        self.assertEqual(npm_413["verdict"], "warn", npm_413)
+        self.assertFalse(npm_413["has_repo_url"], npm_413)
+        self.assertTrue(any("release timestamp" in w.lower() for w in npm_413["warnings"]), npm_413)
+
+        # PyPI 413 falls back to PEP 691 simple JSON (which includes upload-time)
         self.assertTrue(pypi_res["registry_checked"], pypi_res)
         self.assertEqual(pypi_res["verdict"], "allow", pypi_res)
         self.assertTrue(any("application/vnd.pypi.simple.v1+json" in acc for _, acc in seen_calls), seen_calls)
+
+    def test_npm_zero_day_package_without_repo_never_silently_allowed(self) -> None:
+        import datetime
+        import slopsquat_guard as sg
+
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        for ver_count in (1, 5):
+            with self.subTest(mode="full", versions=ver_count):
+                payload = {
+                    "name": f"fresh-slopsquat-{ver_count}",
+                    "time": {"created": now_iso},
+                    "versions": {f"0.0.{i}": {} for i in range(ver_count)},
+                }
+                with mock.patch.object(sg, "_http_get_json", return_value=(200, payload)), \
+                     mock.patch.object(sg, "_load_cache", return_value={}), \
+                     mock.patch.object(sg, "_save_cache"):
+                    res = sg.verify_package("npm", f"fresh-slopsquat-{ver_count}", allow_network=True)
+                self.assertEqual(res["verdict"], "block", res)
+                self.assertFalse(res["safe"], res)
+                self.assertFalse(res["has_repo_url"], res)
+
+        # Abbreviated 413 fallback with 5 versions & no repo MUST warn (NEVER silently allow)
+        for ver_count in (1, 5):
+            with self.subTest(mode="compact_413", versions=ver_count):
+                def _fake_413(url: str, timeout: float = 4.0, **kw):
+                    if "install-v1" not in kw.get("accept", "application/json"):
+                        return 413, None
+                    return 200, {"name": f"huge-fresh-{ver_count}", "versions": {f"0.0.{i}": {} for i in range(ver_count)}}
+
+                with mock.patch.object(sg, "_http_get_json", side_effect=_fake_413), \
+                     mock.patch.object(sg, "_load_cache", return_value={}), \
+                     mock.patch.object(sg, "_save_cache"):
+                    res = sg.verify_package("npm", f"huge-fresh-{ver_count}", allow_network=True)
+                self.assertEqual(res["verdict"], "warn", res)
+                self.assertFalse(res["safe"], res)
+                self.assertFalse(res["has_repo_url"], res)
+                self.assertTrue(any("release timestamp" in w.lower() for w in res["warnings"]), res)
 
 
 class TestItem10PolyglotTaintPreindex(unittest.TestCase):
