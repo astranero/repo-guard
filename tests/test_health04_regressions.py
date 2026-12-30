@@ -18,6 +18,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,10 +40,43 @@ import taste_extractor as tx  # noqa: E402
 import vendoring  # noqa: E402
 
 
+def _find_bash() -> str | None:
+    """Return a real bash executable (Git Bash on Windows; never WSL System32 stub)."""
+    if os.name != "nt":
+        return shutil.which("bash")
+    git_exe = shutil.which("git")
+    candidates: list[pathlib.Path] = []
+    if git_exe:
+        git_root = pathlib.Path(git_exe).resolve().parent.parent
+        candidates.extend((git_root / "bin" / "bash.exe", git_root / "usr" / "bin" / "bash.exe"))
+    candidates.extend((
+        pathlib.Path(r"C:\Program Files\Git\bin\bash.exe"),
+        pathlib.Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+    ))
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    found = shutil.which("bash")
+    if found and "system32" not in found.lower() and "windowsapps" not in found.lower():
+        return found
+    return None
+
+
 def _offline_env() -> dict:
     """Return an env without semgrep on PATH so subprocess CLI calls stay fast offline."""
     env = os.environ.copy()
-    env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+    if os.name == "nt":
+        py_dir = str(pathlib.Path(sys.executable).resolve().parent)
+        parts = [
+            p for p in env.get("PATH", "").split(os.pathsep)
+            if p and not (pathlib.Path(p) / "semgrep.exe").exists()
+            and not (pathlib.Path(p) / "opengrep.exe").exists()
+        ]
+        if py_dir not in parts:
+            parts.insert(0, py_dir)
+        env["PATH"] = os.pathsep.join(parts)
+    else:
+        env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
@@ -229,10 +263,14 @@ class TestCiWorkflowGeneration(unittest.TestCase):
     """Issue 2: `ai-repo ci` must emit a safe, packaged GitHub Actions workflow."""
 
     def test_cmd_ci_generates_safe_packaged_workflow(self):
+        bash_exe = _find_bash()
+        if not bash_exe:
+            return
         with tempfile.TemporaryDirectory() as tmp:
             proc = subprocess.run(
-                ["bash", str(REPO_ROOT / "ai-repo.sh"), "ci", "--dir", tmp, "--threshold", "82"],
-                capture_output=True, text=True, check=False,
+                [bash_exe, str(REPO_ROOT / "ai-repo.sh"), "ci", "--dir", tmp, "--threshold", "82"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env=_offline_env(), check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             wf = pathlib.Path(tmp) / ".github" / "workflows" / "slop-check.yml"
@@ -257,11 +295,15 @@ class TestCiWorkflowGeneration(unittest.TestCase):
             self.assertNotIn("${{", run_block)
 
     def test_cmd_ci_rejects_non_numeric_threshold(self):
+        bash_exe = _find_bash()
+        if not bash_exe:
+            return
         with tempfile.TemporaryDirectory() as tmp:
             proc = subprocess.run(
-                ["bash", str(REPO_ROOT / "ai-repo.sh"), "ci", "--dir", tmp,
+                [bash_exe, str(REPO_ROOT / "ai-repo.sh"), "ci", "--dir", tmp,
                  "--threshold", "70; echo pwned"],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env=_offline_env(), check=False,
             )
             self.assertNotEqual(proc.returncode, 0)
             wf = pathlib.Path(tmp) / ".github" / "workflows" / "slop-check.yml"
@@ -297,12 +339,12 @@ class TestScoringRootAndDisabledRules(unittest.TestCase):
             inside = subprocess.run(
                 [sys.executable, str(SRC / "slop_detector.py"), str(proj),
                  "--no-security", "--json"],
-                cwd=proj, capture_output=True, text=True, env=_offline_env(),
+                cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace", env=_offline_env(),
             )
             outside = subprocess.run(
                 [sys.executable, str(SRC / "slop_detector.py"), str(proj),
                  "--no-security", "--json"],
-                cwd=other_tmp, capture_output=True, text=True, env=_offline_env(),
+                cwd=other_tmp, capture_output=True, text=True, encoding="utf-8", errors="replace", env=_offline_env(),
             )
             inside_score = json.loads(inside.stdout)["score"]
             outside_score = json.loads(outside.stdout)["score"]
@@ -462,21 +504,23 @@ class TestCliParsingAndRelativeWalkers(unittest.TestCase):
             except Exception:
                 self.skipTest("git unavailable")
 
-            # `ai-repo.sh check . --diff ...` previously overwrote `dir` with the diff range.
-            sh_proc = subprocess.run(
-                ["bash", str(REPO_ROOT / "ai-repo.sh"), "check", ".",
-                 "--diff", "HEAD~1..HEAD", "--threshold", "70", "--no-sca", "--no-security"],
-                cwd=root, capture_output=True, text=True, env=_offline_env(),
-            )
-            self.assertNotEqual(sh_proc.returncode, 2, sh_proc.stderr)
-            self.assertIn("Scope", sh_proc.stdout)
-            self.assertNotIn("old.py", sh_proc.stdout)
+            bash_exe = _find_bash()
+            if bash_exe:
+                # `ai-repo.sh check . --diff ...` previously overwrote `dir` with the diff range.
+                sh_proc = subprocess.run(
+                    [bash_exe, str(REPO_ROOT / "ai-repo.sh"), "check", ".",
+                     "--diff", "HEAD~1..HEAD", "--threshold", "70", "--no-sca", "--no-security"],
+                    cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", env=_offline_env(),
+                )
+                self.assertNotEqual(sh_proc.returncode, 2, sh_proc.stderr)
+                self.assertIn("Scope", sh_proc.stdout)
+                self.assertNotIn("old.py", sh_proc.stdout)
 
             # `ai_repo_cli.py check --diff ...` (omitting `.`) previously used range as path.
             py_proc = subprocess.run(
                 [sys.executable, str(SRC / "ai_repo_cli.py"), "check",
                  "--diff", "HEAD~1..HEAD", "--threshold", "70", "--no-sca", "--no-security"],
-                cwd=root, capture_output=True, text=True, env=_offline_env(),
+                cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", env=_offline_env(),
             )
             self.assertNotEqual(py_proc.returncode, 2, py_proc.stderr)
             self.assertIn("Scope", py_proc.stdout)

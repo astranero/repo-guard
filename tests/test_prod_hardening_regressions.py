@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -157,6 +158,9 @@ class TestWindowsEncodingAndHandles(unittest.TestCase):
     def test_ai_repo_sh_resolves_python_fallback_when_python3_fails(self) -> None:
         if os.name == "nt":
             return
+        bash_exe = shutil.which("bash")
+        if not bash_exe:
+            return
         with tempfile.TemporaryDirectory() as tmp:
             fake_bin = Path(tmp)
             # Broken python3 stub (simulates Windows Store alias exiting 9009)
@@ -170,7 +174,7 @@ class TestWindowsEncodingAndHandles(unittest.TestCase):
 
             env = {**os.environ, "PATH": f"{fake_bin}:/usr/bin:/bin"}
             proc = subprocess.run(
-                ["bash", str(ROOT / "ai-repo.sh"), "--help"],
+                [bash_exe, str(ROOT / "ai-repo.sh"), "--help"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 env=env, timeout=30, check=False,
             )
@@ -178,15 +182,19 @@ class TestWindowsEncodingAndHandles(unittest.TestCase):
             self.assertIn("repo-guard", proc.stdout)
 
             # A Python 2 stub that accepts `-c ""` but fails a Python 3 version check must be rejected.
+            # Shadow `/bin/python3` (Ubuntu symlinks /bin -> /usr/bin) with a failing python3 stub too.
             py2_dir = Path(tmp) / "py2only"
             py2_dir.mkdir()
+            bad_py3_2 = py2_dir / "python3"
+            bad_py3_2.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            bad_py3_2.chmod(bad_py3_2.stat().st_mode | stat.S_IXUSR)
             fake_py2 = py2_dir / "python"
             fake_py2.write_text('#!/bin/sh\n[ "$2" = "" ] && exit 0 || exit 1\n', encoding="utf-8")
             fake_py2.chmod(fake_py2.stat().st_mode | stat.S_IXUSR)
             proc2 = subprocess.run(
-                ["bash", str(ROOT / "ai-repo.sh"), "--help"],
+                [bash_exe, str(ROOT / "ai-repo.sh"), "--help"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
-                env={**os.environ, "PATH": f"{py2_dir}:/bin"}, timeout=30, check=False,
+                env={**os.environ, "PATH": f"{py2_dir}:/usr/bin:/bin"}, timeout=30, check=False,
             )
             self.assertEqual(proc2.returncode, 127, f"Expected exit 127 for Python 2 stub, got {proc2.returncode}")
 

@@ -30,7 +30,18 @@ def _mkproj(files: dict[str, str]) -> pathlib.Path:
 
 def _offline_env() -> dict[str, str]:
     env = os.environ.copy()
-    env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+    if os.name == "nt":
+        py_dir = str(pathlib.Path(sys.executable).resolve().parent)
+        parts = [
+            p for p in env.get("PATH", "").split(os.pathsep)
+            if p and not (pathlib.Path(p) / "semgrep.exe").exists()
+            and not (pathlib.Path(p) / "opengrep.exe").exists()
+        ]
+        if py_dir not in parts:
+            parts.insert(0, py_dir)
+        env["PATH"] = os.pathsep.join(parts)
+    else:
+        env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
@@ -179,7 +190,7 @@ class TestCycloneDxAndSpdxSerialization(unittest.TestCase):
         out_cdx = root / "out" / "bom.cdx.json"
         proc = subprocess.run(
             [sys.executable, str(SRC / "ai_repo_cli.py"), "sbom", "--no-sca", "--output", str(out_cdx), str(root)],
-            capture_output=True, text=True, env=_offline_env(),
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_offline_env(),
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         doc = json.loads(out_cdx.read_text(encoding="utf-8"))
@@ -195,7 +206,7 @@ class TestCycloneDxAndSpdxSerialization(unittest.TestCase):
                 "--sbom", str(out_spdx), "--sbom-format", "spdx",
                 "--html", str(out_html), str(root),
             ],
-            capture_output=True, text=True, env=_offline_env(),
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=_offline_env(),
         )
         self.assertEqual(chk.returncode, 0, chk.stderr + chk.stdout)
         spdx_doc = json.loads(out_spdx.read_text(encoding="utf-8"))

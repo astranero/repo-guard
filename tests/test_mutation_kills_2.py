@@ -223,7 +223,7 @@ class TestLanguageDetectionIgnoresExcludedDirs(unittest.TestCase):
         root = mkproj(files)
         proc = subprocess.run(
             [sys.executable, str(SRC / "taste_extractor.py"), str(root), "--format", "json"],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout)["language"]
 
@@ -259,7 +259,7 @@ class TestSemicolonCounters(unittest.TestCase):
         root = mkproj(files)
         proc = subprocess.run(
             [sys.executable, str(SRC / "taste_extractor.py"), str(root), "--format", "json"],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         convs = json.loads(proc.stdout)["conventions"]
         return [c for c in convs if c["category"] == "syntax"]
@@ -317,7 +317,7 @@ class TestMetricGatesDefaultToPassing(unittest.TestCase):
     def test_a_clean_project_passes_the_check(self):
         proc = subprocess.run(
             [sys.executable, str(SRC / "ai_repo_cli.py"), "check", str(mkproj(self.CLEAN))],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(proc.returncode, 0,
                          f"stdout={proc.stdout[-2500:]}\nstderr={proc.stderr[-1000:]}")
 
@@ -330,9 +330,8 @@ class TestMetricGatesDefaultToPassing(unittest.TestCase):
         run fails on metrics that were never computed.
         """
         root = mkproj(self.CLEAN)
-        env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t.t",
-               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t.t",
-               "PATH": os.environ.get("PATH", "")}
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t.t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t.t"}
         def git(*args):
             subprocess.run(["git", *args], cwd=root, env=env,
                            capture_output=True, check=True)
@@ -340,14 +339,14 @@ class TestMetricGatesDefaultToPassing(unittest.TestCase):
         git("add", "-A")
         git("commit", "-qm", "init")
         (root / "main.py").write_text('"""Entry point."""\n\n\ndef main() -> int:\n'
-                                      '    """Run."""\n    return 1\n')
+                                      '    """Run."""\n    return 1\n', encoding="utf-8")
         git("add", "-A")
         git("commit", "-qm", "change")
 
         proc = subprocess.run(
             [sys.executable, str(SRC / "ai_repo_cli.py"), "check", str(root),
              "--diff", "HEAD~1..HEAD"],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(proc.returncode, 0,
                          f"stdout={proc.stdout[-2000:]}\nstderr={proc.stderr[-1000:]}")
         self.assertIn("changed files in HEAD~1..HEAD", proc.stdout)
@@ -356,7 +355,7 @@ class TestMetricGatesDefaultToPassing(unittest.TestCase):
         """Too small to be statistically meaningful → report, never gate."""
         proc = subprocess.run(
             [sys.executable, str(SRC / "ai_repo_cli.py"), "check", str(mkproj(self.CLEAN))],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertIn("advisory only", proc.stdout)
 
 

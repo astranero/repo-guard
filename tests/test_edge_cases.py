@@ -4,14 +4,14 @@ Edge case and failure mode tests for taste extractor and slop detector.
 Validates behavior on syntax errors, empty files, non-Python files,
 malformed code, unicode/encoding issues, and extreme structures.
 """
-import unittest
-import tempfile
 import pathlib
 import sys
+import tempfile
+import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "src"))
-import taste_extractor
-import slop_detector
+import slop_detector  # noqa: E402
+import taste_extractor  # noqa: E402
 
 
 class TestEdgeCases(unittest.TestCase):
@@ -36,7 +36,7 @@ class TestEdgeCases(unittest.TestCase):
         (self.root / "src" / "syntax_error.py").write_text('''
 def broken_syntax(
     print("unclosed paren"
-''')
+''', encoding="utf-8")
         extractor = taste_extractor.PythonConventionExtractor(self.root)
         profile = extractor.extract()
         # Should gracefully skip or handle without crashing
@@ -53,7 +53,7 @@ def broken_syntax(
 class CaféModel:
     def process_data(self) -> str:
         return "🔥 success"
-''')
+''', encoding="utf-8")
         extractor = taste_extractor.PythonConventionExtractor(self.root)
         profile = extractor.extract()
         self.assertGreater(len(profile.conventions), 0)
@@ -70,7 +70,7 @@ class DeepContainer:
                         pass
             except:
                 pass
-''')
+''', encoding="utf-8")
         taste = {"conventions": []}
         detector = slop_detector.PythonSlopDetector(self.root, taste)
         report = detector.analyze_files([self.root / "src" / "nested.py"])
@@ -84,7 +84,7 @@ class DeepContainer:
 class CleanClass:
     def clean_method(self):
         pass
-''')
+''', encoding="utf-8")
         detector = slop_detector.PythonSlopDetector(self.root, {})
         report = detector.analyze_files([self.root / "src" / "clean.py"])
         self.assertEqual(report.score, 100.0)

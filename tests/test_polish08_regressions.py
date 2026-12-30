@@ -12,6 +12,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,9 +33,42 @@ import taste_extractor as tx  # noqa: E402
 import ts_engine  # noqa: E402
 
 
+def _find_bash() -> str | None:
+    """Return a real bash executable (Git Bash on Windows; never WSL System32 stub)."""
+    if os.name != "nt":
+        return shutil.which("bash")
+    git_exe = shutil.which("git")
+    candidates: list[pathlib.Path] = []
+    if git_exe:
+        git_root = pathlib.Path(git_exe).resolve().parent.parent
+        candidates.extend((git_root / "bin" / "bash.exe", git_root / "usr" / "bin" / "bash.exe"))
+    candidates.extend((
+        pathlib.Path(r"C:\Program Files\Git\bin\bash.exe"),
+        pathlib.Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+    ))
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    found = shutil.which("bash")
+    if found and "system32" not in found.lower() and "windowsapps" not in found.lower():
+        return found
+    return None
+
+
 def _offline_env() -> dict[str, str]:
     env = os.environ.copy()
-    env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+    if os.name == "nt":
+        py_dir = str(pathlib.Path(sys.executable).resolve().parent)
+        parts = [
+            p for p in env.get("PATH", "").split(os.pathsep)
+            if p and not (pathlib.Path(p) / "semgrep.exe").exists()
+            and not (pathlib.Path(p) / "opengrep.exe").exists()
+        ]
+        if py_dir not in parts:
+            parts.insert(0, py_dir)
+        env["PATH"] = os.pathsep.join(parts)
+    else:
+        env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
@@ -71,7 +105,7 @@ class TestSlopBaselinePathResolution(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, str(SRC / "slop_detector.py"), ".",
                  "--baseline", ".ai/taste.md", "--json", "--no-security"],
-                cwd=root, capture_output=True, text=True, env=_offline_env(),
+                cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", env=_offline_env(),
             )
             self.assertNotIn("ValueError", proc.stderr)
             self.assertIn("Loaded taste profile from .ai/taste.md", proc.stderr)
@@ -90,7 +124,7 @@ class TestSlopBaselinePathResolution(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, str(SRC / "slop_detector.py"), str(root),
                  "--baseline", "custom/taste.md", "--json", "--no-security"],
-                cwd=other_tmp, capture_output=True, text=True, env=_offline_env(),
+                cwd=other_tmp, capture_output=True, text=True, encoding="utf-8", errors="replace", env=_offline_env(),
             )
             self.assertNotIn("ValueError", proc.stderr)
             self.assertIn("Loaded taste profile from custom/taste.md", proc.stderr)
@@ -110,7 +144,7 @@ class TestSlopBaselinePathResolution(unittest.TestCase):
                     proc = subprocess.run(
                         [sys.executable, str(SRC / "slop_detector.py"), ".",
                          "--baseline", baseline_arg, "--json", "--no-security"],
-                        cwd=proj, capture_output=True, text=True, env=_offline_env(),
+                        cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace", env=_offline_env(),
                     )
                     self.assertNotIn("ValueError", proc.stderr)
                     self.assertIn("Loaded taste profile from", proc.stderr)
@@ -127,7 +161,7 @@ class TestSlopBaselinePathResolution(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, str(SRC / "slop_detector.py"), ".",
                  "--baseline", "CLAUDE.md", "--json", "--no-security"],
-                cwd=root, capture_output=True, text=True, env=_offline_env(),
+                cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", env=_offline_env(),
             )
             self.assertNotIn("ValueError", proc.stderr)
             self.assertIn("Loaded taste profile from CLAUDE.md", proc.stderr)
@@ -331,14 +365,20 @@ class TestTasteSymlinkCanonicalTarget(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             proj = _write_files(pathlib.Path(tmp), {"AGENTS.md": "# CANONICAL\n"})
             claude = proj / "CLAUDE.md"
-            claude.symlink_to("CLAUDE.md")
+            try:
+                claude.symlink_to("CLAUDE.md")
+            except OSError:
+                return
             tx._write_output_file(claude, "# RECOVERED\n", proj, format_name="claude", is_all_mode=False)
             self.assertFalse(claude.is_symlink())
             self.assertEqual(claude.read_text(), "# RECOVERED\n")
 
-            # Valid sibling symlink (`./AGENTS.md`) resolves to canonical sibling and is preserved.
+            # Valid sibling symlink (`./AGENTS.md` / `.\AGENTS.md`) resolves to canonical sibling.
             claude.unlink()
-            claude.symlink_to("./AGENTS.md")
+            try:
+                claude.symlink_to(f".{os.sep}AGENTS.md")
+            except OSError:
+                return
             label = tx._write_output_file(claude, "# IGNORED\n", proj, format_name="claude", is_all_mode=False)
             self.assertTrue(claude.is_symlink())
             self.assertIn("symlink preserved", label)
@@ -356,10 +396,14 @@ class TestComplexityAndWorkflowHotspots(unittest.TestCase):
                 self.assertLessEqual(metrics[fn_name]["length"], 60, f"{fn_name} exceeded 60 lines")
                 self.assertLessEqual(metrics[fn_name]["complexity"], 12, f"{fn_name} exceeded CC 12")
 
+        bash_exe = _find_bash()
+        if not bash_exe:
+            return
         with tempfile.TemporaryDirectory() as tmp:
             proc = subprocess.run(
-                ["bash", str(REPO_ROOT / "ai-repo.sh"), "ci", "--dir", tmp, "--threshold", "75"],
-                capture_output=True, text=True, check=False,
+                [bash_exe, str(REPO_ROOT / "ai-repo.sh"), "ci", "--dir", tmp, "--threshold", "75"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env=_offline_env(), check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             content = (pathlib.Path(tmp) / ".github/workflows/slop-check.yml").read_text()

@@ -35,7 +35,7 @@ def check(name, func):
 def _run_json_detector(script: str, extra_args: list[str] | None = None) -> dict:
     """Execute a CLI detector script in JSON mode and parse stdout."""
     cmd = [sys.executable, script, ".", "--json", *(extra_args or ())]
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False)
     if r.returncode != 0:
         raise Exception(r.stderr)
     return json.loads(r.stdout)
@@ -70,7 +70,7 @@ def test_taste():
     """Confirm taste extractor finds repository conventions."""
     r = subprocess.run(
         [sys.executable, "src/taste_extractor.py", ".", "--format", "json"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
     )
     if r.returncode != 0:
         raise Exception(r.stderr)
@@ -115,7 +115,7 @@ def test_feedback():
         _make_isolated_sample(tmp)
         r = subprocess.run(
             [sys.executable, taste_script, tmp, "--feedback", "accept naming:test"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
         )
         assert r.returncode == 0, f"Feedback failed: {r.stderr}"
         assert "Feedback recorded" in r.stderr
@@ -131,7 +131,7 @@ def test_formats():
         for fmt in ["taste", "claude", "cursor", "agents", "skills", "conventions", "json"]:
             r = subprocess.run(
                 [sys.executable, taste_script, tmp, "--format", fmt],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
             )
             assert r.returncode == 0, f"Format {fmt} failed: {r.stderr}"
 

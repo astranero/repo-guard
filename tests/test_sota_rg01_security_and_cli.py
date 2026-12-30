@@ -38,7 +38,18 @@ import ts_engine  # noqa: E402
 
 def _offline_env() -> dict[str, str]:
     env = os.environ.copy()
-    env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+    if os.name == "nt":
+        py_dir = str(pathlib.Path(sys.executable).resolve().parent)
+        parts = [
+            p for p in env.get("PATH", "").split(os.pathsep)
+            if p and not (pathlib.Path(p) / "semgrep.exe").exists()
+            and not (pathlib.Path(p) / "opengrep.exe").exists()
+        ]
+        if py_dir not in parts:
+            parts.insert(0, py_dir)
+        env["PATH"] = os.pathsep.join(parts)
+    else:
+        env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
@@ -47,7 +58,7 @@ def _security_findings(filename: str, source: str) -> list[sd.SlopFinding]:
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         target = root / filename
-        target.write_text(source)
+        target.write_text(source, encoding="utf-8")
         if target.suffix == ".py":
             rep = sd.PythonSlopDetector(root, {}).analyze_files([target])
         else:
@@ -258,7 +269,7 @@ class TestSingleFileScanning(unittest.TestCase):
             py_proc = subprocess.run(
                 [sys.executable, str(SRC / "slop_detector.py"), str(py_file),
                  "--json", "--no-security"],
-                capture_output=True, text=True, env=_offline_env(),
+                capture_output=True, text=True, encoding="utf-8", errors="replace", env=_offline_env(),
             )
             py_data = json.loads(py_proc.stdout)
             self.assertEqual(py_data["files_analyzed"], ["single.py"])
@@ -267,7 +278,7 @@ class TestSingleFileScanning(unittest.TestCase):
             ts_proc = subprocess.run(
                 [sys.executable, str(SRC / "slop_detector.py"), str(ts_file),
                  "--json", "--no-security"],
-                capture_output=True, text=True, env=_offline_env(),
+                capture_output=True, text=True, encoding="utf-8", errors="replace", env=_offline_env(),
             )
             ts_data = json.loads(ts_proc.stdout)
             self.assertEqual(ts_data["files_analyzed"], ["single.ts"])
@@ -279,7 +290,7 @@ class TestSingleFileScanning(unittest.TestCase):
             py_file.write_text("def _orphan():\n    return 1\n\ndef public():\n    return 2\n")
             proc = subprocess.run(
                 [sys.executable, str(SRC / "drift_detector.py"), str(py_file), "--json"],
-                capture_output=True, text=True, env=_offline_env(),
+                capture_output=True, text=True, encoding="utf-8", errors="replace", env=_offline_env(),
             )
             data = json.loads(proc.stdout)
             self.assertEqual(data["files_analyzed"], ["solo.py"])
@@ -292,7 +303,7 @@ class TestSingleFileScanning(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, str(SRC / "ai_repo_cli.py"), "quality",
                  str(py_file), "--json", "--no-security"],
-                capture_output=True, text=True, env=_offline_env(),
+                capture_output=True, text=True, encoding="utf-8", errors="replace", env=_offline_env(),
             )
             data = json.loads(proc.stdout)
             self.assertEqual(data["files_analyzed"], ["target.py"])

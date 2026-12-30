@@ -43,7 +43,7 @@ def mkproj(files: dict) -> pathlib.Path:
     for rel, text in files.items():
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text)
+        p.write_text(text, encoding="utf-8")
     return root
 
 
@@ -208,7 +208,7 @@ class TestSlopCliThresholdBoundary(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, str(SRC / "slop_detector.py"), str(root),
              "--annotations", "--threshold", str(threshold)],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
         return proc.stdout
 
     def test_score_equal_to_threshold_passes(self):
@@ -348,7 +348,7 @@ class TestTasteFeedbackWeighting(unittest.TestCase):
                "--format", "json"]
         if feedback:
             cmd += ["--feedback", feedback]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         profile = json.loads(proc.stdout)
         return {c["category"]: c["confidence"] for c in profile["conventions"]}
@@ -381,7 +381,7 @@ class TestSlopBaselineDiscovery(unittest.TestCase):
         })
         proc = subprocess.run(
             [sys.executable, str(SRC / "slop_detector.py"), str(root), "--json"],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("Loaded taste profile from .ai/taste.md", proc.stderr)
 
@@ -389,7 +389,7 @@ class TestSlopBaselineDiscovery(unittest.TestCase):
         root = mkproj({"m.py": "def snake_a():\n    return 1\n"})
         proc = subprocess.run(
             [sys.executable, str(SRC / "slop_detector.py"), str(root), "--json"],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertNotIn("Loaded taste profile", proc.stderr)
 
 
@@ -407,7 +407,7 @@ class TestTasteOutputDirectories(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, str(SRC / "taste_extractor.py"), str(root),
              "--format", "conventions"],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         written = list(root.rglob("conventions.md"))
         self.assertEqual(len(written), 1, f"stdout={proc.stdout} stderr={proc.stderr}")

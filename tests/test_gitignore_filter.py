@@ -194,7 +194,7 @@ class TestGitIgnorePatternMatching(unittest.TestCase):
             m = gf.GitIgnoreMatcher(root)
             self.assertTrue(m.is_ignored(root / ".git/hooks/pre-commit.py"))
             self.assertFalse(m.is_ignored(root / "src/app.py"))
-            walked = [str(p.relative_to(root)) for p in gf.walk_files(root)]
+            walked = [p.relative_to(root).as_posix() for p in gf.walk_files(root)]
             self.assertEqual(walked, ["src/app.py"])
 
 
