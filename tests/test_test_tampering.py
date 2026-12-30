@@ -44,7 +44,9 @@ _BASE_JS = """describe('math', () => {
 
 
 def _git(root: Path, *args: str) -> str:
-    res = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True)
+    res = subprocess.run(
+        ["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
+    )
     return res.stdout
 
 

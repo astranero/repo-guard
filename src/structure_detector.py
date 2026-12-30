@@ -76,7 +76,7 @@ def _check_context_files(root: Path, agents_max: int) -> list:
         ))
     else:
         ev = context_scaffold.evaluate_context_doc(
-            doc.read_text(errors="replace"), max_lines=agents_max,
+            doc.read_text(encoding="utf-8", errors="replace"), max_lines=agents_max,
         )
         if ev["too_long"]:
             findings.append(StructureFinding(
@@ -196,7 +196,7 @@ def _testing_findings(src_files: list, test_files: list, cfg: dict = None) -> li
     asserts = test_funcs = 0
     for f in test_files:
         try:
-            text = f.read_text(errors="replace")
+            text = f.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         asserts += len(_ASSERT_RE.findall(text))

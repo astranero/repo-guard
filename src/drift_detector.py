@@ -110,7 +110,11 @@ class DriftDetector:
         if cached is not None:
             return cached
         try:
-            text = filepath.read_text() if strict else filepath.read_text(errors="replace")
+            text = (
+                filepath.read_text(encoding="utf-8")
+                if strict
+                else filepath.read_text(encoding="utf-8", errors="replace")
+            )
         except (OSError, UnicodeDecodeError) as exc:
             _LOGGER.debug("Skipping unreadable file %s: %s", filepath, exc)
             return None
@@ -553,6 +557,9 @@ def run_json_report(argv: list[str] | tuple[str, ...]) -> dict[str, Any]:
 
 def main() -> None:
     """CLI entrypoint for `drift_detector` (`repo-guard drift`)."""
+    import state_paths
+
+    state_paths.configure_utf8_stdio()
     args = drift_clones.build_drift_parser().parse_args()
     raw_target = args.dir_path or args.path or "."
     target = Path(raw_target).resolve()

@@ -18,7 +18,7 @@ SRC = ROOT / "src"
 
 
 def declared_modules() -> set:
-    text = (ROOT / "pyproject.toml").read_text()
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     block = re.search(r"py-modules\s*=\s*\[(.*?)\]", text, re.DOTALL)
     assert block, "py-modules not found in pyproject.toml"
     return set(re.findall(r'"([^"]+)"', block.group(1)))
@@ -45,17 +45,17 @@ class TestPackagingCompleteness(unittest.TestCase):
                          f"py-modules lists modules with no source: {sorted(extra)}")
 
     def test_the_entry_point_target_exists(self):
-        text = (ROOT / "pyproject.toml").read_text()
+        text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         m = re.search(r'ai-repo\s*=\s*"([^:]+):(\w+)"', text)
         self.assertIsNotNone(m, "console script `ai-repo` not declared")
         module, func = m.group(1), m.group(2)
         self.assertIn(module, declared_modules(),
                       "the entry point's module must itself be packaged")
-        self.assertIn(f"def {func}(", (SRC / f"{module}.py").read_text(),
+        self.assertIn(f"def {func}(", (SRC / f"{module}.py").read_text(encoding="utf-8"),
                       f"{module}.py does not define {func}()")
 
     def test_workbench_ui_assets_are_packaged(self):
-        text = (ROOT / "pyproject.toml").read_text()
+        text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('"repo_guard_ui"', text)
         self.assertIn("repo_guard_ui =", text)
         self.assertTrue(
@@ -86,7 +86,7 @@ class TestDeclaredDependencies(unittest.TestCase):
     LOCAL = source_modules()
 
     def test_third_party_imports_are_declared(self):
-        text = (ROOT / "pyproject.toml").read_text()
+        text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         deps = re.search(r"dependencies\s*=\s*\[(.*?)\]", text, re.DOTALL)
         declared = " ".join(re.findall(r'"([^"]+)"', deps.group(1))).lower()
 
@@ -95,7 +95,7 @@ class TestDeclaredDependencies(unittest.TestCase):
                        "tree_sitter_language_pack": "tree-sitter-language-pack"}
         for import_name, dist in third_party.items():
             with self.subTest(module=import_name):
-                used = any(f"import {import_name}" in p.read_text()
+                used = any(f"import {import_name}" in p.read_text(encoding="utf-8")
                            for p in SRC.glob("*.py"))
                 if used:
                     self.assertIn(dist, declared,

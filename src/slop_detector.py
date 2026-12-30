@@ -18,6 +18,7 @@ import config as _config
 import custom_rules
 import gitignore_filter
 import reporters
+import state_paths
 import ts_engine
 from slop_models import (
     SlopFinding,
@@ -315,6 +316,7 @@ def run_json_report(argv: list[str] | tuple[str, ...]) -> dict[str, Any]:
 
 def main() -> None:
     """CLI entrypoint for `slop_detector` (`repo-guard quality`)."""
+    state_paths.configure_utf8_stdio()
     args = _build_parser().parse_args()
     raw_target = args.dir_path or args.path or "."
     target = Path(raw_target).resolve()

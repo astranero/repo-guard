@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,17 @@ _AGENT_OS_MARKERS: tuple[tuple[str, ...], ...] = (
     ("principles", "constitution.md"),
     ("policies", "role-permissions.yaml"),
 )
+
+
+def configure_utf8_stdio() -> None:
+    """Safely reconfigure stdout/stderr to UTF-8 with replacement on legacy locales (e.g. cp1252)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                continue
 
 
 def is_agent_os_governance_dir(root: Path | str) -> bool:

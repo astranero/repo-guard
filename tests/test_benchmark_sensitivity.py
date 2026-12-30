@@ -111,7 +111,7 @@ class TestRuleSignaturesAreSpecific(unittest.TestCase):
         import slop_universal
         emitted = set()
         for module in (sd, slop_models, slop_python, slop_universal, slop_security, dd):
-            src = pathlib.Path(module.__file__).read_text()
+            src = pathlib.Path(module.__file__).read_text(encoding="utf-8")
             import re
             emitted.update(re.findall(r'category="([a-z_]+)"', src))
         for rule, (categories, _) in bench.RULE_SIGNATURE.items():
@@ -126,7 +126,7 @@ class TestThresholdsHaveOneSourceOfTruth(unittest.TestCase):
     def test_slop_detector_declares_no_shadow_constants(self):
         import re
         for fname in ("slop_detector.py", "slop_models.py", "slop_python.py", "slop_universal.py"):
-            src = (ROOT / "src" / fname).read_text()
+            src = (ROOT / "src" / fname).read_text(encoding="utf-8")
             for name in ("COMPLEXITY_MAX", "LENGTH_MAX", "DEPTH_MAX", "PARAMS_MAX"):
                 with self.subTest(file=fname, constant=name):
                     self.assertIsNone(

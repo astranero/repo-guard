@@ -316,7 +316,7 @@ def validate_git_ref(git_root: Path, ref: str) -> None:
     _check_ref_syntax(ref)
     res = subprocess.run(
         ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
-        cwd=git_root, capture_output=True, text=True, timeout=30, check=False,
+        cwd=git_root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
     )
     if res.returncode != 0:
         raise ValueError(f"Unknown git ref {ref!r}")
@@ -336,7 +336,8 @@ def resolve_git_root(root: Path) -> Path:
             if dot_git.is_file():
                 break
     res = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"], cwd=resolved, capture_output=True, text=True, timeout=30, check=False,
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=resolved, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
     )
     if res.returncode != 0 or not res.stdout.strip():
         raise ValueError(f"Directory is not inside a git repository: {root}")

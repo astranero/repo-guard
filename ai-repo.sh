@@ -12,8 +12,21 @@ BOLD='\033[1m'; GREEN='\033[0;32m'; CYAN='\033[0;36m'; RED='\033[0;31m'; NC='\03
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 CLI="$SCRIPT_DIR/src/ai_repo_cli.py"
 
+_resolve_python() {
+  if command -v python3 >/dev/null 2>&1 && python3 -c "" >/dev/null 2>&1; then
+    printf '%s' python3
+  elif command -v python >/dev/null 2>&1 && python -c "" >/dev/null 2>&1; then
+    printf '%s' python
+  else
+    echo -e "${RED}ERROR: Python 3 is required (neither python3 nor python is executable)${NC}" >&2
+    exit 127
+  fi
+}
+
+PYTHON="$(_resolve_python)"
+
 usage() {
-  python3 "$CLI" --help
+  "$PYTHON" "$CLI" --help
   exit 0
 }
 
@@ -138,11 +151,11 @@ case "$CMD" in
     usage
     ;;
   check|all|quality|slop|lint|drift|taste|scan|baseline|reflect|init|sync|health|new|create)
-    python3 "$CLI" "$CMD" "$@"
+    "$PYTHON" "$CLI" "$CMD" "$@"
     ;;
   *)
     echo -e "${RED}Unknown: $CMD${NC}" >&2
-    python3 "$CLI" --help
+    "$PYTHON" "$CLI" --help
     exit 2
     ;;
 esac

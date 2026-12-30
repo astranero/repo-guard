@@ -16,6 +16,7 @@ Security 2025: 19.7% hallucination rate, 8.7% cross-ecosystem collisions) by com
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import http.client
 import importlib.metadata
@@ -413,7 +414,7 @@ def _doctor_check_sqlite_cache() -> dict[str, Any]:
     cache_path = analysis_cache._cache_db_path()
     if cache_path.is_file():
         try:
-            with sqlite3.connect(str(cache_path), timeout=1.0) as conn:
+            with contextlib.closing(sqlite3.connect(str(cache_path), timeout=1.0)) as conn:
                 row = conn.execute("SELECT COUNT(*) FROM file_findings").fetchone()
                 cache_rows = int(row[0]) if row else 0
         except (sqlite3.Error, OSError, ValueError) as exc:

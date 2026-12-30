@@ -2,6 +2,7 @@
 """Adversarial red-team & regression tests closing the 100-agent audit findings in repo-guard."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -138,7 +139,7 @@ class TestAuditHardeningRegressions(unittest.TestCase):
             root = Path(tmp)
             db = root / "ifc.sqlite"
             mcp_proxy_cli._record_ifc_untrusted(db, "sess-1", root, ["web_fetch"])
-            with sqlite3.connect(str(db)) as conn:
+            with contextlib.closing(sqlite3.connect(str(db))) as conn:
                 s_row = conn.execute("SELECT has_untrusted_input FROM sessions WHERE session_id = ?", ("sess-1",)).fetchone()
                 w_row = conn.execute("SELECT taint_kind, source FROM workspace_provenance").fetchone()
             self.assertEqual(s_row, (1,))

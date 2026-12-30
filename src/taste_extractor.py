@@ -135,7 +135,7 @@ def _load_and_append_feedback(root: Path, feedback_arg: str) -> list[dict[str, A
     feedback_data: list[dict[str, Any]] = []
     if read_log.exists():
         try:
-            feedback_data = json.loads(read_log.read_text())
+            feedback_data = json.loads(read_log.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, ValueError):
             feedback_data = []
 
@@ -147,7 +147,7 @@ def _load_and_append_feedback(root: Path, feedback_arg: str) -> list[dict[str, A
             "session": len(feedback_data) + 1,
         }
     )
-    feedback_log.write_text(json.dumps(feedback_data, indent=2))
+    feedback_log.write_text(json.dumps(feedback_data, indent=2), encoding="utf-8")
     print(f"  Feedback recorded: {action} '{pattern}' (session {len(feedback_data)})", file=sys.stderr)
     return feedback_data
 
@@ -202,6 +202,7 @@ def _write_outputs(profile: TasteProfile, root: Path, output_arg: str | None, fm
 
 def main() -> None:
     """CLI entrypoint for `taste_extractor` (`repo-guard taste`)."""
+    state_paths.configure_utf8_stdio()
     args = _build_parser().parse_args()
     raw_path, command = _resolve_target_and_command(args)
     root = Path(raw_path).resolve()

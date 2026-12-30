@@ -2,6 +2,7 @@
 """Red-team regression tests closing all P0/P1 findings from the 25-agent + DeepInvestigator reassessment."""
 from __future__ import annotations
 
+import contextlib
 import sys
 import tempfile
 import unittest
@@ -77,7 +78,7 @@ class TestReassessmentV2Regressions(unittest.TestCase):
             db = root / "ifc-state.sqlite"
             mcp_proxy_cli._record_ifc_untrusted(db, "s-cross", root, ["external_server"])
             # WAL mode + declassifications table MUST exist
-            with sqlite3.connect(str(db)) as conn:
+            with contextlib.closing(sqlite3.connect(str(db))) as conn:
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                 self.assertIn("declassifications", tables)
 

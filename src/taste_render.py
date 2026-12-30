@@ -94,7 +94,7 @@ def _write_output_file(
             try:
                 filepath.symlink_to("AGENTS.md")
             except OSError:
-                filepath.write_text(content)
+                filepath.write_text(content, encoding="utf-8")
                 return _display_path(filepath, root)
         return f"{_display_path(filepath, root)} -> AGENTS.md"
 
@@ -103,7 +103,7 @@ def _write_output_file(
 
     if filepath.is_symlink():
         filepath.unlink()
-    filepath.write_text(content)
+    filepath.write_text(content, encoding="utf-8")
     return _display_path(filepath, root)
 
 

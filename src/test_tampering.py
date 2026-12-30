@@ -49,7 +49,10 @@ _LANG_BY_EXT = {
 
 
 def _git(root: Path, args: list[str]) -> str:
-    res = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, timeout=60, check=False)
+    res = subprocess.run(
+        ["git", *args], cwd=root, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=60, check=False,
+    )
     if res.returncode != 0:
         detail = res.stderr.strip()[:300] or res.stdout.strip()[:300]
         raise ValueError(f"git {args[0]} failed for {' '.join(args[1:4])}: {detail}")
@@ -61,7 +64,7 @@ def _validate_ref(root: Path, ref: str) -> None:
         raise ValueError(f"Invalid git ref: {ref!r}")
     res = subprocess.run(
         ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
-        cwd=root, capture_output=True, text=True, timeout=30, check=False,
+        cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
     )
     if res.returncode != 0:
         raise ValueError(f"Unknown git ref {ref!r}")

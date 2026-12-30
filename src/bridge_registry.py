@@ -216,7 +216,8 @@ def _exec_cli_subprocess(
     try:
         proc = subprocess.run(
             argv, cwd=str(cwd) if cwd is not None else None, shell=False,
-            capture_output=True, text=True, timeout=max(1, eff_timeout), check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=max(1, eff_timeout), check=False,
         )
     except subprocess.TimeoutExpired:
         elapsed = int(round((time.monotonic() - t0) * 1000))

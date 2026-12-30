@@ -2,6 +2,7 @@
 """Tests for Slice 2A: hardened McpProvenanceProxy & live stdio `repo-guard mcp-proxy` CLI."""
 from __future__ import annotations
 
+import contextlib
 import json
 import pathlib
 import sqlite3
@@ -18,6 +19,7 @@ import mcp_trust  # noqa: E402
 
 
 _FAKE_UPSTREAM_SERVER = """
+import contextlib
 import json, sys
 
 tools_v1 = [
@@ -172,7 +174,7 @@ class TestHardenedMcpProxyAndLiveStdio(unittest.TestCase):
 
             # Verify shared IFC SQLite store recorded untrusted_input leg for sess-live-1.
             self.assertTrue(ifc_db.is_file())
-            with sqlite3.connect(str(ifc_db)) as conn:
+            with contextlib.closing(sqlite3.connect(str(ifc_db))) as conn:
                 row = conn.execute(
                     "SELECT has_untrusted_input FROM sessions WHERE session_id = ?", ("sess-live-1",),
                 ).fetchone()

@@ -96,12 +96,12 @@ class PythonConventionExtractor:
 
     def _count_lines(self) -> int:
         """Count total lines across discovered Python files."""
-        return sum(len(f.read_text().splitlines()) for f in self.py_files)
+        return sum(len(f.read_text(encoding="utf-8", errors="replace").splitlines()) for f in self.py_files)
 
     def _analyze_file(self, filepath: Path) -> None:
         """Parse a single Python file and collect convention statistics."""
         try:
-            source = filepath.read_text()
+            source = filepath.read_text(encoding="utf-8")
             tree = cst.parse_module(source)
         except (OSError, UnicodeDecodeError, cst.ParserSyntaxError, ValueError) as exc:
             _LOGGER.debug("Failed to parse %s with libcst: %s", filepath, exc)

@@ -362,7 +362,7 @@ class PythonSlopDetector:
         except (OSError, UnicodeDecodeError, AttributeError) as exc:
             _LOGGER.debug("Falling back to text read for %s: %s", filepath, exc)
         try:
-            source = filepath.read_text()
+            source = filepath.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             _LOGGER.debug("Skipping unreadable file %s: %s", filepath, exc)
             return None
@@ -448,7 +448,7 @@ class PythonSlopDetector:
         """Check test files for excessive mocking relative to assertions."""
         if "testing" in filepath.stem.lower() or "conftest" in filepath.stem.lower():
             return
-        lines = filepath.read_text().splitlines()
+        lines = filepath.read_text(encoding="utf-8", errors="replace").splitlines()
         mock_lines = sum(
             1 for line in lines if any(kw in line.strip().lower() for kw in _MOCK_KEYWORDS)
         )

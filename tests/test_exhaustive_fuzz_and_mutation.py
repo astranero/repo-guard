@@ -6,6 +6,7 @@ verification suite for repo-guard v3 engines.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import json
 import os
 import pathlib
@@ -296,7 +297,7 @@ class TestTaintEdgeCasesAndAdversarialFuzzing(unittest.TestCase):
                     for i in range(8):
                         c.put(f"k-{i}", [SlopFinding("low", "style", f"m{i}", "a.py", i, 0.5)])
                 db = pathlib.Path(tmp_cache) / "ast-cache-v1.sqlite"
-                with sqlite3.connect(str(db)) as conn:
+                with contextlib.closing(sqlite3.connect(str(db))) as conn:
                     cnt = conn.execute("SELECT COUNT(*) FROM file_findings").fetchone()[0]
                 self.assertLessEqual(cnt, 5)
 

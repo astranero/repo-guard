@@ -82,7 +82,7 @@ class UniversalConventionExtractor:
         }
         for filepath in files:
             try:
-                cls._accumulate_lines(filepath.read_text().splitlines(), stats)
+                cls._accumulate_lines(filepath.read_text(encoding="utf-8", errors="replace").splitlines(), stats)
             except Exception:
                 continue
         return stats
@@ -136,7 +136,7 @@ class UniversalConventionExtractor:
             if not lang:
                 continue
             try:
-                text = filepath.read_text()
+                text = filepath.read_text(encoding="utf-8", errors="replace")
             except Exception:
                 continue
             for _name, _ln, style in ts_engine.extract_functions(text, lang):

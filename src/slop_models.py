@@ -58,7 +58,7 @@ class TasteProfileLoader:
     def load(path: Path) -> dict[str, Any]:
         """Load taste profile from taste.md, CLAUDE.md, AGENTS.md, or JSON."""
         if path.suffix == ".json":
-            return json.loads(path.read_text())
+            return json.loads(path.read_text(encoding="utf-8"))
         if path.name == "taste.md":
             return TasteProfileLoader._parse_taste_md(path)
         if path.name in ("CLAUDE.md", "AGENTS.md"):
@@ -70,7 +70,7 @@ class TasteProfileLoader:
         """Parse taste.md format into structured conventions."""
         conventions: list[dict[str, Any]] = []
         current_category = ""
-        for raw in path.read_text().splitlines():
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
             line = raw.strip()
             if line.startswith("## "):
                 current_category = line[3:].strip().lower().replace(" ", "_")
@@ -90,7 +90,7 @@ class TasteProfileLoader:
     def _parse_claude_md(path: Path) -> dict[str, Any]:
         """Parse CLAUDE.md / AGENTS.md bullet rules into structured conventions."""
         conventions: list[dict[str, Any]] = []
-        for raw in path.read_text().splitlines():
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
             line = raw.strip()
             if line.startswith("- **"):
                 match = re.match(r"- \*\*(\w+):\*\* (.+)", line)
@@ -131,10 +131,13 @@ def print_reflect_report(report: Any) -> None:
 
 def get_changed_files(root: Path, diff_range: str) -> list[Path]:
     """Return existing files modified within the given git diff range."""
+    cleaned = (diff_range or "").strip()
+    if not cleaned or cleaned.startswith("-") or any(c.isspace() for c in cleaned):
+        return []
     try:
         result = subprocess.run(
-            ["git", "diff", "--name-only", diff_range],
-            capture_output=True, text=True, cwd=root, timeout=10,
+            ["git", "diff", "--name-only", cleaned, "--"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=root, timeout=10, check=False,
         )
         files: list[Path] = []
         for line in result.stdout.strip().splitlines():

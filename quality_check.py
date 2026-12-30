@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
 """Quality check script for ai-repo project. Returns non-zero exit on failure."""
+import json
+import os
 import re
-import subprocess, sys, json, os
+import shutil
+import subprocess
+import sys
+import tempfile
 
 # Change to script's directory and prevent __pycache__ writes in cloud-synced workspaces
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+for _stream in (sys.stdout, sys.stderr):
+    _reconf = getattr(_stream, "reconfigure", None)
+    if callable(_reconf):
+        try:
+            _reconf(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            continue
 
 errors = 0
 
@@ -24,7 +36,7 @@ def check(name, func):
 def _run_json_detector(script: str, extra_args: list[str] | None = None) -> dict:
     """Execute a CLI detector script in JSON mode and parse stdout."""
     cmd = [sys.executable, script, ".", "--json", *(extra_args or ())]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
     if r.returncode != 0:
         raise Exception(r.stderr)
     return json.loads(r.stdout)
@@ -35,15 +47,17 @@ def test_syntax():
     """Verify core detector modules parse cleanly."""
     import ast
     for f in ["src/taste_extractor.py", "src/slop_detector.py", "src/drift_detector.py"]:
-        with open(f) as fh:
+        with open(f, encoding="utf-8") as fh:
             ast.parse(fh.read())
 
 
 # 2. Unit tests
 def test_unit():
     """Run the full unittest discovery suite."""
-    r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
-                       capture_output=True, text=True, timeout=600)
+    r = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, check=False,
+    )
     if r.returncode != 0:
         raise Exception(r.stdout[-3000:] + r.stderr[-3000:])
     if "FAILED" in r.stdout or "ERROR" in r.stdout:
@@ -55,8 +69,10 @@ def test_unit():
 # 3. Self-test: taste
 def test_taste():
     """Confirm taste extractor finds repository conventions."""
-    r = subprocess.run([sys.executable, "src/taste_extractor.py", ".", "--format", "json"],
-                       capture_output=True, text=True, timeout=30)
+    r = subprocess.run(
+        [sys.executable, "src/taste_extractor.py", ".", "--format", "json"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+    )
     if r.returncode != 0:
         raise Exception(r.stderr)
     data = json.loads(r.stdout)
@@ -84,21 +100,39 @@ def test_agents():
     assert os.path.islink("CLAUDE.md") or os.path.exists("CLAUDE.md"), "CLAUDE.md missing"
 
 
+def _make_isolated_sample(dest: str) -> None:
+    """Copy a minimal sample of repository sources into a temporary directory."""
+    src_dir = os.path.join(dest, "src")
+    os.makedirs(src_dir, exist_ok=True)
+    for fname in ("taste_extractor.py", "slop_models.py", "state_paths.py"):
+        shutil.copy2(os.path.join("src", fname), os.path.join(src_dir, fname))
+
+
 # 7. Feedback loop
 def test_feedback():
-    """Confirm taste feedback recording works."""
-    r = subprocess.run([sys.executable, "src/taste_extractor.py", ".", "--feedback", "accept naming:test"],
-                       capture_output=True, text=True, timeout=30)
-    assert "Feedback recorded" in r.stderr
+    """Confirm taste feedback recording works without dirtying the repo."""
+    with tempfile.TemporaryDirectory(prefix="rg-qc-fb-") as tmp:
+        _make_isolated_sample(tmp)
+        r = subprocess.run(
+            [sys.executable, "src/taste_extractor.py", tmp, "--feedback", "accept naming:test"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+        )
+        assert r.returncode == 0, f"Feedback failed: {r.stderr}"
+        assert "Feedback recorded" in r.stderr
+        assert os.path.isfile(os.path.join(tmp, ".repo-guard", "feedback-log.json"))
 
 
 # 8. All output formats
 def test_formats():
-    """Confirm all taste output formats render without error."""
-    for fmt in ["taste", "claude", "cursor", "agents", "skills", "conventions", "json"]:
-        r = subprocess.run([sys.executable, "src/taste_extractor.py", ".", "--format", fmt],
-                           capture_output=True, text=True, timeout=30)
-        assert r.returncode == 0, f"Format {fmt} failed: {r.stderr}"
+    """Confirm all taste output formats render without dirtying tracked repo files."""
+    with tempfile.TemporaryDirectory(prefix="rg-qc-fmt-") as tmp:
+        _make_isolated_sample(tmp)
+        for fmt in ["taste", "claude", "cursor", "agents", "skills", "conventions", "json"]:
+            r = subprocess.run(
+                [sys.executable, "src/taste_extractor.py", tmp, "--format", fmt],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+            )
+            assert r.returncode == 0, f"Format {fmt} failed: {r.stderr}"
 
 
 # 9. Drift detector on self

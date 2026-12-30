@@ -167,7 +167,7 @@ def _run_module_json(module: str, args: Sequence[str]) -> dict[str, Any]:
     try:
         proc = subprocess.run(
             [sys.executable, "-m", module, *args, "--json"],
-            capture_output=True, text=True, env=env, timeout=600,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=600, check=False,
         )
         return json.loads(proc.stdout)
     except (subprocess.SubprocessError, json.JSONDecodeError, OSError):
@@ -551,15 +551,13 @@ def _dispatch_extended(cmd: str, rest: list[str]) -> int | None:
         "rule": lambda a: __import__("custom_rules").cmd_rule(a),
     }
     fn = handlers.get(cmd)
-    if fn is not None:
-        return fn(rest)
-    import v4_cli
-    return v4_cli.dispatch_command(cmd, rest)
+    return fn(rest) if fn is not None else __import__("v4_cli").dispatch_command(cmd, rest)
 
 
 def main() -> int:
     """CLI entry point dispatching analysis, compliance, agent runtime, and scaffolding commands."""
     sys.dont_write_bytecode = True
+    __import__("state_paths").configure_utf8_stdio()
     argv = sys.argv[1:]
     if not argv or argv[0] in ("-h", "--help", "help"):
         sys.stdout.write(USAGE)
