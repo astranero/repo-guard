@@ -254,6 +254,7 @@ class AnalysisCache:
                         "SELECT cache_key FROM file_findings ORDER BY last_used ASC LIMIT ?)",
                         (excess,),
                     )
+                self._conn.execute("PRAGMA incremental_vacuum(200)")
         except (sqlite3.Error, OSError) as exc:
             _LOGGER.debug("SQLite cache flush failed: %s", exc)
             self._pending.clear()

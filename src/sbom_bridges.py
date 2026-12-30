@@ -29,7 +29,7 @@ CRA_LEGAL_DISCLAIMER = (
 _SBOM_ENGINES = ("syft", "cdxgen")
 _GRYPE_SEVS = frozenset({"critical", "high", "medium", "low", "info"})
 _FORBIDDEN_IMAGE_SCHEMES = frozenset({
-    "dir", "file", "oci-dir", "oci-archive", "docker-archive", "tar",
+    "dir", "file", "oci-dir", "oci-archive", "docker", "docker-archive", "tar",
     "singularity", "rootfs", "sbom", "docker-daemon", "podman", "http", "https", "ftp", "ssh",
 })
 _OCI_IMAGE_RE = re.compile(

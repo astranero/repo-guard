@@ -315,6 +315,38 @@ class TestItem11StorageSqliteMalwareHygiene(unittest.TestCase):
                 self.assertEqual(cav, 2)
                 self.assertTrue(any("ts" in name for name in cidxs), cidxs)
 
+                # Pruning excess entries in AnalysisCache.flush() executes PRAGMA incremental_vacuum(200)
+                seen_sql: list[str] = []
+                real_connect = sqlite3.connect
+
+                class _SpyConn:
+                    def __init__(self, inner) -> None:
+                        self._inner = inner
+
+                    def execute(self, sql: str, *a, **kw):
+                        seen_sql.append(sql.strip())
+                        return self._inner.execute(sql, *a, **kw)
+
+                    def __enter__(self):
+                        self._inner.__enter__()
+                        return self
+
+                    def __exit__(self, *a):
+                        return self._inner.__exit__(*a)
+
+                    def __getattr__(self, name: str):
+                        return getattr(self._inner, name)
+
+                with mock.patch.object(analysis_cache, "_MAX_ENTRIES", 2), \
+                     mock.patch("sqlite3.connect", side_effect=lambda *a, **kw: _SpyConn(real_connect(*a, **kw))):
+                    with analysis_cache.AnalysisCache(enabled=True) as cache3:
+                        for i in range(4):
+                            cache3.put(f"prune-{i}", [])
+                self.assertTrue(
+                    any("PRAGMA incremental_vacuum(200)" in s for s in seen_sql),
+                    f"Expected PRAGMA incremental_vacuum(200) after prune, saw: {seen_sql}",
+                )
+
     def test_package_malware_sibling_dist_info_truncated_and_guarddog_bridge(self) -> None:
         import package_malware as pm
 
@@ -340,6 +372,18 @@ class TestItem11StorageSqliteMalwareHygiene(unittest.TestCase):
             dep_rep = pm.scan_repo_dependencies(repo, max_packages=2)
             self.assertTrue(dep_rep.get("truncated"), dep_rep)
             self.assertEqual(dep_rep["packages_scanned"], 2)
+
+            # v4_pipeline._run_supply_chain_v4_stage forwards `truncated` into malware_meta
+            import sbom
+            import v4_pipeline
+            inv = sbom.collect_inventory(repo)
+            with mock.patch.object(pm, "scan_repo_dependencies", return_value={
+                "packages_scanned": 60, "scanned_roots": ["node_modules"],
+                "findings": [], "max_score": 0.0, "truncated": True,
+            }):
+                sc_res = v4_pipeline._run_supply_chain_v4_stage(repo, inv, [], include_sca=False)
+            self.assertIn("truncated", sc_res["malware_meta"])
+            self.assertTrue(sc_res["malware_meta"]["truncated"])
 
             # guarddog bridge passes `--` separator and surfaces explicit error key on failure
             with mock.patch("shutil.which", return_value="/usr/bin/guarddog"), \

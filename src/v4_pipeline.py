@@ -239,6 +239,7 @@ def _run_supply_chain_v4_stage(
             "scanned_roots_count": len(dep_mal.get("scanned_roots", [])),
             "findings_count": len(osv_mal) + len(dep_findings),
             "max_score": float(dep_mal.get("max_score", 0.0)),
+            "truncated": bool(dep_mal.get("truncated", False)),
         },
         "frameworks": frameworks,
         "nist_sp_800_218a": nist_map,

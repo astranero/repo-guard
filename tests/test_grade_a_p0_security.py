@@ -31,6 +31,8 @@ class TestP07aSbomValidation(unittest.TestCase):
                 "file:/etc/passwd",
                 "oci-dir:/tmp/evil",
                 "oci-archive:/tmp/evil.tar",
+                "docker:alpine",
+                "docker:alpine:latest",
                 "docker-archive:evil.tar",
                 "tar:/tmp/evil.tar",
                 "singularity:/tmp/evil.sif",
