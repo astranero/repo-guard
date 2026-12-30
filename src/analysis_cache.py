@@ -152,12 +152,13 @@ class AnalysisCache:
             self._open()
 
     def _open(self) -> None:
+        conn: sqlite3.Connection | None = None
         try:
             db_path = _cache_db_path()
             conn = sqlite3.connect(str(db_path), timeout=3.0)
+            conn.execute("PRAGMA busy_timeout=3000")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=3000")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS file_findings (
@@ -170,6 +171,11 @@ class AnalysisCache:
             self._conn = conn
         except (sqlite3.Error, OSError) as exc:
             _LOGGER.debug("SQLite analysis cache unavailable: %s", exc)
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error as close_exc:
+                    _LOGGER.debug("SQLite cache failed-open close error: %s", close_exc)
             self._conn = None
 
     def make_key(
@@ -242,15 +248,19 @@ class AnalysisCache:
 
     def close(self) -> None:
         """Flush pending entries and close the SQLite connection."""
-        if self._conn is None:
+        conn = self._conn
+        if conn is None:
             return
         try:
             self.flush()
-            self._conn.close()
         except (sqlite3.Error, OSError) as exc:
-            _LOGGER.debug("SQLite cache close error: %s", exc)
+            _LOGGER.debug("SQLite cache close flush error: %s", exc)
         finally:
             self._conn = None
+            try:
+                conn.close()
+            except sqlite3.Error as close_exc:
+                _LOGGER.debug("SQLite cache close error: %s", close_exc)
 
     def __enter__(self) -> AnalysisCache:
         return self
