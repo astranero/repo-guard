@@ -11,6 +11,7 @@ pure-Python fallback.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -27,6 +28,16 @@ CRA_LEGAL_DISCLAIMER = (
 )
 _SBOM_ENGINES = ("syft", "cdxgen")
 _GRYPE_SEVS = frozenset({"critical", "high", "medium", "low", "info"})
+_FORBIDDEN_IMAGE_SCHEMES = frozenset({
+    "dir", "file", "oci-dir", "oci-archive", "docker-archive", "tar",
+    "singularity", "rootfs", "sbom", "docker-daemon", "podman", "http", "https", "ftp", "ssh",
+})
+_OCI_IMAGE_RE = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?::[0-9]{1,5})?/)?"
+    r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?"
+    r"(?:@sha(?:256|384|512):[a-fA-F0-9]{32,128})?$"
+)
 
 
 @dataclass(frozen=True)
@@ -105,11 +116,41 @@ def enforce_bsi_zero_vuln_split(
     return out, stripped
 
 
+def validate_sbom_image(image: str) -> str:
+    """Validate an OCI image ref, rejecting CLI flags, local filesystem schemes, and path traversal."""
+    cleaned = (image or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("-") or cleaned.startswith(("/", "\\")) or ".." in cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError(f"Unsafe SBOM image reference rejected: {image!r}")
+    if ":" in cleaned and cleaned.split(":", 1)[0].lower() in _FORBIDDEN_IMAGE_SCHEMES:
+        raise ValueError(f"Local or disallowed SBOM image scheme rejected: {image!r}")
+    if not _OCI_IMAGE_RE.match(cleaned):
+        raise ValueError(f"Invalid OCI image reference: {image!r}")
+    return cleaned
+
+
+def validate_sbom_artifact(artifact: str, workspace_root: Path) -> Path | None:
+    """Validate an optional deployable artifact strictly inside `workspace_root` and non-sensitive."""
+    cleaned = (artifact or "").strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("-"):
+        raise ValueError(f"Unsafe SBOM artifact path rejected: {artifact!r}")
+    from mcp_ext_tools import is_sensitive_host_path, resolve_safe_workspace_path
+    resolved = resolve_safe_workspace_path(cleaned, workspace_root)
+    if is_sensitive_host_path(resolved):
+        raise PermissionError(f"Access to sensitive host path is forbidden: {artifact}")
+    return resolved
+
+
 def _syft_target_arg(target: Path, image: str, artifact: str) -> str:
-    if image.strip():
-        return image.strip()
-    if artifact.strip():
-        return f"file:{Path(artifact).resolve()}"
+    safe_img = validate_sbom_image(image)
+    if safe_img:
+        return safe_img
+    safe_art = validate_sbom_artifact(artifact, target)
+    if safe_art is not None:
+        return f"file:{safe_art}"
     return f"dir:{target.resolve()}"
 
 
@@ -117,7 +158,7 @@ def _run_syft(
     target: Path, *, fmt: str, image: str, artifact: str, policy: bridge_registry.BridgePolicy,
 ) -> tuple[dict[str, Any] | None, bridge_registry.BridgeResult]:
     out_fmt = "spdx-json" if fmt == "spdx" else "cyclonedx-json@1.6"
-    args = [_syft_target_arg(target, image, artifact), "-o", out_fmt]
+    args = ["-o", out_fmt, "--", _syft_target_arg(target, image, artifact)]
     timeout = bridge_registry.bridge_timeout(policy, "syft", fallback=60)
     run = bridge_registry.run_cli_tool("syft", args, cwd=target if target.is_dir() else None, timeout=timeout)
     if not run.available or run.error or not run.stdout.strip():
@@ -136,11 +177,12 @@ def _run_syft(
 def _run_cdxgen(
     target: Path, *, artifact: str, policy: bridge_registry.BridgePolicy,
 ) -> tuple[dict[str, Any] | None, bridge_registry.BridgeResult]:
-    scan_path = Path(artifact).resolve() if artifact.strip() else target.resolve()
+    safe_art = validate_sbom_artifact(artifact, target)
+    scan_path = safe_art if safe_art is not None else target.resolve()
     timeout = bridge_registry.bridge_timeout(policy, "cdxgen", fallback=60)
     with tempfile.TemporaryDirectory(prefix="rg-cdxgen-") as tmp:
         out_file = Path(tmp) / "bom.json"
-        args = ["-o", str(out_file), "--spec-version", "1.6", str(scan_path)]
+        args = ["-o", str(out_file), "--spec-version", "1.6", "--", str(scan_path)]
         run = bridge_registry.run_cli_tool("cdxgen", args, cwd=target if target.is_dir() else None, timeout=timeout)
         if not run.available or run.error or not out_file.is_file():
             err = run.error or (run.stderr.strip()[:200] if run.returncode else "cdxgen produced no output")
@@ -184,18 +226,24 @@ def generate_sbom_with_engine(
 ) -> dict[str, Any]:
     """Generate an SBOM via `syft`, `cdxgen`, or built-in fallback with BSI zero-vuln split."""
     opts = options if options is not None else SbomEngineOptions(**kwargs)
-    tpath = Path(target)
-    eff_policy = opts.policy if opts.policy is not None else bridge_registry.BridgePolicy(mode="auto")
-    chosen = resolve_sbom_engine(opts.engine, eff_policy)
-    doc, receipt_obj = _invoke_sbom_generator(chosen, tpath, opts, eff_policy)
+    tpath = Path(target).resolve()
+    safe_img = validate_sbom_image(opts.image)
+    art_path = validate_sbom_artifact(opts.artifact, tpath)
+    safe_opts = SbomEngineOptions(
+        engine=opts.engine, fmt=opts.fmt, profile=opts.profile,
+        image=safe_img, artifact=str(art_path) if art_path is not None else "",
+        vulnerabilities=opts.vulnerabilities, policy=opts.policy,
+    )
+    eff_policy = safe_opts.policy if safe_opts.policy is not None else bridge_registry.BridgePolicy(mode="auto")
+    chosen = resolve_sbom_engine(safe_opts.engine, eff_policy)
+    doc, receipt_obj = _invoke_sbom_generator(chosen, tpath, safe_opts, eff_policy)
     used_engine = chosen if (doc is not None and receipt_obj.used) else "builtin"
     if doc is None:
-        doc = _build_builtin_sbom(tpath, fmt=opts.fmt, profile=opts.profile, vulnerabilities=opts.vulnerabilities)
-    art_path = Path(opts.artifact).resolve() if opts.artifact.strip() else None
-    doc, stripped = enforce_bsi_zero_vuln_split(doc, profile=opts.profile, artifact_path=art_path)
+        doc = _build_builtin_sbom(tpath, fmt=safe_opts.fmt, profile=safe_opts.profile, vulnerabilities=safe_opts.vulnerabilities)
+    doc, stripped = enforce_bsi_zero_vuln_split(doc, profile=safe_opts.profile, artifact_path=art_path)
     return {
         "engine": used_engine, "mode": "oss" if used_engine != "builtin" else "fallback",
-        "format": opts.fmt, "profile": opts.profile, "document": doc,
+        "format": safe_opts.fmt, "profile": safe_opts.profile, "document": doc,
         "stripped_vulnerabilities": stripped, "receipt": receipt_obj.to_receipt(),
         "legal_note": CRA_LEGAL_DISCLAIMER,
     }
@@ -358,5 +406,7 @@ __all__ = [
     "parse_grype_json",
     "resolve_sbom_engine",
     "run_grype_sbom_bridge",
+    "validate_sbom_artifact",
+    "validate_sbom_image",
     "validate_sbom_external",
 ]

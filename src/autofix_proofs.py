@@ -59,6 +59,18 @@ def _target_mutates_external(targets: list[ast.AST]) -> bool:
 
 
 _SAFE_REPRODUCER_ENV_KEYS: tuple[str, ...] = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR")
+_FORBIDDEN_REPRODUCER_MODULES = frozenset({
+    "os", "subprocess", "socket", "urllib", "http", "shutil", "ctypes", "importlib",
+    "sys", "pathlib", "requests", "httpx", "sqlite3", "builtins", "pickle", "marshal",
+    "runpy", "code", "posix", "nt", "_posixsubprocess", "cffi", "pty", "fcntl", "signal",
+    "multiprocessing", "webbrowser", "ftplib", "smtplib", "telnetlib", "xmlrpc",
+    "shelve", "inspect", "gc", "io", "codecs", "glob", "logging",
+})
+_ISOLATED_REPRODUCER_BOOT = (
+    "import runpy, sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "runpy.run_path(sys.argv[2], run_name='__main__')\n"
+)
 
 
 def _non_call_side_effect(node: ast.AST) -> str | None:
@@ -115,6 +127,52 @@ def classify_function_purity(source: str, func_name: str) -> dict[str, Any]:
     }
 
 
+def _reproducer_import_violation(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            root = alias.name.split(".", 1)[0]
+            if root in _FORBIDDEN_REPRODUCER_MODULES:
+                return f"forbidden_import:{root}"
+    elif isinstance(node, ast.ImportFrom):
+        root = (node.module or "").split(".", 1)[0]
+        if root in _FORBIDDEN_REPRODUCER_MODULES:
+            return f"forbidden_import:{root}"
+    return None
+
+
+def _reproducer_node_violation(node: ast.AST) -> str | None:
+    if imp := _reproducer_import_violation(node):
+        return imp
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        if node.id in (_IMPURE_CALL_PREFIXES - {"tempfile"}) or (node.id.startswith("__") and node.id.endswith("__")):
+            return f"impure_reference:{node.id}"
+    if isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
+        return f"dunder_attr:{node.attr}"
+    if not isinstance(node, ast.Call):
+        return None
+    if isinstance(node.func, ast.Subscript):
+        return "dynamic_subscript_call"
+    dotted = ast.unparse(node.func)
+    root_sym, leaf_sym = dotted.split(".", 1)[0], dotted.rsplit(".", 1)[-1]
+    if root_sym == "tempfile":
+        if leaf_sym == "TemporaryDirectory" and not node.args and not node.keywords:
+            return None
+        return f"unsafe_tempfile:{dotted}"
+    if root_sym in _IMPURE_CALL_PREFIXES or leaf_sym in _IMPURE_METHODS:
+        return f"impure_call:{dotted or leaf_sym}"
+    return None
+
+
+def check_reproducer_purity(reproducer_code: str) -> dict[str, Any]:
+    """Statically verify that `reproducer_code` contains no impure I/O, RCE, or dunder escapes."""
+    try:
+        tree = ast.parse(reproducer_code)
+    except SyntaxError as exc:
+        return {"safe": False, "violations": [f"syntax_error:{exc.msg}"]}
+    violations = sorted({v for n in ast.walk(tree) if (v := _reproducer_node_violation(n)) is not None})
+    return {"safe": not violations, "violations": violations}
+
+
 def _resolve_shadow_file(root: Path, rel_file: str) -> Path | None:
     if "\x00" in rel_file or not rel_file.strip():
         return None
@@ -141,12 +199,12 @@ def _run_reproducer_once(src_root: Path, rel_file: str, file_text: str, reproduc
         env["HOME"] = str(tmp)
         env["TMPDIR"] = str(tmp)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env["PYTHONPATH"] = str(shadow)
+        env["PYTHONSAFEPATH"] = "1"
         try:
             proc = subprocess.run(
-                [sys.executable, str(script_path)],
+                [sys.executable, "-I", "-c", _ISOLATED_REPRODUCER_BOOT, str(shadow), str(script_path)],
                 cwd=str(shadow), env=env, stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, timeout=max(3, int(timeout)), errors="replace",
+                capture_output=True, text=True, timeout=max(3, min(int(timeout), 60)), errors="replace",
             )
             tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-500:]
             return {"ok": proc.returncode == 0, "output": tail}
@@ -162,11 +220,21 @@ def verify_reproducer_proof(
     reproducer_code: str,
     *,
     timeout: int = 15,
+    allow_impure: bool = False,
 ) -> dict[str, Any]:
     """Prove a patch via isolated fail-before / pass-after execution in fresh shadow copies."""
     src_root = Path(root).expanduser().resolve()
     if _resolve_shadow_file(src_root, rel_file) is None:
         return {"gate": "reproducer", "status": "failed", "passed": False, "failed_before": False, "passed_after": False, "before_output": "", "after_output": "", "error": "Path traversal outside shadow root is forbidden"}
+    if not allow_impure:
+        purity = check_reproducer_purity(reproducer_code)
+        if not purity["safe"]:
+            return {
+                "gate": "reproducer", "status": "failed", "passed": False,
+                "failed_before": False, "passed_after": False,
+                "before_output": "", "after_output": "",
+                "error": f"Reproducer rejected by static purity gate: {', '.join(purity['violations'][:5])}",
+            }
     before = _run_reproducer_once(src_root, rel_file, old_text, reproducer_code, timeout)
     after = _run_reproducer_once(src_root, rel_file, new_text, reproducer_code, timeout)
 

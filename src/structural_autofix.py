@@ -495,14 +495,17 @@ def _build_shadow_pipeline(ctx: dict[str, Any], target_finding: dict[str, Any], 
     ]
     repro_code = options.get("reproducer_code")
     if isinstance(repro_code, str) and repro_code.strip():
-        import autofix_proofs
-        pipeline.append(("reproducer", lambda: autofix_proofs.verify_reproducer_proof(root_path, rel_file, old_text, new_text, repro_code, timeout=timeout)))
+        if not bool(options.get("allow_reproducer_exec", True)):
+            pipeline.append(("reproducer", lambda: {"gate": "reproducer", "status": "failed", "passed": False, "error": "Reproducer execution requires allow_reproducer_exec=True."}))
+        else:
+            import autofix_proofs
+            pipeline.append(("reproducer", lambda: autofix_proofs.verify_reproducer_proof(root_path, rel_file, old_text, new_text, repro_code, timeout=timeout)))
     return pipeline
 
 
 def verify_patch_shadow(root: Path | str, rel_file: str, old_text: str, new_text: str, target_finding: dict[str, Any], **options: Any) -> dict[str, Any]:
     """Run the 4-gate (+ optional reproducer) shadow oracle; only commit when all enabled gates pass."""
-    if set(options) - {"commit", "run_typecheck", "run_tests", "timeout", "reproducer_code"}:
+    if set(options) - {"commit", "run_typecheck", "run_tests", "timeout", "reproducer_code", "allow_reproducer_exec"}:
         raise TypeError("Unexpected keyword argument(s) passed to verify_patch_shadow")
     root_path = Path(root).expanduser().resolve()
     target_path = _safe_resolve_inside(root_path, rel_file)

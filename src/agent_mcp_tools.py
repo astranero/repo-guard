@@ -2,7 +2,7 @@
 """
 agent_mcp_tools — Zero-Dependency Native MCP JSON-RPC 2.0 Tool Definitions & Dispatch.
 
-Exposes the 15 structured repo-guard MCP tools over stdio and Streamable HTTP
+Exposes the 16 structured repo-guard MCP tools over stdio and Streamable HTTP
 while delegating PreToolUse/PostToolUse hooks and fix-plan generation to `agent_runtime`.
 """
 from __future__ import annotations
@@ -142,7 +142,9 @@ def _resolve_mcp_sbom_doc(
     import sbom_bridges as _sbr
     fmt = str(args.get("format") or "cyclonedx").lower()
     profile = str(args.get("profile") or "standard").lower()
-    image, artifact = str(args.get("image") or ""), str(args.get("artifact") or "")
+    image = _sbr.validate_sbom_image(str(args.get("image") or ""))
+    art_path = _sbr.validate_sbom_artifact(str(args.get("artifact") or ""), target)
+    artifact = str(art_path) if art_path is not None else ""
     default_eng = "auto" if (image or artifact) else "builtin"
     engine = str(args.get("engine") or default_eng).lower()
     if fmt in ("cyclonedx", "spdx") and (engine != "builtin" or image or artifact):
@@ -184,7 +186,10 @@ def _mcp_generate_sbom(args: dict[str, Any], default_root: Path) -> dict[str, An
     _reach.enrich_sbom_and_vulns(target, summary, allow_network=include_sca)
     enriched_vulns = summary.get("vulnerabilities") or []
 
-    doc, used_engine, mode = _resolve_mcp_sbom_doc(target, inv, args, enriched_vulns)
+    try:
+        doc, used_engine, mode = _resolve_mcp_sbom_doc(target, inv, args, enriched_vulns)
+    except (PermissionError, ValueError) as exc:
+        return {"error": str(exc)}
     validation = _sbr.validate_sbom_external(doc) if bool(args.get("validate", False)) else None
     written, write_err = _write_mcp_sbom_output(args.get("output_path"), target, default_root, doc)
     if write_err:
@@ -312,13 +317,21 @@ def _mcp_apply_and_verify(args: dict[str, Any], default_root: Path) -> dict[str,
     if not isinstance(raw_new, str) or (bool(args.get("commit", False)) and old_text.strip() and not raw_new.strip()):
         return {"ok": False, "passed": False, "error": "Missing or empty 'new_text' string argument"}
     finding = args.get("finding") if isinstance(args.get("finding"), dict) else {}
+    repro_code = args.get("reproducer_code") if isinstance(args.get("reproducer_code"), str) else None
+    allow_repro = bool(args.get("allow_reproducer_exec", False))
+    if repro_code and repro_code.strip() and not allow_repro:
+        return {
+            "ok": False, "passed": False,
+            "error": "Reproducer execution is disabled over MCP by default; set allow_reproducer_exec=True with pure reproducer_code.",
+        }
     return structural_autofix.verify_patch_shadow(
         target, safe_rel, old_text, raw_new, finding,
         commit=bool(args.get("commit", False)),
         run_typecheck=bool(args.get("run_typecheck", False)),
         run_tests=bool(args.get("run_tests", True)),
         timeout=max(5, min(int(args.get("timeout") or 30), 120)),
-        reproducer_code=args.get("reproducer_code") if isinstance(args.get("reproducer_code"), str) else None,
+        reproducer_code=repro_code,
+        allow_reproducer_exec=allow_repro,
     )
 
 

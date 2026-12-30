@@ -193,12 +193,18 @@ class TestReassessmentV2Regressions(unittest.TestCase):
             })
             self.assertEqual(status, "affected")
 
-            # 3. Autofix reproducer strips host secrets from subprocess env
+            # 3. Autofix reproducer rejects impure `import os` by default and strips host secrets when explicitly opted in
             (root / "calc.py").write_text("def val():\n    return 1\n", encoding="utf-8")
             repro = "import os\nassert 'AWS_SECRET_ACCESS_KEY' not in os.environ\nimport calc\nassert calc.val() == 2\n"
+            blocked_proof = autofix_proofs.verify_reproducer_proof(
+                root, "calc.py", "def val():\n    return 1\n", "def val():\n    return 2\n", repro,
+            )
+            self.assertFalse(blocked_proof["passed"], blocked_proof)
+            self.assertIn("purity", blocked_proof["error"].lower())
             with mock.patch.dict(os.environ, {"AWS_SECRET_ACCESS_KEY": "secret-val-do-not-leak"}, clear=False):
                 proof = autofix_proofs.verify_reproducer_proof(
                     root, "calc.py", "def val():\n    return 1\n", "def val():\n    return 2\n", repro,
+                    allow_impure=True,
                 )
             self.assertTrue(proof["passed"], proof)
 
