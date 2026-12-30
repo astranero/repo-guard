@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -331,10 +332,14 @@ def _mcp_apply_and_verify(args: dict[str, Any], default_root: Path) -> dict[str,
     finding = args.get("finding") if isinstance(args.get("finding"), dict) else {}
     repro_code = args.get("reproducer_code") if isinstance(args.get("reproducer_code"), str) else None
     allow_repro = bool(args.get("allow_reproducer_exec", False))
-    if repro_code and repro_code.strip() and not allow_repro:
+    server_repro_opt_in = os.environ.get("REPO_GUARD_ALLOW_REPRODUCER_EXEC", "").strip().lower() in ("1", "true", "yes")
+    if repro_code and repro_code.strip() and not (allow_repro and server_repro_opt_in):
         return {
             "ok": False, "passed": False,
-            "error": "Reproducer execution is disabled over MCP by default; set allow_reproducer_exec=True with pure reproducer_code.",
+            "error": (
+                "Reproducer execution is disabled over MCP by default; set REPO_GUARD_ALLOW_REPRODUCER_EXEC=1 "
+                "on the MCP server and pass allow_reproducer_exec=True with pure reproducer_code."
+            ),
         }
     return structural_autofix.verify_patch_shadow(
         target, safe_rel, old_text, raw_new, finding,
@@ -343,7 +348,7 @@ def _mcp_apply_and_verify(args: dict[str, Any], default_root: Path) -> dict[str,
         run_tests=bool(args.get("run_tests", True)),
         timeout=max(5, min(int(args.get("timeout") or 30), 120)),
         reproducer_code=repro_code,
-        allow_reproducer_exec=allow_repro,
+        allow_reproducer_exec=(allow_repro and server_repro_opt_in),
     )
 
 

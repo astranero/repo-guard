@@ -60,11 +60,22 @@ def _target_mutates_external(targets: list[ast.AST]) -> bool:
 
 _SAFE_REPRODUCER_ENV_KEYS: tuple[str, ...] = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR")
 _ALLOWED_REPRODUCER_STDLIB = frozenset({
-    "abc", "bisect", "calendar", "collections", "copy", "dataclasses",
-    "datetime", "decimal", "difflib", "enum", "fractions", "functools",
-    "hashlib", "heapq", "hmac", "html", "ipaddress", "itertools", "json",
-    "math", "numbers", "operator", "pprint", "re", "statistics", "string",
-    "textwrap", "typing", "unicodedata", "unittest", "uuid",
+    "abc", "bisect", "collections", "copy", "datetime", "decimal", "difflib",
+    "fractions", "functools", "hashlib", "heapq", "hmac", "html", "ipaddress",
+    "itertools", "json", "math", "numbers", "operator", "pprint", "re",
+    "statistics", "string", "textwrap", "typing", "unicodedata",
+})
+_FORBIDDEN_REPRODUCER_ATTRS = frozenset({
+    "os", "sys", "io", "builtins", "bltns", "codecs", "inspect", "types",
+    "loader", "mock", "subprocess", "shutil", "socket", "ctypes", "importlib",
+    "runpy", "pty", "fcntl", "signal", "gc", "pathlib", "tempfile", "urllib",
+    "http", "posix", "nt", "FileIO", "BufferedReader", "BufferedWriter",
+    "TextIOWrapper", "posix_spawn", "posix_spawnp", "spawnv", "spawnvp",
+    "spawnve", "spawnl", "spawnlp", "execv", "execve", "execl", "execlp",
+    "fork", "popen", "system", "open", "unlink", "remove", "rmdir", "rename",
+    "replace", "chmod", "chown", "mkdir", "makedirs", "symlink", "link",
+    "kill", "killpg", "eval", "exec", "compile", "getattr", "setattr",
+    "delattr", "globals", "locals", "vars",
 })
 _STDLIB_AND_BUILTIN_MODULES = frozenset(sys.stdlib_module_names) | frozenset(sys.builtin_module_names)
 _FORBIDDEN_THIRD_PARTY_MODULES = frozenset({
@@ -136,6 +147,16 @@ def classify_function_purity(source: str, func_name: str) -> dict[str, Any]:
     }
 
 
+def _is_forbidden_ident(name: str) -> bool:
+    return name.startswith("_") or name in _FORBIDDEN_REPRODUCER_ATTRS or name in _IMPURE_METHODS
+
+
+def _check_non_stdlib_module(root: str, allowed_local_modules: frozenset[str] | None) -> str | None:
+    if allowed_local_modules is not None:
+        return None if root in allowed_local_modules else f"forbidden_import:{root}"
+    return f"forbidden_import:{root}" if root in _FORBIDDEN_THIRD_PARTY_MODULES else None
+
+
 def _check_reproducer_module(
     mod_name: str,
     allowed_local_modules: frozenset[str] | None,
@@ -143,16 +164,12 @@ def _check_reproducer_module(
     parts = [p for p in (mod_name or "").split(".") if p]
     if not parts:
         return None
+    if any(_is_forbidden_ident(p) for p in parts):
+        return f"forbidden_import:{mod_name}"
     root = parts[0]
-    if any(p.startswith("_") for p in parts):
-        return f"forbidden_import:{root}"
     if root in _STDLIB_AND_BUILTIN_MODULES:
-        return None if root in _ALLOWED_REPRODUCER_STDLIB else f"forbidden_import:{root}"
-    if allowed_local_modules is not None:
-        return None if root in allowed_local_modules else f"forbidden_import:{root}"
-    if root in _FORBIDDEN_THIRD_PARTY_MODULES:
-        return f"forbidden_import:{root}"
-    return None
+        return None if (len(parts) == 1 and root in _ALLOWED_REPRODUCER_STDLIB) else f"forbidden_import:{mod_name}"
+    return _check_non_stdlib_module(root, allowed_local_modules)
 
 
 def _reproducer_import_violations(
@@ -167,8 +184,13 @@ def _reproducer_import_violations(
     if isinstance(node, ast.ImportFrom):
         if node.level > 0:
             return ["forbidden_import:relative"]
-        hit = _check_reproducer_module(node.module or "", allowed_local_modules)
-        return [hit] if hit is not None else []
+        hits: list[str] = []
+        if (hit := _check_reproducer_module(node.module or "", allowed_local_modules)) is not None:
+            hits.append(hit)
+        for alias in node.names:
+            if alias.name == "*" or _is_forbidden_ident(alias.name):
+                hits.append(f"forbidden_import_name:{alias.name}")
+        return hits
     return []
 
 
@@ -176,9 +198,18 @@ def _reproducer_call_violation(node: ast.Call) -> str | None:
     if isinstance(node.func, ast.Subscript):
         return "dynamic_subscript_call"
     dotted = ast.unparse(node.func)
-    root_sym, leaf_sym = dotted.split(".", 1)[0], dotted.rsplit(".", 1)[-1]
-    if root_sym in _IMPURE_CALL_PREFIXES or leaf_sym in _IMPURE_METHODS:
-        return f"impure_call:{dotted or leaf_sym}"
+    for seg in (s.split("(", 1)[0] for s in dotted.split(".") if s):
+        if _is_forbidden_ident(seg) or seg in _IMPURE_CALL_PREFIXES:
+            return f"impure_call:{dotted or seg}"
+    return None
+
+
+def _reproducer_ref_violation(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        if node.id in _IMPURE_CALL_PREFIXES or node.id in _FORBIDDEN_REPRODUCER_ATTRS or node.id.startswith("__"):
+            return f"impure_reference:{node.id}"
+    if isinstance(node, ast.Attribute) and _is_forbidden_ident(node.attr):
+        return f"forbidden_attr:{node.attr}"
     return None
 
 
@@ -188,11 +219,8 @@ def _reproducer_node_violations(
 ) -> list[str]:
     if imps := _reproducer_import_violations(node, allowed_local_modules):
         return imps
-    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-        if node.id in _IMPURE_CALL_PREFIXES or (node.id.startswith("__") and node.id.endswith("__")):
-            return [f"impure_reference:{node.id}"]
-    if isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
-        return [f"dunder_attr:{node.attr}"]
+    if ref := _reproducer_ref_violation(node):
+        return [ref]
     if isinstance(node, ast.Call):
         hit = _reproducer_call_violation(node)
         return [hit] if hit is not None else []
@@ -259,9 +287,42 @@ def _resolve_shadow_file(root: Path, rel_file: str) -> Path | None:
     return cand if cand.is_relative_to(base) and cand != base else None
 
 
+def _repro_seatbelt_profile(tmp_dir: Path) -> str:
+    home = Path.home().resolve()
+    deny_reads = [
+        *(str(home / rel) for rel in (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".config/gh", "Library/Keychains")),
+        "/etc/passwd", "/etc/hosts", "/etc/shadow", "/Library/Keychains",
+    ]
+    esc = lambda p: str(p).replace("\\", "\\\\").replace('"', '\\"')
+    lines = ["(version 1)", "(allow default)", "(deny network*)"]
+    lines.extend(f'(deny file-read* (subpath "{esc(p)}"))' for p in deny_reads)
+    lines.append("(deny file-write*)")
+    for w in {str(tmp_dir), str(tmp_dir.resolve())}:
+        lines.append(f'(allow file-write* (subpath "{esc(w)}"))')
+    lines.extend(f'(allow file-write* (literal "{d}"))' for d in ("/dev/null", "/dev/stdout", "/dev/stderr"))
+    return "\n".join(lines) + "\n"
+
+
+def _wrap_reproducer_cmd(base_cmd: list[str], tmp_dir: Path, shadow: Path) -> tuple[list[str], Path | None]:
+    if sys.platform == "darwin" and (sb_exe := shutil.which("sandbox-exec")):
+        prof = tmp_dir / "_rg_repro.sb"
+        prof.write_text(_repro_seatbelt_profile(tmp_dir), encoding="utf-8")
+        return [sb_exe, "-f", str(prof), *base_cmd], prof
+    if sys.platform.startswith("linux") and (bw := shutil.which("bwrap")):
+        probe = subprocess.run([bw, "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--unshare-net", "--", "/bin/true"], capture_output=True, timeout=3, check=False)
+        if probe.returncode == 0:
+            td, sh = str(tmp_dir.resolve()), str(shadow.resolve())
+            cmd = [bw, "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--bind", td, td, "--dev", "/dev", "--proc", "/proc", "--chdir", sh]
+            if Path("/run").exists():
+                cmd.extend(["--tmpfs", "/run"])
+            return [*cmd, "--unshare-net", "--", *base_cmd], None
+    return base_cmd, None
+
+
 def _run_reproducer_once(src_root: Path, rel_file: str, file_text: str, reproducer_code: str, timeout: int) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="rg-repro-") as tmp:
-        shadow = Path(tmp) / "repo"
+        tmp_path = Path(tmp)
+        shadow = tmp_path / "repo"
         shutil.copytree(src_root, shadow, ignore=_SHADOW_IGNORE, symlinks=True)
         target = _resolve_shadow_file(shadow, rel_file)
         if target is None:
@@ -271,20 +332,24 @@ def _run_reproducer_once(src_root: Path, rel_file: str, file_text: str, reproduc
         script_path = shadow / "_rg_reproducer_check.py"
         script_path.write_text(reproducer_code, encoding="utf-8")
         env = {k: os.environ[k] for k in _SAFE_REPRODUCER_ENV_KEYS if k in os.environ}
-        env["HOME"] = str(tmp)
-        env["TMPDIR"] = str(tmp)
+        env["HOME"] = str(tmp_path)
+        env["TMPDIR"] = str(tmp_path)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONSAFEPATH"] = "1"
+        base_cmd = [sys.executable, "-I", "-c", _ISOLATED_REPRODUCER_BOOT, str(shadow), str(script_path)]
+        run_cmd, prof = _wrap_reproducer_cmd(base_cmd, tmp_path, shadow)
         try:
             proc = subprocess.run(
-                [sys.executable, "-I", "-c", _ISOLATED_REPRODUCER_BOOT, str(shadow), str(script_path)],
-                cwd=str(shadow), env=env, stdin=subprocess.DEVNULL,
+                run_cmd, cwd=str(shadow), env=env, stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, timeout=max(3, min(int(timeout), 60)), errors="replace",
             )
             tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-500:]
             return {"ok": proc.returncode == 0, "output": tail}
         except subprocess.TimeoutExpired:
             return {"ok": False, "output": "Reproducer timed out."}
+        finally:
+            if prof is not None:
+                prof.unlink(missing_ok=True)
 
 
 def verify_reproducer_proof(

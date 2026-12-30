@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -166,7 +167,10 @@ class TestP07bReproducerRceDefense(unittest.TestCase):
                 "__import__('os').system('id')\n",
                 "().__class__.__base__.__subclasses__()\n",
             ]
-            with mock.patch("subprocess.run") as run_mock:
+            with (
+                mock.patch.dict(os.environ, {"REPO_GUARD_ALLOW_REPRODUCER_EXEC": "1"}),
+                mock.patch("subprocess.run") as run_mock,
+            ):
                 for payload in impure_payloads:
                     with self.subTest(payload=payload.splitlines()[0]):
                         resp = agent_mcp_tools.handle_mcp_request({
@@ -212,7 +216,29 @@ class TestP07bReproducerRceDefense(unittest.TestCase):
                 captured_envs.append(dict(kw.get("env") or {}))
                 return real_run(cmd, *a, **kw)
 
-            with mock.patch.object(autofix_proofs.subprocess, "run", side_effect=_spy_run):
+            # Without server-side REPO_GUARD_ALLOW_REPRODUCER_EXEC=1, MCP MUST reject even when client passes allow_reproducer_exec=True
+            with mock.patch.dict(os.environ, {"REPO_GUARD_ALLOW_REPRODUCER_EXEC": ""}):
+                resp_denied = agent_mcp_tools.handle_mcp_request({
+                    "jsonrpc": "2.0", "id": 219, "method": "tools/call",
+                    "params": {
+                        "name": "repo_guard_apply_and_verify",
+                        "arguments": {
+                            "path": str(proj), "file": "hashmod.py", "new_text": new_src,
+                            "finding": {"file": "hashmod.py", "line": 3, "cwe": "CWE-328", "message": "hashlib.md5"},
+                            "commit": False, "run_tests": False,
+                            "allow_reproducer_exec": True, "reproducer_code": pure_repro,
+                        },
+                    },
+                }, proj)
+            body_denied = json.loads(resp_denied["result"]["content"][0]["text"])
+            self.assertFalse(body_denied["ok"], body_denied)
+            self.assertFalse(body_denied["passed"], body_denied)
+            self.assertIn("REPO_GUARD_ALLOW_REPRODUCER_EXEC", body_denied["error"])
+
+            with (
+                mock.patch.dict(os.environ, {"REPO_GUARD_ALLOW_REPRODUCER_EXEC": "1"}),
+                mock.patch.object(autofix_proofs.subprocess, "run", side_effect=_spy_run),
+            ):
                 resp = agent_mcp_tools.handle_mcp_request({
                     "jsonrpc": "2.0", "id": 22, "method": "tools/call",
                     "params": {
@@ -234,8 +260,9 @@ class TestP07bReproducerRceDefense(unittest.TestCase):
             self.assertTrue(body["ok"], body)
             self.assertTrue(body["passed"], body)
             self.assertEqual(body["gates"]["reproducer"]["status"], "passed")
-            self.assertEqual(len(captured_cmds), 2)
-            for cmd, env in zip(captured_cmds, captured_envs):
+            repro_cmds = [(cmd, env) for cmd, env in zip(captured_cmds, captured_envs) if "-I" in cmd]
+            self.assertEqual(len(repro_cmds), 2)
+            for cmd, env in repro_cmds:
                 self.assertIn("-I", cmd)
                 self.assertEqual(env.get("PYTHONSAFEPATH"), "1")
 
@@ -258,6 +285,14 @@ class TestP07bReproducerRceDefense(unittest.TestCase):
             "import zipimport\n",
             "import pkgutil\n",
             "import _posixsubprocess\n",
+            "import uuid\nuuid.os.posix_spawn('/usr/bin/touch', ['touch', '/tmp/pwn'], {})\n",
+            "import unittest.mock as m\nm.io.FileIO('/etc/hosts', 'rb').read(64)\n",
+            "import unittest\nunittest.loader.os.system('id')\n",
+            "from enum import bltns\nbltns.open('/etc/hosts').read()\n",
+            "import json\njson.codecs.open('/etc/hosts').read()\n",
+            "import typing\ntyping.sys.exit(0)\n",
+            "import dataclasses\ndataclasses.inspect.getsource(object)\n",
+            "import collections\ncollections._sys.exit(0)\n",
         ]
         for code in bypasses:
             with self.subTest(code=code.splitlines()[0]):
