@@ -293,6 +293,9 @@ class TestP07bReproducerRceDefense(unittest.TestCase):
             "import typing\ntyping.sys.exit(0)\n",
             "import dataclasses\ndataclasses.inspect.getsource(object)\n",
             "import collections\ncollections._sys.exit(0)\n",
+            "import operator\noperator.attrgetter('__class__.__mro__')(())\n",
+            "import string\nstring.Formatter().get_field('0.__class__.__mro__', ((),), {})\n",
+            "\"{0.__class__.__mro__}\".format(())\n",
         ]
         for code in bypasses:
             with self.subTest(code=code.splitlines()[0]):

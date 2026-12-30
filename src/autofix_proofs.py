@@ -62,8 +62,8 @@ _SAFE_REPRODUCER_ENV_KEYS: tuple[str, ...] = ("PATH", "LANG", "LC_ALL", "LC_CTYP
 _ALLOWED_REPRODUCER_STDLIB = frozenset({
     "abc", "bisect", "collections", "copy", "datetime", "decimal", "difflib",
     "fractions", "functools", "hashlib", "heapq", "hmac", "html", "ipaddress",
-    "itertools", "json", "math", "numbers", "operator", "pprint", "re",
-    "statistics", "string", "textwrap", "typing", "unicodedata",
+    "itertools", "json", "math", "numbers", "pprint", "re", "statistics",
+    "textwrap", "unicodedata",
 })
 _FORBIDDEN_REPRODUCER_ATTRS = frozenset({
     "os", "sys", "io", "builtins", "bltns", "codecs", "inspect", "types",
@@ -75,7 +75,9 @@ _FORBIDDEN_REPRODUCER_ATTRS = frozenset({
     "fork", "popen", "system", "open", "unlink", "remove", "rmdir", "rename",
     "replace", "chmod", "chown", "mkdir", "makedirs", "symlink", "link",
     "kill", "killpg", "eval", "exec", "compile", "getattr", "setattr",
-    "delattr", "globals", "locals", "vars",
+    "delattr", "globals", "locals", "vars", "attrgetter", "methodcaller",
+    "itemgetter", "Formatter", "get_field", "get_value", "get_type_hints",
+    "format_map",
 })
 _STDLIB_AND_BUILTIN_MODULES = frozenset(sys.stdlib_module_names) | frozenset(sys.builtin_module_names)
 _FORBIDDEN_THIRD_PARTY_MODULES = frozenset({
@@ -205,6 +207,8 @@ def _reproducer_call_violation(node: ast.Call) -> str | None:
 
 
 def _reproducer_ref_violation(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and ".__" in node.value:
+        return "forbidden_dunder_string"
     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
         if node.id in _IMPURE_CALL_PREFIXES or node.id in _FORBIDDEN_REPRODUCER_ATTRS or node.id.startswith("__"):
             return f"impure_reference:{node.id}"
@@ -287,18 +291,32 @@ def _resolve_shadow_file(root: Path, rel_file: str) -> Path | None:
     return cand if cand.is_relative_to(base) and cand != base else None
 
 
+def _expand_path_variants(raw_paths: tuple[str, ...]) -> list[str]:
+    out: list[str] = []
+    for raw in raw_paths:
+        for cand in (raw, str(Path(raw).resolve())):
+            if cand not in out:
+                out.append(cand)
+    return out
+
+
 def _repro_seatbelt_profile(tmp_dir: Path) -> str:
     home = Path.home().resolve()
-    deny_reads = [
+    raw_denies = (
+        str(home),
         *(str(home / rel) for rel in (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".config/gh", "Library/Keychains")),
         "/etc/passwd", "/etc/hosts", "/etc/shadow", "/Library/Keychains",
-    ]
+    )
+    allow_reads = _expand_path_variants((
+        str(tmp_dir), str(Path(sys.executable).resolve().parent),
+        sys.prefix, sys.base_prefix, sys.exec_prefix, str(home / ".local" / "share" / "uv"),
+    ))
     esc = lambda p: str(p).replace("\\", "\\\\").replace('"', '\\"')
     lines = ["(version 1)", "(allow default)", "(deny network*)"]
-    lines.extend(f'(deny file-read* (subpath "{esc(p)}"))' for p in deny_reads)
+    lines.extend(f'(deny file-read* (subpath "{esc(p)}"))' for p in _expand_path_variants(raw_denies))
+    lines.extend(f'(allow file-read* (subpath "{esc(p)}"))' for p in allow_reads)
     lines.append("(deny file-write*)")
-    for w in {str(tmp_dir), str(tmp_dir.resolve())}:
-        lines.append(f'(allow file-write* (subpath "{esc(w)}"))')
+    lines.extend(f'(allow file-write* (subpath "{esc(w)}"))' for w in _expand_path_variants((str(tmp_dir),)))
     lines.extend(f'(allow file-write* (literal "{d}"))' for d in ("/dev/null", "/dev/stdout", "/dev/stderr"))
     return "\n".join(lines) + "\n"
 
