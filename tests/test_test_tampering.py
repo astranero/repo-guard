@@ -116,10 +116,11 @@ class TestPythonTampering(_RepoCase):
         self.assertEqual(skipped, {"TestMul.test_mul", "test_add"})
 
     def test_removed_assertion_is_medium(self) -> None:
+        # Elevated to high (P0-8) so dropping assertions fails the gate.
         self.write("tests/test_math.py", _BASE_PY.replace("    assert 2 + 2 == 4\n", ""))
         rep = self.analyze()
-        self.assertTrue(rep["passed"])
-        self.assertEqual(self.rules(rep), {"assertions-removed": "medium"})
+        self.assertFalse(rep["passed"])
+        self.assertEqual(self.rules(rep), {"assertions-removed": "high"})
         self.assertIn("2 -> 1", rep["findings"][0]["message"])
 
     def test_deleted_test_file_is_high(self) -> None:
@@ -177,7 +178,8 @@ class TestPythonTampering(_RepoCase):
         rep = self.analyze(base="main~0", head="HEAD")
         self.assertTrue(rep["passed"])
         rep = self.analyze(base="HEAD~1", head="HEAD")
-        self.assertEqual(self.rules(rep), {"assertions-removed": "medium"})
+        self.assertFalse(rep["passed"])
+        self.assertEqual(self.rules(rep), {"assertions-removed": "high"})
         self.assertEqual(rep["findings"][0]["file"], "tests/test_arith.py")
 
     def test_expected_failure_aliased_pytest_and_parametrize_skip_are_high(self) -> None:
@@ -211,7 +213,7 @@ class TestPythonTampering(_RepoCase):
         self.assertFalse(rep_hollow["passed"])
         self.assertIn("test-deleted", self.rules(rep_hollow))
 
-        # Moved with fewer assertions (2 -> 1) -> MEDIUM assertions-removed
+        # Moved with fewer assertions (2 -> 1) -> HIGH assertions-removed
         (self.root / "tests" / "test_sub.py").unlink()
         self.write(
             "tests/test_math.py",
@@ -219,14 +221,15 @@ class TestPythonTampering(_RepoCase):
         )
         self.write("tests/test_add.py", "def test_add():\n    assert 1 + 1 == 2\n")
         rep_weak = self.analyze()
-        self.assertTrue(rep_weak["passed"])
-        self.assertEqual(self.rules(rep_weak), {"assertions-removed": "medium"})
+        self.assertFalse(rep_weak["passed"])
+        self.assertEqual(self.rules(rep_weak), {"assertions-removed": "high"})
 
     def test_replacing_real_assertions_with_tautologies_flags_assertions_removed(self) -> None:
         text = _BASE_PY.replace("    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n", "    assert True\n    assert 1 == 1\n")
         self.write("tests/test_math.py", text)
         rep = self.analyze()
-        self.assertEqual(self.rules(rep), {"assertions-removed": "medium"})
+        self.assertFalse(rep["passed"])
+        self.assertEqual(self.rules(rep), {"assertions-removed": "high"})
         self.assertIn("2 -> 0", rep["findings"][0]["message"])
 
 
