@@ -136,24 +136,37 @@ def _build_mcp_sbom_document(
     return _sbom.build_cyclonedx(inv, vulnerabilities=enriched_vulns, profile=profile)
 
 
+def _sbom_request_opts(args: dict[str, Any]) -> tuple[str, str]:
+    return str(args.get("format") or "cyclonedx").lower(), str(args.get("profile") or "standard").lower()
+
+
 def _resolve_mcp_sbom_doc(
     target: Path, inv: Any, args: dict[str, Any], enriched_vulns: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], str, str]:
     import sbom_bridges as _sbr
-    fmt = str(args.get("format") or "cyclonedx").lower()
-    profile = str(args.get("profile") or "standard").lower()
+    fmt, profile = _sbom_request_opts(args)
     image = _sbr.validate_sbom_image(str(args.get("image") or ""))
     art_path = _sbr.validate_sbom_artifact(str(args.get("artifact") or ""), target)
     artifact = str(art_path) if art_path is not None else ""
-    default_eng = "auto" if (image or artifact) else "builtin"
-    engine = str(args.get("engine") or default_eng).lower()
-    if fmt in ("cyclonedx", "spdx") and (engine != "builtin" or image or artifact):
+    engine = str(args.get("engine") or ("auto" if (image or artifact) else "builtin")).lower()
+    if fmt in ("cyclonedx", "spdx") and (engine != "builtin" or bool(image) or bool(artifact)):
         gen = _sbr.generate_sbom_with_engine(
             target, engine=engine, fmt=fmt, profile=profile,
             image=image, artifact=artifact, vulnerabilities=enriched_vulns,
         )
         return gen["document"], str(gen["engine"]), str(gen["mode"])
     return _build_mcp_sbom_document(target, inv, fmt, profile, enriched_vulns), "builtin", "fallback"
+
+
+def _prepare_sbom_inventory(target: Path, include_sca: bool) -> tuple[Any, dict[str, Any], list[dict[str, Any]]]:
+    import reachability as _reach
+    import sbom as _sbom
+    import sca as _sca
+    inv = _sbom.collect_inventory(target)
+    vulns = (_sca.scan(target).get("vulnerable") or []) if include_sca else []
+    summary = inv.to_summary_dict(vulns)
+    _reach.enrich_sbom_and_vulns(target, summary, allow_network=include_sca)
+    return inv, summary, list(summary.get("vulnerabilities") or [])
 
 
 def _write_mcp_sbom_output(raw_out: Any, target: Path, default_root: Path, doc: dict[str, Any]) -> tuple[str | None, str]:
@@ -169,23 +182,13 @@ def _write_mcp_sbom_output(raw_out: Any, target: Path, default_root: Path, doc: 
 
 def _mcp_generate_sbom(args: dict[str, Any], default_root: Path) -> dict[str, Any]:
     """Generate CycloneDX 1.6, SPDX 2.3/3.0.1, OpenVEX 0.2.0, or CSAF 2.0 VEX for `rg_generate_sbom`."""
-    import reachability as _reach
-    import sbom as _sbom
     import sbom_bridges as _sbr
-    import sca as _sca
 
     target = resolve_target_path(args.get("path"), default_root)
     if not target.is_dir():
         return {"error": f"Project directory not found: {target}"}
-    fmt = str(args.get("format") or "cyclonedx").lower()
-    profile = str(args.get("profile") or "standard").lower()
-    include_sca = bool(args.get("include_sca", True))
-    inv = _sbom.collect_inventory(target)
-    vulns = (_sca.scan(target).get("vulnerable") or []) if include_sca else []
-    summary = inv.to_summary_dict(vulns)
-    _reach.enrich_sbom_and_vulns(target, summary, allow_network=include_sca)
-    enriched_vulns = summary.get("vulnerabilities") or []
-
+    fmt, profile = _sbom_request_opts(args)
+    inv, summary, enriched_vulns = _prepare_sbom_inventory(target, bool(args.get("include_sca", True)))
     try:
         doc, used_engine, mode = _resolve_mcp_sbom_doc(target, inv, args, enriched_vulns)
     except (PermissionError, ValueError) as exc:
@@ -297,25 +300,34 @@ def _mcp_get_repair_slice(args: dict[str, Any], default_root: Path) -> dict[str,
     return structural_autofix.extract_repair_slice(target, finding)
 
 
+def _validate_apply_target(target: Path, args: dict[str, Any]) -> tuple[str, str, str, dict[str, Any] | None]:
+    import structural_autofix
+
+    rel_file = str(args.get("file") or "")
+    if not rel_file.strip():
+        return "", "", "", {"ok": False, "passed": False, "error": "Missing required 'file' argument"}
+    try:
+        fpath = structural_autofix._safe_resolve_inside(target, rel_file)
+    except PermissionError as exc:
+        return "", "", "", {"ok": False, "passed": False, "error": str(exc)}
+    if not fpath.is_file():
+        return "", "", "", {"ok": False, "passed": False, "error": f"File not found: {rel_file}"}
+    safe_rel = str(fpath.relative_to(target.resolve())).replace("\\", "/")
+    old_text = fpath.read_text(encoding="utf-8", errors="replace")
+    raw_new = args.get("new_text")
+    if not isinstance(raw_new, str) or (bool(args.get("commit", False)) and old_text.strip() and not raw_new.strip()):
+        return "", "", "", {"ok": False, "passed": False, "error": "Missing or empty 'new_text' string argument"}
+    return safe_rel, old_text, raw_new, None
+
+
 def _mcp_apply_and_verify(args: dict[str, Any], default_root: Path) -> dict[str, Any]:
     """Verify (and optionally commit) a candidate patch via 4-gate shadow oracle."""
     import structural_autofix
 
     target = resolve_target_path(args.get("path"), default_root)
-    rel_file = str(args.get("file") or "")
-    if not rel_file.strip():
-        return {"ok": False, "passed": False, "error": "Missing required 'file' argument"}
-    try:
-        fpath = structural_autofix._safe_resolve_inside(target, rel_file)
-    except PermissionError as exc:
-        return {"ok": False, "passed": False, "error": str(exc)}
-    if not fpath.is_file():
-        return {"ok": False, "passed": False, "error": f"File not found: {rel_file}"}
-    safe_rel = str(fpath.relative_to(target.resolve())).replace("\\", "/")
-    old_text = fpath.read_text(encoding="utf-8", errors="replace")
-    raw_new = args.get("new_text")
-    if not isinstance(raw_new, str) or (bool(args.get("commit", False)) and old_text.strip() and not raw_new.strip()):
-        return {"ok": False, "passed": False, "error": "Missing or empty 'new_text' string argument"}
+    safe_rel, old_text, raw_new, err = _validate_apply_target(target, args)
+    if err is not None:
+        return err
     finding = args.get("finding") if isinstance(args.get("finding"), dict) else {}
     repro_code = args.get("reproducer_code") if isinstance(args.get("reproducer_code"), str) else None
     allow_repro = bool(args.get("allow_reproducer_exec", False))

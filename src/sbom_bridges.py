@@ -156,7 +156,7 @@ def _syft_target_arg(target: Path, image: str, artifact: str) -> str:
 
 def _run_syft(
     target: Path, *, fmt: str, image: str, artifact: str, policy: bridge_registry.BridgePolicy,
-) -> tuple[dict[str, Any] | None, bridge_registry.BridgeResult]:
+) -> dict[str, Any]:
     out_fmt = "spdx-json" if fmt == "spdx" else "cyclonedx-json@1.6"
     args = ["-o", out_fmt, "--", _syft_target_arg(target, image, artifact)]
     timeout = bridge_registry.bridge_timeout(policy, "syft", fallback=60)
@@ -164,19 +164,19 @@ def _run_syft(
     if not run.available or run.error or not run.stdout.strip():
         err = run.error or (run.stderr.strip()[:200] if run.returncode else "empty syft output")
         res = bridge_registry.BridgeResult("syft", "sbom", available=run.available, used=False, mode="fallback", elapsed_ms=run.elapsed_ms, error=err)
-        return None, res
+        return {"doc": None, "receipt": res}
     try:
         doc = json.loads(run.stdout)
     except ValueError as exc:
         res = bridge_registry.BridgeResult("syft", "sbom", available=True, used=False, mode="fallback", elapsed_ms=run.elapsed_ms, error=str(exc))
-        return None, res
+        return {"doc": None, "receipt": res}
     res = bridge_registry.BridgeResult("syft", "sbom", available=True, used=True, mode="oss", artifacts={"format": out_fmt}, elapsed_ms=run.elapsed_ms)
-    return (doc if isinstance(doc, dict) else None), res
+    return {"doc": doc if isinstance(doc, dict) else None, "receipt": res}
 
 
 def _run_cdxgen(
     target: Path, *, artifact: str, policy: bridge_registry.BridgePolicy,
-) -> tuple[dict[str, Any] | None, bridge_registry.BridgeResult]:
+) -> dict[str, Any]:
     safe_art = validate_sbom_artifact(artifact, target)
     scan_path = safe_art if safe_art is not None else target.resolve()
     timeout = bridge_registry.bridge_timeout(policy, "cdxgen", fallback=60)
@@ -187,14 +187,14 @@ def _run_cdxgen(
         if not run.available or run.error or not out_file.is_file():
             err = run.error or (run.stderr.strip()[:200] if run.returncode else "cdxgen produced no output")
             res = bridge_registry.BridgeResult("cdxgen", "sbom", available=run.available, used=False, mode="fallback", elapsed_ms=run.elapsed_ms, error=err)
-            return None, res
+            return {"doc": None, "receipt": res}
         try:
             doc = json.loads(out_file.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             res = bridge_registry.BridgeResult("cdxgen", "sbom", available=True, used=False, mode="fallback", elapsed_ms=run.elapsed_ms, error=str(exc))
-            return None, res
+            return {"doc": None, "receipt": res}
     res = bridge_registry.BridgeResult("cdxgen", "sbom", available=True, used=True, mode="oss", artifacts={"format": "cyclonedx-1.6"}, elapsed_ms=run.elapsed_ms)
-    return (doc if isinstance(doc, dict) else None), res
+    return {"doc": doc if isinstance(doc, dict) else None, "receipt": res}
 
 
 def _build_builtin_sbom(
@@ -211,12 +211,12 @@ def _build_builtin_sbom(
 
 def _invoke_sbom_generator(
     chosen: str, tpath: Path, opts: SbomEngineOptions, eff_policy: bridge_registry.BridgePolicy,
-) -> tuple[dict[str, Any] | None, bridge_registry.BridgeResult]:
+) -> dict[str, Any]:
     if chosen == "syft" and opts.fmt in ("cyclonedx", "spdx"):
         return _run_syft(tpath, fmt=opts.fmt, image=opts.image, artifact=opts.artifact, policy=eff_policy)
     if chosen == "cdxgen" and opts.fmt == "cyclonedx" and not opts.image.strip():
         return _run_cdxgen(tpath, artifact=opts.artifact, policy=eff_policy)
-    return None, bridge_registry.BridgeResult("builtin", "sbom", available=True, used=False, mode="fallback")
+    return {"doc": None, "receipt": bridge_registry.BridgeResult("builtin", "sbom", available=True, used=False, mode="fallback")}
 
 
 def generate_sbom_with_engine(
@@ -236,7 +236,8 @@ def generate_sbom_with_engine(
     )
     eff_policy = safe_opts.policy if safe_opts.policy is not None else bridge_registry.BridgePolicy(mode="auto")
     chosen = resolve_sbom_engine(safe_opts.engine, eff_policy)
-    doc, receipt_obj = _invoke_sbom_generator(chosen, tpath, safe_opts, eff_policy)
+    gen_res = _invoke_sbom_generator(chosen, tpath, safe_opts, eff_policy)
+    doc, receipt_obj = gen_res["doc"], gen_res["receipt"]
     used_engine = chosen if (doc is not None and receipt_obj.used) else "builtin"
     if doc is None:
         doc = _build_builtin_sbom(tpath, fmt=safe_opts.fmt, profile=safe_opts.profile, vulnerabilities=safe_opts.vulnerabilities)

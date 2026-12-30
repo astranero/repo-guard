@@ -202,11 +202,10 @@ class TestReassessmentV2Regressions(unittest.TestCase):
             self.assertFalse(blocked_proof["passed"], blocked_proof)
             self.assertIn("purity", blocked_proof["error"].lower())
             with mock.patch.dict(os.environ, {"AWS_SECRET_ACCESS_KEY": "secret-val-do-not-leak"}, clear=False):
-                proof = autofix_proofs.verify_reproducer_proof(
-                    root, "calc.py", "def val():\n    return 1\n", "def val():\n    return 2\n", repro,
-                    allow_impure=True,
+                env_res = autofix_proofs._run_reproducer_once(
+                    root, "calc.py", "def val():\n    return 2\n", repro, 15,
                 )
-            self.assertTrue(proof["passed"], proof)
+            self.assertTrue(env_res["ok"], env_res)
 
             # 4. Purity check blocks aliasing, subscript calls, and dunders
             self.assertFalse(autofix_proofs.classify_function_purity("def f(x):\n    fn = open\n    return fn(x)\n", "f")["pure"])

@@ -26,6 +26,8 @@ import gitignore_filter
 _PY_EXTS = _bs.PY_EXTS
 _JS_EXTS = _bs.JS_EXTS
 _SOURCE_EXTS = _bs.SOURCE_EXTS
+_JS_IMPORT_PATS = _bs.JS_IMPORT_PATS
+_JS_ENV_DESTRUCT_RE = _bs.JS_ENV_DESTRUCT_RE
 _find_field_accesses = _bs.find_field_accesses
 _HTTP_METHODS = frozenset({"get", "post", "put", "delete", "patch", "head", "options"})
 _EXCLUDE_DIRS = {

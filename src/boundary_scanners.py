@@ -26,7 +26,7 @@ _API_RECEIVER_RE = re.compile(
 )
 _JS_COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|//[^\n]*|/\*[\s\S]*?\*/')
 _JS_FROM_SPEC = r"(?:\*(?:\s+as\s+\w+)?|\{[^{};]*\}|\w+(?:\s*,\s*(?:\*\s+as\s+\w+|\{[^{};]*\}))?)"
-_JS_IMPORT_PATS = (
+JS_IMPORT_PATS = (
     re.compile(rf"""\b(?:import|export)\s+(?:type\s+)?{_JS_FROM_SPEC}\s+from\s+['"]([^'"]+)['"]"""),
     re.compile(r"""\bimport\s+['"]([^'"]+)['"]"""),
     re.compile(r"""\b(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)"""),
@@ -36,7 +36,7 @@ _JS_ENV_PATS = (
     re.compile(r"""\b(?:process|Bun|import\.meta)\.env(?:\?\.)?\s*\[\s*['"]([A-Z][A-Z0-9_]*)['"]\s*\]"""),
     re.compile(r"""\bDeno\.env\.get\s*\(\s*['"]([A-Z][A-Z0-9_]*)['"]\s*\)"""),
 )
-_JS_ENV_DESTRUCT_RE = re.compile(r"""\{([^{};]*)\}\s*(?::[^=;]+)?=\s*(?:process|Bun|import\.meta)\.env\b""")
+JS_ENV_DESTRUCT_RE = re.compile(r"""\{([^{};]*)\}\s*(?::[^=;]+)?=\s*(?:process|Bun|import\.meta)\.env\b""")
 _JS_DESTRUCT_KEY_RE = re.compile(r"""^\s*([A-Z][A-Z0-9_]*)(?:\s*(?:[:=]|$))""")
 _POLYGLOT_ENV_RE = re.compile(
     r"""(?:os\.(?:Getenv|LookupEnv)|(?:std::)?env::var|System\.getenv|Environment\.GetEnvironmentVariable)\s*\(\s*["']([A-Z][A-Z0-9_]*)["']\s*\)"""
@@ -165,14 +165,14 @@ def scan_js_file(rel_posix: str, text: str) -> tuple[list[tuple[int, str, str]],
     cleaned = strip_js_comments(text)
     imports: list[tuple[int, str, str]] = []
     seen_imp: set[tuple[int, str]] = set()
-    for pat in _JS_IMPORT_PATS:
+    for pat in JS_IMPORT_PATS:
         for m in pat.finditer(cleaned):
             ln, spec = line_at(cleaned, m.start()), m.group(1)
             if (ln, spec) not in seen_imp:
                 seen_imp.add((ln, spec))
                 imports.append((ln, _resolve_js_spec(rel_posix, spec), spec))
     envs = [(line_at(cleaned, m.start()), m.group(1)) for pat in _JS_ENV_PATS for m in pat.finditer(cleaned)]
-    for m in _JS_ENV_DESTRUCT_RE.finditer(cleaned):
+    for m in JS_ENV_DESTRUCT_RE.finditer(cleaned):
         ln = line_at(cleaned, m.start())
         for part in m.group(1).split(","):
             if km := _JS_DESTRUCT_KEY_RE.match(part):

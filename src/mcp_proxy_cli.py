@@ -17,6 +17,7 @@ import json
 import os
 import select
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -82,10 +83,10 @@ def _workspace_hash(root: Path) -> str:
 
 
 def _open_ifc_db(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    db_path.parent.mkdir(parents=True, exist_ok=True, mode=stat.S_IRWXU)
     if os.name == "posix":
         with contextlib.suppress(OSError):
-            os.chmod(db_path.parent, 0o700)
+            db_path.parent.chmod(stat.S_IRWXU)
     conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
     try:
         conn.execute("PRAGMA busy_timeout=5000")

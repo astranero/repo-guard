@@ -140,6 +140,18 @@ def _reproducer_import_violation(node: ast.AST) -> str | None:
     return None
 
 
+def _reproducer_call_violation(node: ast.Call) -> str | None:
+    if isinstance(node.func, ast.Subscript):
+        return "dynamic_subscript_call"
+    dotted = ast.unparse(node.func)
+    root_sym, leaf_sym = dotted.split(".", 1)[0], dotted.rsplit(".", 1)[-1]
+    if root_sym == "tempfile":
+        return None if (leaf_sym == "TemporaryDirectory" and not node.args and not node.keywords) else f"unsafe_tempfile:{dotted}"
+    if root_sym in _IMPURE_CALL_PREFIXES or leaf_sym in _IMPURE_METHODS:
+        return f"impure_call:{dotted or leaf_sym}"
+    return None
+
+
 def _reproducer_node_violation(node: ast.AST) -> str | None:
     if imp := _reproducer_import_violation(node):
         return imp
@@ -148,19 +160,7 @@ def _reproducer_node_violation(node: ast.AST) -> str | None:
             return f"impure_reference:{node.id}"
     if isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
         return f"dunder_attr:{node.attr}"
-    if not isinstance(node, ast.Call):
-        return None
-    if isinstance(node.func, ast.Subscript):
-        return "dynamic_subscript_call"
-    dotted = ast.unparse(node.func)
-    root_sym, leaf_sym = dotted.split(".", 1)[0], dotted.rsplit(".", 1)[-1]
-    if root_sym == "tempfile":
-        if leaf_sym == "TemporaryDirectory" and not node.args and not node.keywords:
-            return None
-        return f"unsafe_tempfile:{dotted}"
-    if root_sym in _IMPURE_CALL_PREFIXES or leaf_sym in _IMPURE_METHODS:
-        return f"impure_call:{dotted or leaf_sym}"
-    return None
+    return _reproducer_call_violation(node) if isinstance(node, ast.Call) else None
 
 
 def check_reproducer_purity(reproducer_code: str) -> dict[str, Any]:
@@ -220,21 +220,19 @@ def verify_reproducer_proof(
     reproducer_code: str,
     *,
     timeout: int = 15,
-    allow_impure: bool = False,
 ) -> dict[str, Any]:
     """Prove a patch via isolated fail-before / pass-after execution in fresh shadow copies."""
     src_root = Path(root).expanduser().resolve()
     if _resolve_shadow_file(src_root, rel_file) is None:
         return {"gate": "reproducer", "status": "failed", "passed": False, "failed_before": False, "passed_after": False, "before_output": "", "after_output": "", "error": "Path traversal outside shadow root is forbidden"}
-    if not allow_impure:
-        purity = check_reproducer_purity(reproducer_code)
-        if not purity["safe"]:
-            return {
-                "gate": "reproducer", "status": "failed", "passed": False,
-                "failed_before": False, "passed_after": False,
-                "before_output": "", "after_output": "",
-                "error": f"Reproducer rejected by static purity gate: {', '.join(purity['violations'][:5])}",
-            }
+    purity = check_reproducer_purity(reproducer_code)
+    if not purity["safe"]:
+        return {
+            "gate": "reproducer", "status": "failed", "passed": False,
+            "failed_before": False, "passed_after": False,
+            "before_output": "", "after_output": "",
+            "error": f"Reproducer rejected by static purity gate: {', '.join(purity['violations'][:5])}",
+        }
     before = _run_reproducer_once(src_root, rel_file, old_text, reproducer_code, timeout)
     after = _run_reproducer_once(src_root, rel_file, new_text, reproducer_code, timeout)
 
