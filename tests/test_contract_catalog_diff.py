@@ -229,8 +229,11 @@ class TestCatalogContractDiff(_RepoBase := unittest.TestCase):
             self.assertEqual(code3, 1)
             self.assertIn("MAJOR", json.loads(out3)["catalog"]["findings"][0]["message"])
 
-            # 4. BOTH MAJOR bump (2.0.0) AND ADR annotation -> PASSES (governed)
+            # 4. BOTH MAJOR bump (2.0.0) AND missing ADR file -> still HIGH; creating real ADR file -> PASSES (governed)
             self.write("services/accounts/contracts/openapi.yaml", _OPENAPI_TMPL.format(version="2.0.0"))
+            code_missing_adr, _, _ = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
+            self.assertEqual(code_missing_adr, 1)
+            self.write("docs/adr/002-accounts-v2.md", "# ADR 002: Accounts API v2\n")
             code4, out4, err4 = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
             self.assertEqual(code4, 0, err4)
             cat4 = json.loads(out4)["catalog"]

@@ -49,6 +49,7 @@ py-modules = [
     "autofix_proofs",
     "autofix_test_runner",
     "baseline",
+    "boundary_scanners",
     "bridge_registry",
     "check_runner",
     "ci_gates",

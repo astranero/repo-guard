@@ -72,7 +72,14 @@ def _walk_catalog_files(root: Path) -> list[Path]:
     found = gitignore_filter.walk_files(
         root, extensions={".yaml", ".yml"}, exclude_dirs=_EXCLUDE_DIRS, respect_gitignore=True,
     )
-    return [p.resolve() for p in found if p.name in _CATALOG_NAMES]
+    out: list[Path] = []
+    for p in found:
+        if p.name not in _CATALOG_NAMES:
+            continue
+        res = p.resolve()
+        if res.is_relative_to(root) and not _cp.is_ai_template_path(res.relative_to(root)):
+            out.append(res)
+    return out
 
 
 def has_catalog(root: Path | str) -> bool:
@@ -256,6 +263,8 @@ def discover_catalog(root: Path | str) -> dict[str, Any]:
     while ctx.queue:
         cat_file = ctx.queue.popleft()
         if cat_file in visited or not cat_file.is_relative_to(root_path):
+            continue
+        if _cp.is_ai_template_path(cat_file.relative_to(root_path)):
             continue
         visited.add(cat_file)
         rel = cat_file.relative_to(root_path).as_posix()

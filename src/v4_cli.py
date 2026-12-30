@@ -343,7 +343,7 @@ def _cmd_jit_context(argv: list[str]) -> int:
     return 0 if sl.get("ok") else 1
 
 
-_CONTRACT_SPEC_ARGS = ("old_openapi", "new_openapi", "old_proto", "new_proto", "old_scip", "new_scip")
+_CONTRACT_SPEC_ARGS = ("old_openapi", "new_openapi", "old_asyncapi", "new_asyncapi", "old_proto", "new_proto", "old_scip", "new_scip")
 
 
 def _cli_contract_path(raw: str | None, root: Path) -> str | None:

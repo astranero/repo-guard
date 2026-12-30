@@ -2,7 +2,7 @@
 """
 service_boundaries — Static service-boundary enforcement for Backstage-cataloged repos.
 
-Enforces four architectural boundaries across Python (AST) and JS/TS source files:
+Enforces four architectural boundaries across Python, JS/TS, Go, Rust, Java, and C# source files:
   1. Cross-service internal imports (excluding declared `agent-os.dev/client` paths)
   2. Shared database ownership (duplicate `agent-os.dev/owns-data` or shared DB-URL env vars)
   3. Undeclared base-URL env var reads (referencing another service's `agent-os.dev/base-url-env`)
@@ -10,22 +10,23 @@ Enforces four architectural boundaries across Python (AST) and JS/TS source file
 """
 from __future__ import annotations
 
-import ast
 import posixpath
 import re
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
+import boundary_scanners as _bs
 import contract_catalog as _cc
 import contract_catalog_diff as _ccd
 import contract_guard as _cg
 import contract_perf as _cp
 import gitignore_filter
-import ts_engine
 
-_PY_EXTS = frozenset({".py"})
-_SOURCE_EXTS = frozenset({".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"})
+_PY_EXTS = _bs.PY_EXTS
+_JS_EXTS = _bs.JS_EXTS
+_SOURCE_EXTS = _bs.SOURCE_EXTS
+_find_field_accesses = _bs.find_field_accesses
 _HTTP_METHODS = frozenset({"get", "post", "put", "delete", "patch", "head", "options"})
 _EXCLUDE_DIRS = {
     ".git", "__pycache__", ".venv", "venv", "env", "node_modules", "dist", "build",
@@ -35,20 +36,6 @@ _DB_ENV_RE = re.compile(
     r"^(?:[A-Z0-9_]+_)?(?:(?:DATABASE|DB)_(?:URL|URI|DSN|CONNECTION_STRING)|"
     r"(?:POSTGRES(?:QL)?|PG|MYSQL|MONGO(?:DB)?|REDIS)_(?:URL|URI|DSN)|SQLITE_(?:URL|PATH))$"
 )
-_JS_COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|//[^\n]*|/\*[\s\S]*?\*/')
-_JS_FROM_SPEC = r"(?:\*(?:\s+as\s+\w+)?|\{[^{};]*\}|\w+(?:\s*,\s*(?:\*\s+as\s+\w+|\{[^{};]*\}))?)"
-_JS_IMPORT_PATS = (
-    re.compile(rf"""\b(?:import|export)\s+(?:type\s+)?{_JS_FROM_SPEC}\s+from\s+['"]([^'"]+)['"]"""),
-    re.compile(r"""\bimport\s+['"]([^'"]+)['"]"""),
-    re.compile(r"""\b(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)"""),
-)
-_JS_ENV_PATS = (
-    re.compile(r"""\b(?:process|Bun|import\.meta)\.env\??\.([A-Z][A-Z0-9_]*)\b"""),
-    re.compile(r"""\b(?:process|Bun|import\.meta)\.env(?:\?\.)?\s*\[\s*['"]([A-Z][A-Z0-9_]*)['"]\s*\]"""),
-    re.compile(r"""\bDeno\.env\.get\s*\(\s*['"]([A-Z][A-Z0-9_]*)['"]\s*\)"""),
-)
-_JS_ENV_DESTRUCT_RE = re.compile(r"""\{([^{};]*)\}\s*(?::[^=;]+)?=\s*(?:process|Bun|import\.meta)\.env\b""")
-_JS_DESTRUCT_KEY_RE = re.compile(r"""^\s*([A-Z][A-Z0-9_]*)(?:\s*(?:[:=]|$))""")
 
 
 @dataclass(frozen=True)
@@ -76,7 +63,7 @@ def _annotation_values(annotations: dict[str, Any], key: str) -> list[str]:
 
 def _resolve_client_path(base_dir: str, raw: str) -> str:
     rel = raw.strip().replace("\\", "/")
-    if not rel or not base_dir:
+    if not rel or not base_dir or base_dir == ".":
         return ""
     clean = posixpath.normpath(rel).lstrip("/")
     norm = posixpath.normpath(posixpath.join(base_dir, rel)) if rel.startswith(".") else (clean if clean.startswith(base_dir + "/") else posixpath.normpath(posixpath.join(base_dir, clean)))
@@ -84,9 +71,8 @@ def _resolve_client_path(base_dir: str, raw: str) -> str:
 
 
 def _service_from_component(root: Path, comp: dict[str, Any]) -> tuple[_ServiceInfo, list[str]]:
-    cat_file, name = str(comp.get("catalog_file", "")), str(comp.get("name", ""))
-    cat_dir = posixpath.dirname(cat_file) or (f"services/{name}" if name and (root / "services" / name).is_dir() else "")
-    ann = _as_dict(comp.get("annotations"))
+    cat_file, name, ann = str(comp.get("catalog_file", "")), str(comp.get("name", "")), _as_dict(comp.get("annotations"))
+    cat_dir = _bs.resolve_component_dir(root, cat_file, name, ann, _annotation_values)
     clients = [p for raw_c in _annotation_values(ann, "agent-os.dev/client") if (p := _resolve_client_path(cat_dir, raw_c))]
     return _ServiceInfo(name, cat_dir, cat_file, ann, tuple(comp.get("provides_apis") or ()), tuple(comp.get("consumes_apis") or ())), clients
 
@@ -106,135 +92,6 @@ def _collect_services(root: Path, catalog: dict[str, Any]) -> tuple[list[_Servic
     return services, client_paths
 
 
-def _strip_js_comments(text: str) -> str:
-    return _JS_COMMENT_OR_STR_RE.sub(lambda m: m.group(0) if m.group(0)[0] in ('"', "'", "`") else ("\n" * m.group(0).count("\n")), text)
-
-
-def _line_at(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
-
-
-def _py_import_base(rel_posix: str, node: ast.ImportFrom) -> str | None:
-    mod_parts = node.module.split(".") if node.module else []
-    if node.level <= 0:
-        return "/".join(mod_parts)
-    cur = PurePosixPath(rel_posix).parent
-    for _ in range(node.level - 1):
-        if cur == cur.parent:
-            return None
-        cur = cur.parent
-    return "/".join([p for p in cur.parts if p not in (".", "")] + mod_parts)
-
-
-def _resolve_py_import_from(rel_posix: str, node: ast.ImportFrom) -> list[tuple[int, str, str]]:
-    base = _py_import_base(rel_posix, node)
-    if base is None:
-        return []
-    mod = node.module or ""
-    out: list[tuple[int, str, str]] = []
-    for a in node.names:
-        if a.name == "*" and base:
-            out.append((node.lineno, base, mod or base))
-        elif a.name != "*":
-            out.append((node.lineno, f"{base}/{a.name}" if base else a.name, f"{'.' * node.level}{mod}.{a.name}".lstrip(".")))
-    return out
-
-
-def _py_const_str(node: ast.AST | None) -> str:
-    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
-
-
-def _py_kw_str(node: ast.Call, name: str) -> str:
-    return next((_py_const_str(kw.value) for kw in node.keywords if kw.arg == name), "")
-
-
-def _is_environ_ref(val: ast.AST) -> bool:
-    return (isinstance(val, ast.Name) and val.id == "environ") or (isinstance(val, ast.Attribute) and val.attr == "environ")
-
-
-def _py_env_from_call(node: ast.Call) -> str:
-    arg0 = _py_const_str(node.args[0]) if node.args else _py_kw_str(node, "key")
-    fn = node.func
-    if not arg0:
-        return ""
-    if (isinstance(fn, ast.Name) and fn.id == "getenv") or (isinstance(fn, ast.Attribute) and fn.attr == "getenv"):
-        return arg0
-    return arg0 if (isinstance(fn, ast.Attribute) and fn.attr in ("get", "pop", "setdefault") and _is_environ_ref(fn.value)) else ""
-
-
-def _resolve_rel_import_module(mod: str, node: ast.Call) -> str:
-    pkg = _py_const_str(node.args[1]) if len(node.args) > 1 else _py_kw_str(node, "package")
-    if not pkg:
-        return ""
-    dots, parts = len(mod) - len(mod.lstrip(".")), pkg.split(".")
-    base = parts[: max(0, len(parts) - (dots - 1))]
-    return ".".join([*base, mod.lstrip(".")]) if base else ""
-
-
-def _py_call_import(node: ast.Call) -> str:
-    fn = node.func
-    fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
-    is_imp_mod = fn_name == "import_module"
-    if not (is_imp_mod or (isinstance(fn, ast.Name) and fn_name == "__import__")):
-        return ""
-    mod = _py_const_str(node.args[0]) if node.args else _py_kw_str(node, "name")
-    return _resolve_rel_import_module(mod, node) if (is_imp_mod and mod.startswith(".")) else mod
-
-
-def _scan_py_node(rel_posix: str, node: ast.AST, imports: list[tuple[int, str, str]], envs: list[tuple[int, str]]) -> None:
-    if isinstance(node, ast.Import):
-        imports.extend((node.lineno, a.name.replace(".", "/"), a.name) for a in node.names)
-    elif isinstance(node, ast.ImportFrom):
-        imports.extend(_resolve_py_import_from(rel_posix, node))
-    elif isinstance(node, ast.Call):
-        if env := _py_env_from_call(node):
-            envs.append((node.lineno, env))
-        if mod := _py_call_import(node):
-            imports.append((node.lineno, mod.replace(".", "/"), mod))
-    elif isinstance(node, ast.Subscript) and _is_environ_ref(node.value) and (env := _py_const_str(node.slice)):
-        envs.append((node.lineno, env))
-
-
-def _scan_python_file(rel_posix: str, text: str) -> tuple[list[tuple[int, str, str]], list[tuple[int, str]]]:
-    try:
-        tree = ast.parse(text, filename=rel_posix)
-    except SyntaxError:
-        return [], []
-    imports, envs = [], []
-    for node in ast.walk(tree):
-        _scan_py_node(rel_posix, node, imports, envs)
-    return imports, envs
-
-
-def _resolve_js_spec(rel_posix: str, spec: str) -> str:
-    cleaned = spec.strip()
-    if cleaned.startswith("."):
-        return posixpath.normpath(posixpath.join(posixpath.dirname(rel_posix), cleaned))
-    for prefix in ("@/", "~/"):
-        if cleaned.startswith(prefix):
-            cleaned = cleaned[len(prefix):]
-    return posixpath.normpath(cleaned).lstrip("/")
-
-
-def _scan_js_file(rel_posix: str, text: str) -> tuple[list[tuple[int, str, str]], list[tuple[int, str]]]:
-    cleaned = _strip_js_comments(text)
-    imports: list[tuple[int, str, str]] = []
-    seen_imp: set[tuple[int, str]] = set()
-    for pat in _JS_IMPORT_PATS:
-        for m in pat.finditer(cleaned):
-            ln, spec = _line_at(cleaned, m.start()), m.group(1)
-            if (ln, spec) not in seen_imp:
-                seen_imp.add((ln, spec))
-                imports.append((ln, _resolve_js_spec(rel_posix, spec), spec))
-    envs = [(_line_at(cleaned, m.start()), m.group(1)) for pat in _JS_ENV_PATS for m in pat.finditer(cleaned)]
-    for m in _JS_ENV_DESTRUCT_RE.finditer(cleaned):
-        ln = _line_at(cleaned, m.start())
-        for part in m.group(1).split(","):
-            if km := _JS_DESTRUCT_KEY_RE.match(part):
-                envs.append((ln, km.group(1)))
-    return imports, envs
-
-
 def _strip_src_ext(path: str) -> str:
     return next((path[: -len(ext)] for ext in _SOURCE_EXTS if path.endswith(ext)), path)
 
@@ -248,7 +105,7 @@ def _is_client_allowed(target_posix: str, client_paths: set[str]) -> bool:
 
 
 def _match_other_service(target_posix: str, owner: _ServiceInfo, services: list[_ServiceInfo]) -> _ServiceInfo | None:
-    return next((o for o in services if o.name != owner.name and o.dir_rel and (target_posix == o.dir_rel or target_posix.startswith(o.dir_rel + "/"))), None)
+    return next((o for o in services if o.name != owner.name and o.dir_rel and o.dir_rel != "." and (target_posix == o.dir_rel or target_posix.startswith(o.dir_rel + "/"))), None)
 
 
 def _check_file_imports(
@@ -453,56 +310,6 @@ def _removed_optional_fields(old_file: Path, new_file: Path) -> list[tuple[str, 
     return removed
 
 
-def _py_call_field_access(node: ast.Call, targets: set[str]) -> tuple[int, str] | None:
-    fn = node.func
-    if isinstance(fn, ast.Attribute) and fn.attr in ("get", "pop") and node.args and (k := _py_const_str(node.args[0])) in targets:
-        return node.lineno, k
-    if isinstance(fn, ast.Name) and fn.id == "getattr" and len(node.args) >= 2 and (k := _py_const_str(node.args[1])) in targets:
-        return node.lineno, k
-    return None
-
-
-def _py_field_access_line(node: ast.AST, targets: set[str]) -> tuple[int, str] | None:
-    if isinstance(node, ast.Attribute) and node.attr in targets:
-        return node.lineno, node.attr
-    if isinstance(node, ast.Subscript) and (key := _py_const_str(node.slice)) in targets:
-        return node.lineno, key
-    return _py_call_field_access(node, targets) if isinstance(node, ast.Call) else None
-
-
-def _js_destruct_field_hits(rel_posix: str, text: str, targets: set[str]) -> set[tuple[int, str]]:
-    tree, raw = ts_engine.parse_bytes(text, ts_engine.language_for_ext(PurePosixPath(rel_posix).suffix.lower()) or "typescript")
-    if tree is None:
-        return set()
-    hits, stack = set(), [tree.root_node]
-    while stack:
-        n = stack.pop()
-        if n.type == "ERROR":
-            continue
-        key = n if n.type == "shorthand_property_identifier_pattern" else (n.child_by_field_name("key") if n.type == "pair_pattern" else None)
-        if key is not None and (name := ts_engine.decode_node(key, raw).strip("'\"")) in targets:
-            hits.add((key.start_point[0] + 1, name))
-        stack.extend(n.children)
-    return hits
-
-
-def _find_field_accesses(rel_posix: str, text: str, targets: set[str]) -> list[tuple[int, str]]:
-    if not targets:
-        return []
-    if PurePosixPath(rel_posix).suffix.lower() in _PY_EXTS:
-        try:
-            tree = ast.parse(text, filename=rel_posix)
-        except SyntaxError:
-            return []
-        return sorted({hit for node in ast.walk(tree) if (hit := _py_field_access_line(node, targets))})
-    cleaned, hits = _strip_js_comments(text), set()
-    alt, na = "|".join(re.escape(t) for t in sorted(targets, key=len, reverse=True)), r"(?![A-Za-z0-9_$])"
-    for pat in (re.compile(rf"(?<!\.)(?:\?\.|\.)({alt}){na}"), re.compile(rf"\[\s*['\"]({alt})['\"]\s*\]"), re.compile(rf"\.get\s*\(\s*['\"]({alt})['\"]")):
-        hits.update((_line_at(cleaned, m.start()), m.group(1)) for m in pat.finditer(cleaned))
-    hits.update(_js_destruct_field_hits(rel_posix, text, targets))
-    return sorted(hits)
-
-
 def _scan_consumer_removed_fields(
     api: dict[str, Any], cname: str, files: list[tuple[str, str]], by_field: dict[str, tuple[str, str]], targets: set[str],
 ) -> list[dict[str, Any]]:
@@ -520,6 +327,7 @@ def _scan_consumer_removed_fields(
             hits.append({**f, "line": line, "api": api["name"], "api_ref": api["ref"], "consumer": cname, "field": fld, "path": pkey, "method": method})
     return hits
 
+
 def _check_consumer_optional_fields(
     openapi_diffs: list[tuple[dict[str, Any], Path, Path]], svc_files: dict[str, list[tuple[str, str]]],
 ) -> list[dict[str, Any]]:
@@ -535,23 +343,34 @@ def _check_consumer_optional_fields(
             hits.extend(_scan_consumer_removed_fields(api, cname, svc_files.get(cname, ()), by_field, targets))
     return hits
 
+
+def _load_one_service_files(root: Path, svc: _ServiceInfo, sub_dirs: set[str]) -> list[tuple[str, str]]:
+    svc_root = root if svc.dir_rel == "." else ((root / svc.dir_rel) if svc.dir_rel else None)
+    if svc_root is None or not svc_root.is_dir():
+        return []
+    loaded: list[tuple[str, str]] = []
+    for fp in gitignore_filter.walk_files(svc_root, extensions=_SOURCE_EXTS, exclude_dirs=_EXCLUDE_DIRS, respect_gitignore=True):
+        try:
+            resolved = fp.resolve()
+            if not resolved.is_relative_to(root):
+                continue
+            rel = resolved.relative_to(root).as_posix()
+            if svc.dir_rel == "." and any(rel == d or rel.startswith(d + "/") for d in sub_dirs):
+                continue
+            loaded.append((rel, resolved.read_text(encoding="utf-8", errors="replace")))
+        except (OSError, ValueError):
+            continue
+    return loaded
+
+
 def _scan_service_sources(root: Path, services: list[_ServiceInfo]) -> tuple[dict[str, list[tuple[str, str]]], int]:
     svc_files, total_files = {}, 0
+    sub_dirs = {s.dir_rel for s in services if s.dir_rel and s.dir_rel != "."}
     for svc in services:
-        svc_root = (root / svc.dir_rel) if svc.dir_rel else None
-        if svc_root is None or not svc_root.is_dir():
-            continue
-        loaded = []
-        for fp in gitignore_filter.walk_files(svc_root, extensions=_SOURCE_EXTS, exclude_dirs=_EXCLUDE_DIRS, respect_gitignore=True):
-            try:
-                resolved = fp.resolve()
-                if not resolved.is_relative_to(root):
-                    continue
-                loaded.append((resolved.relative_to(root).as_posix(), resolved.read_text(encoding="utf-8", errors="replace")))
-            except (OSError, ValueError):
-                continue
+        loaded = _load_one_service_files(root, svc, sub_dirs)
         svc_files[svc.name], total_files = loaded, total_files + len(loaded)
     return svc_files, total_files
+
 
 def _scan_one_service(
     svc: _ServiceInfo, files: list[tuple[str, str]], ctx: dict[str, Any], db_env_reads: dict[str, dict[str, tuple[str, int]]],
@@ -559,14 +378,14 @@ def _scan_one_service(
 ) -> list[dict[str, Any]]:
     hits: list[dict[str, Any]] = []
     for rel_posix, text in files:
-        scanner = _scan_python_file if PurePosixPath(rel_posix).suffix.lower() in _PY_EXTS else _scan_js_file
-        imports, envs = _cp.scan_boundary_file_cached(scan_cache, rel_posix, text, scanner)
+        imports, envs = _cp.scan_boundary_file_cached(scan_cache, rel_posix, text, _bs.scanner_for_path(rel_posix))
         hits.extend(_check_file_imports(svc, rel_posix, imports, ctx["services"], ctx["client_paths"]))
         hits.extend(_check_undeclared_envs(svc, rel_posix, envs, ctx["base_url_envs"]))
         for line, var in envs:
             if _DB_ENV_RE.match(var):
                 db_env_reads.setdefault(var, {}).setdefault(svc.name, (rel_posix, line))
     return hits
+
 
 def _summarize_boundaries(has_catalog: bool, services_count: int, files_count: int, findings: list[dict[str, Any]]) -> dict[str, Any]:
     counts = {k: sum(1 for f in findings if f["rule_id"].endswith(s)) for k, s in (
@@ -575,6 +394,7 @@ def _summarize_boundaries(has_catalog: bool, services_count: int, files_count: i
     )}
     counts.update({"total_findings": len(findings), "high_findings": sum(1 for f in findings if f["severity"] in ("critical", "high"))})
     return {"has_catalog": has_catalog, "services_scanned": services_count, "files_scanned": files_count, "summary": counts, "findings": findings, "passed": counts["high_findings"] == 0}
+
 
 def analyze_service_boundaries(
     root: Path | str, *, catalog: dict[str, Any] | None = None,

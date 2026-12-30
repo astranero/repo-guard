@@ -34,13 +34,9 @@ _PROTO_IMPORT_RE = re.compile(r'^\s*import\s+(?:public\s+|weak\s+)?["\']([^"\']+
 _PROTO_COMMENT_RE = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/")
 
 
-def _as_dict(raw: Any) -> dict[str, Any]:
-    return raw if isinstance(raw, dict) else {}
-
-
+def _as_dict(raw: Any) -> dict[str, Any]: return raw if isinstance(raw, dict) else {}
 def _str_list(raw: Any) -> list[str]:
-    if isinstance(raw, str):
-        return [raw.strip()] if raw.strip() else []
+    if isinstance(raw, str): return [raw.strip()] if raw.strip() else []
     return [str(x).strip() for x in raw if str(x or "").strip()] if isinstance(raw, list) else []
 
 
@@ -243,7 +239,10 @@ def _materialize_catalog_at_ref(
 ) -> tuple[dict[str, Any], set[str], set[str]]:
     tracked = _git_ls_tree(git_root, ref)
     scope_prefix = f"{scope_rel}/" if scope_rel else ""
-    seeds = sorted(p for p in tracked if p.startswith(scope_prefix) and PurePosixPath(p).name in _CATALOG_NAMES)
+    seeds = sorted(
+        p for p in tracked
+        if p.startswith(scope_prefix) and PurePosixPath(p).name in _CATALOG_NAMES and not _cp.is_ai_template_path(p)
+    )
     cache: set[str] = set()
     if not seeds:
         return _empty_catalog(_scope_dir(dest, scope_rel)), tracked, cache
@@ -268,11 +267,11 @@ def _contract_kind(api: dict[str, Any], def_path: str) -> str:
 def _major_version(raw: Any) -> int:
     m = _SEMVER_MAJOR_RE.match(str(raw or ""))
     return int(m.group(1)) if m else -1
-
-
 def _proto_version_label(text: str) -> tuple[str, int]:
     m = _PROTO_PKG_VER_RE.search(text)
     return (f"v{m.group(1)}", int(m.group(1))) if m else ("", -1)
+def _base_api_record(api: dict[str, Any], status: str = "skipped") -> dict[str, Any]:
+    return {"name": api["name"], "ref": api["ref"], "type": api.get("type") or "", "catalog_file": api["catalog_file"], "definition_path": api.get("definition_path"), "providers": list(api.get("providers") or []), "consumers": list(api.get("consumers") or []), "status": status, "engine": "none", "degraded": False, "tool_error": "", "old_version": "", "new_version": "", "major_bumped": False, "adr": "", "waived": False, "breaking_changes": [], "expired_sunsets": [], "passed": True}
 
 
 def _diff_contract_pair(kind: str, old_file: Path, new_file: Path, bridge_policy: Any) -> dict[str, Any]:
@@ -296,14 +295,23 @@ def _diff_contract_pair(kind: str, old_file: Path, new_file: Path, bridge_policy
     return {"tool": "buf", "diff": diff, "old_version": old_v, "new_version": new_v, "major_bumped": old_m >= 0 and new_m > old_m}
 
 
-def _breaking_findings(api: dict[str, Any], info: dict[str, Any], adr: str, rel: str) -> list[dict[str, Any]]:
-    diff, consumers = info["diff"], list(api.get("consumers") or [])
-    missing = [] if info["major_bumped"] else [f"MAJOR info.version bump ({info['old_version'] or '?'} -> {info['new_version'] or '?'})"]
+def _missing_gov_req(api: dict[str, Any], info: dict[str, Any], adr: str, adr_valid: bool) -> str:
+    missing: list[str] = []
+    if not info["major_bumped"]:
+        missing.append(f"MAJOR info.version bump ({info['old_version'] or '?'} -> {info['new_version'] or '?'})")
     if not adr:
         missing.append(f"'agent-os.dev/adr' annotation on API '{api['name']}'")
-    req_note, out = " and ".join(missing), []
-    for brk in list(diff.get("breaking_changes") or []):
-        f = make_contract_finding("breaking-change", "high", rel, api["name"], f"Breaking change on API `{api['name']}` without {req_note}: {brk.get('detail') or brk.get('kind')}", "Make the change backwards-compatible (expand -> migrate -> remove), or bump MAJOR version and add `agent-os.dev/adr`.")
+    elif not adr_valid:
+        missing.append(f"existing ADR file for 'agent-os.dev/adr' ({adr!r})")
+    return " and ".join(missing)
+
+
+def _breaking_findings(api: dict[str, Any], info: dict[str, Any], adr: str, rel: str, adr_valid: bool = True) -> list[dict[str, Any]]:
+    diff, consumers, req_note = info["diff"], list(api.get("consumers") or ()), _missing_gov_req(api, info, adr, adr_valid)
+    remed = "Make the change backwards-compatible (expand -> migrate -> remove), or bump MAJOR version and add `agent-os.dev/adr` pointing to an existing ADR file."
+    out: list[dict[str, Any]] = []
+    for brk in list(diff.get("breaking_changes") or ()):
+        f = make_contract_finding("breaking-change", "high", rel, api["name"], f"Breaking change on API `{api['name']}` without {req_note}: {brk.get('detail') or brk.get('kind')}", remed)
         f.update({"api": api["name"], "api_ref": api["ref"], "consumers": consumers, "kind": str(brk.get("kind") or ""), "engine": str(brk.get("engine") or diff.get("engine") or ""), "old_version": info["old_version"], "new_version": info["new_version"], "major_bumped": info["major_bumped"], "adr": adr})
         out.append(f)
     return out
@@ -321,28 +329,21 @@ def _governed_finding(api: dict[str, Any], info: dict[str, Any], adr: str, rel: 
     return f
 
 
-def _governance_findings(api: dict[str, Any], info: dict[str, Any], adr: str, allow_degraded: bool) -> tuple[str, bool, list[dict[str, Any]]]:
-    degraded, breaks = bool(info["diff"].get("degraded")), list(info["diff"].get("breaking_changes") or [])
-    rel, strict_fail = str(api.get("definition_path") or api.get("catalog_file") or ""), degraded and not allow_degraded
+def _governance_findings(
+    api: dict[str, Any], info: dict[str, Any], adr: str, allow_degraded: bool, *, scope_root: Path | None = None,
+) -> tuple[str, bool, list[dict[str, Any]]]:
+    diff = info["diff"]
+    degraded, breaks = bool(diff.get("degraded")), list(diff.get("breaking_changes") or ())
+    rel = str(api.get("definition_path") or api.get("catalog_file") or "")
     findings = [_degraded_finding(api, info, rel, allow_degraded)] if degraded else []
-    if breaks and info["major_bumped"] and adr:
+    strict_fail = degraded and not allow_degraded
+    if not breaks:
+        return ("degraded" if strict_fail else "compatible"), False, findings
+    if info["major_bumped"] and _cp.resolve_adr_file(adr, scope_root):
         findings.append(_governed_finding(api, info, adr, rel, len(breaks)))
         return ("degraded" if strict_fail else "breaking_governed"), True, findings
-    if breaks:
-        findings.extend(_breaking_findings(api, info, adr, rel))
-        return "breaking", False, findings
-    return ("degraded" if strict_fail else "compatible"), False, findings
-
-
-def _base_api_record(api: dict[str, Any], status: str = "skipped") -> dict[str, Any]:
-    return {
-        "name": api["name"], "ref": api["ref"], "type": api.get("type") or "",
-        "catalog_file": api["catalog_file"], "definition_path": api.get("definition_path"),
-        "providers": list(api.get("providers") or []), "consumers": list(api.get("consumers") or []),
-        "status": status, "engine": "none", "degraded": False, "tool_error": "",
-        "old_version": "", "new_version": "", "major_bumped": False, "adr": "",
-        "waived": False, "breaking_changes": [], "expired_sunsets": [], "passed": True,
-    }
+    findings.extend(_breaking_findings(api, info, adr, rel, adr_valid=_cp.resolve_adr_file(adr, scope_root)))
+    return "breaking", False, findings
 
 
 def _write_inline_spec(api: dict[str, Any], kind: str, tmp_dir: Path) -> Path:
@@ -426,7 +427,7 @@ def _evaluate_one_api(api: dict[str, Any], ctx: dict[str, Any]) -> tuple[dict[st
     info, closure_changed = _cp.cached_diff_contract_pair(pair_req, _diff_contract_pair, tool_cache=ctx.get("tool_cache"))
     oa_pair = (api, old_file, new_file) if (kind == "openapi" and closure_changed) else None
     adr = _adr_annotation(api)
-    status, waived, findings = _governance_findings(api, info, adr, ctx["allow_degraded"])
+    status, waived, findings = _governance_findings(api, info, adr, ctx["allow_degraded"], scope_root=ctx["head_scope_root"])
     return _build_api_diff_record(api, info, status, adr, waived, findings), findings, oa_pair
 
 
@@ -524,8 +525,13 @@ def _load_head_catalog(git_root: Path, scope_rel: str, head: str | None, h_dir: 
     if head is None:
         return discover_fn(_scope_dir(git_root, scope_rel)), _scope_dir(git_root, scope_rel)
     head_cat, h_tracked, h_cache = _materialize_catalog_at_ref(git_root, scope_rel, head, h_dir, discover_fn)
-    if svc_dirs := _head_service_dirs(head_cat, scope_rel, h_tracked):
-        _materialize_paths(git_root, head, svc_dirs, h_dir, h_cache)
+    extra = _head_service_dirs(head_cat, scope_rel, h_tracked)
+    adr_dir = posixpath.join(scope_rel, "docs/adr") if scope_rel else "docs/adr"
+    if any(p.startswith(adr_dir + "/") for p in h_tracked):
+        extra.append(adr_dir)
+    extra.extend(r for a in head_cat["entities"]["apis"] if (v := _adr_annotation(a)) and (r := posixpath.join(scope_rel, v) if scope_rel else v) in h_tracked)
+    if extra:
+        _materialize_paths(git_root, head, extra, h_dir, h_cache)
     return head_cat, _scope_dir(h_dir, scope_rel)
 
 

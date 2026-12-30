@@ -25,7 +25,7 @@ import bridge_registry
 
 _ORIG_RUN_CLI_TOOL = bridge_registry.run_cli_tool
 _SCHEMA_VER = "v2"
-_DB_USER_VER = 1
+_DB_USER_VER = 2
 _MAX_CACHE_ROWS = 40_000
 _WRAPPER_HASH_MAX_BYTES = 65_536
 
@@ -52,11 +52,14 @@ def _ensure_kv_schema(conn: sqlite3.Connection) -> None:
     row = conn.execute("PRAGMA user_version").fetchone()
     if row and int(row[0]) == _DB_USER_VER:
         return
+    if not row or int(row[0]) == 0:
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, ts INTEGER NOT NULL)")
-        conn.execute("PRAGMA user_version = 1")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_kv_ts ON kv(ts)")
+        conn.execute("PRAGMA user_version = 2")
         conn.execute("COMMIT")
     except sqlite3.Error:
         conn.execute("ROLLBACK")
@@ -212,7 +215,7 @@ class ToolDiffCache:
 def _unchanged_asyncapi_fast(
     new_file: Path, policy_mode: str, tool_cache: ToolDiffCache | None = None,
 ) -> dict[str, Any] | None:
-    if policy_mode == "builtin" or bridge_registry.run_cli_tool is not _ORIG_RUN_CLI_TOOL:
+    if policy_mode in ("builtin", "strict") or bridge_registry.run_cli_tool is not _ORIG_RUN_CLI_TOOL:
         return None
     which_fn = tool_cache.which if tool_cache is not None else shutil.which
     if which_fn("asyncapi") or which_fn("api-smart-diff"):
@@ -225,7 +228,7 @@ def _unchanged_asyncapi_fast(
     return {
         "tool": "asyncapi",
         "diff": {
-            "passed": True, "engine": "builtin", "degraded": False,
+            "passed": True, "engine": "builtin", "degraded": True,
             "tool_error": "", "breaking_changes": [], "tool": "asyncapi",
         },
         "old_version": ver, "new_version": ver, "major_bumped": False,
@@ -348,14 +351,15 @@ def scan_boundary_file_cached(
 
 @functools.lru_cache(maxsize=1)
 def boundary_engine_fp() -> str:
-    """Fingerprint `service_boundaries.py` once per process for lossless cache invalidation."""
-    src = Path(__file__).resolve().parent / "service_boundaries.py"
+    """Fingerprint `service_boundaries.py` & `boundary_scanners.py` once per process for lossless cache invalidation."""
     h = hashlib.sha256(f"boundary-{_SCHEMA_VER}".encode("utf-8"))
-    if src.is_file():
-        try:
-            h.update(src.read_bytes())
-        except OSError:
-            pass
+    for fname in ("service_boundaries.py", "boundary_scanners.py"):
+        src = Path(__file__).resolve().parent / fname
+        if src.is_file():
+            try:
+                h.update(src.read_bytes())
+            except OSError:
+                pass
     return h.hexdigest()[:16]
 
 

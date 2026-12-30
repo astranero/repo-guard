@@ -134,6 +134,13 @@ def _collect_schema_children(
         sf, sr = _collect_schema_fields(sub, rctx, prefix, seen | {f"allOf:{prefix}:{idx}"})
         _merge_field_types(fields, sf)
         required.update(sr)
+    for kw in ("oneOf", "anyOf"):
+        for idx, sub in enumerate(resolved.get(kw) or ()):
+            bpath = f"{prefix}|{kw}[{idx}]" if prefix else f"{kw}[{idx}]"
+            sf, sr = _collect_schema_fields(sub, rctx, bpath, seen | {f"{kw}:{bpath}"})
+            fields.setdefault(bpath, ("union_branch",))
+            _merge_field_types(fields, sf)
+            required.update(sr)
 
 
 def _collect_schema_fields(
@@ -152,15 +159,37 @@ def _collect_schema_fields(
     return fields, required
 
 
-def _diff_payload(msg_path: str, old_p: Any, new_p: Any, old_ctx: _RefCtx, new_ctx: _RefCtx) -> list[dict[str, Any]]:
-    old_fields, old_req = _collect_schema_fields(*_unwrap_payload(old_p, old_ctx))
-    new_fields, new_req = _collect_schema_fields(*_unwrap_payload(new_p, new_ctx))
+def _union_branch_key(fld: str) -> str:
+    for kw in ("oneOf[", "anyOf["):
+        pos = fld.find(kw)
+        if pos >= 0:
+            end = fld.find("]", pos)
+            if end > pos:
+                return fld[: end + 1]
+    return ""
+
+
+def _diff_required_fields(
+    msg_path: str, old_fields: dict[str, tuple[str, ...]], new_fields: dict[str, tuple[str, ...]],
+    old_req: set[str], new_req: set[str],
+) -> list[dict[str, Any]]:
     breaks: list[dict[str, Any]] = []
     for fld in sorted(old_req):
         removed = fld in old_fields and fld not in new_fields
         if removed or fld not in new_req:
             verb = "Removed required payload field" if (removed or fld not in new_fields) else "No longer required payload field"
             breaks.append(_brk("removed_required_field", f"{msg_path}/payload/{fld}", "message", f"{verb} `{fld}` on `{msg_path}`."))
+    for fld in sorted(new_req - old_req):
+        bkey = _union_branch_key(fld)
+        if not bkey or bkey in old_fields:
+            breaks.append(_brk("added_required_field", f"{msg_path}/payload/{fld}", "message", f"Added required payload field `{fld}` on `{msg_path}`."))
+    return breaks
+
+
+def _diff_payload(msg_path: str, old_p: Any, new_p: Any, old_ctx: _RefCtx, new_ctx: _RefCtx) -> list[dict[str, Any]]:
+    old_fields, old_req = _collect_schema_fields(*_unwrap_payload(old_p, old_ctx))
+    new_fields, new_req = _collect_schema_fields(*_unwrap_payload(new_p, new_ctx))
+    breaks = _diff_required_fields(msg_path, old_fields, new_fields, old_req, new_req)
     for fld in sorted(set(old_fields) & set(new_fields)):
         ot, nt = old_fields[fld], new_fields[fld]
         if ot and nt and ot != nt:
@@ -215,11 +244,13 @@ def _op_message_refs(op: dict[str, Any]) -> set[str]:
 
 
 def _diff_op_messages(op_name: str, method: str, od: dict[str, Any], nd: dict[str, Any]) -> list[dict[str, Any]]:
-    if not isinstance(nd.get("messages"), list):
+    old_refs = _op_message_refs(od)
+    if not old_refs:
         return []
+    new_refs = _op_message_refs(nd)
     return [
         _brk("removed_message", f"operations/{op_name}/messages", method, f"Removed message ref `{mref}` from operation `{op_name}`.")
-        for mref in sorted(_op_message_refs(od) - _op_message_refs(nd))
+        for mref in sorted(old_refs - new_refs)
     ]
 
 
@@ -384,6 +415,6 @@ def diff_asyncapi_specs(
     return {
         "passed": len(breaks) == 0, "engine": "builtin", "tool": "asyncapi",
         "bridge_available": bridge_avail, "bridge_used": False,
-        "degraded": bool(errors) or (policy.mode == "strict"),
+        "degraded": True,
         "tool_error": "; ".join(errors), "breaking_changes": breaks,
     }

@@ -123,6 +123,10 @@ def _run_explicit_contract_diffs(args: dict[str, Any], root: Path, out: dict[str
     if args.get("old_openapi") and args.get("new_openapi"):
         old_p, new_p = _safe_contract_file(root, args["old_openapi"]), _safe_contract_file(root, args["new_openapi"])
         out["openapi"] = cg.diff_openapi_specs(cg.load_openapi_spec(old_p), cg.load_openapi_spec(new_p), old_path=old_p, new_path=new_p)
+    if args.get("old_asyncapi") and args.get("new_asyncapi"):
+        import asyncapi_guard as ag
+        old_p, new_p = _safe_contract_file(root, args["old_asyncapi"]), _safe_contract_file(root, args["new_asyncapi"])
+        out["asyncapi"] = ag.diff_asyncapi_specs(ag.load_asyncapi_spec(old_p), ag.load_asyncapi_spec(new_p), old_path=old_p, new_path=new_p)
     if args.get("old_proto") and args.get("new_proto"):
         old_p, new_p = _safe_contract_file(root, args["old_proto"]), _safe_contract_file(root, args["new_proto"])
         out["proto"] = cg.diff_proto_schemas(old_p.read_text(encoding="utf-8"), new_p.read_text(encoding="utf-8"), old_path=old_p, new_path=new_p)
@@ -195,6 +199,8 @@ EXT_MCP_TOOLS: list[dict[str, Any]] = [
                 "changed_files": {"type": "array", "items": {"type": "string"}},
                 "old_openapi": {"type": "string"},
                 "new_openapi": {"type": "string"},
+                "old_asyncapi": {"type": "string"},
+                "new_asyncapi": {"type": "string"},
                 "old_proto": {"type": "string"},
                 "new_proto": {"type": "string"},
                 "old_scip": {"type": "string"},

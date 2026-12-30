@@ -26,10 +26,9 @@ _PROTO_PKG_RE = re.compile(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", re.M)
 _PROTO_MSG_HDR_RE = re.compile(r"\bmessage\s+([A-Za-z_]\w*)\s*\{")
 _PROTO_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
 _PROTO_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
-_PROTO_FIELD_RE = re.compile(
-    r"^(?:repeated\s+|optional\s+|required\s+)?(map\s*<[^>]+>|[A-Za-z0-9_.]+)\s+([A-Za-z_]\w*)\s*=\s*(\d+)(?:\s*\[[^\]]*\])?$"
-)
-_PROTO_RPC_RE = re.compile(r"\brpc\s+([A-Za-z_]\w*)\s*\(\s*(?:stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*returns\s*\(\s*(?:stream\s+)?([A-Za-z0-9_.]+)\s*\)")
+_PROTO_FIELD_RE = re.compile(r"^(repeated|optional|required)?\s*(map\s*<[^>]+>|[A-Za-z0-9_.]+)\s+([A-Za-z_]\w*)\s*=\s*(\d+)(?:\s*\[[^\]]*\])?$")
+_PROTO_ONEOF_RE = re.compile(r"\boneof\s+([A-Za-z_]\w*)\s*\{")
+_PROTO_RPC_RE = re.compile(r"\brpc\s+([A-Za-z_]\w*)\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*returns\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)")
 _IF_CHANGE_RE = re.compile(r"LINT\.IfChange(?:\(([^)]*)\))?")
 _THEN_CHANGE_RE = re.compile(r"LINT\.ThenChange\(([^)]+)\)")
 
@@ -37,19 +36,13 @@ _THEN_CHANGE_RE = re.compile(r"LINT\.ThenChange\(([^)]+)\)")
 def import_yaml_module() -> Any:
     """Return PyYAML, else the API-compatible PyYAML-ft (`yaml_ft`) fork, else None."""
     for mod_name in ("yaml", "yaml_ft"):
-        try:
-            return __import__(mod_name)
-        except ImportError:
-            continue
+        try: return __import__(mod_name)
+        except ImportError: continue
     return None
-
-
 def json_safe(value: Any) -> Any:
     """Recursively convert YAML-native dates and non-string keys into JSON-safe values."""
-    if isinstance(value, dict):
-        return {str(k): json_safe(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [json_safe(v) for v in value]
+    if isinstance(value, dict): return {str(k): json_safe(v) for k, v in value.items()}
+    if isinstance(value, list): return [json_safe(v) for v in value]
     return value.isoformat() if isinstance(value, (date, datetime)) else value
 
 
@@ -111,38 +104,53 @@ def _resolve_ref(node: Any, ctx: _RefCtx, seen: frozenset[str] = frozenset()) ->
     return _resolve_ref(target, (ext_doc, ext_dir), seen | {ref})
 
 
-def _subschema_fields(
-    resolved: dict[str, Any], rctx: _RefCtx, seen: frozenset[str],
-) -> tuple[set[str], set[str]]:
-    props, req = set(), set()
+def _norm_openapi_types(schema: dict[str, Any]) -> tuple[str, ...]:
+    raw = schema.get("type")
+    out = {raw.strip().lower()} if (isinstance(raw, str) and raw.strip()) else ({str(t).strip().lower() for t in raw if str(t or "").strip()} if isinstance(raw, list) else set())
+    if schema.get("nullable") is True and out:
+        out.add("null")
+    return tuple(sorted(out))
+
+
+def _merge_type_map(dst: dict[str, tuple[str, ...]], src: dict[str, tuple[str, ...]]) -> None:
+    for k, v in src.items():
+        if v or k not in dst:
+            dst[k] = v
+
+
+def _collect_schema_props(resolved: dict[str, Any], rctx: _RefCtx, prefix: str, seen: frozenset[str], fields: dict[str, tuple[str, ...]], req: set[str]) -> None:
+    props = resolved.get("properties")
+    if isinstance(props, dict):
+        for k, sub in props.items():
+            fp = f"{prefix}.{k}" if prefix else str(k)
+            pf, pr = _schema_field_types(sub, rctx, fp, seen | {f"p:{fp}"})
+            fields.setdefault(fp, ()); _merge_type_map(fields, pf); req.update(pr)
+
+
+def _collect_schema_composites(resolved: dict[str, Any], rctx: _RefCtx, prefix: str, seen: frozenset[str], fields: dict[str, tuple[str, ...]], req: set[str]) -> None:
     if isinstance(resolved.get("items"), dict):
-        ip, ir = _schema_fields(resolved["items"], rctx, seen | {"items"})
-        props.update(ip)
-        req.update(ir)
+        ip, ir = _schema_field_types(resolved["items"], rctx, prefix, seen | {f"i:{prefix}"})
+        _merge_type_map(fields, ip); req.update(ir)
     for kw in ("allOf", "oneOf", "anyOf"):
         subs = resolved.get(kw)
         if not isinstance(subs, list):
             continue
         for idx, sub in enumerate(subs):
-            sp, sr = _schema_fields(sub, rctx, seen | {f"{kw}:{idx}"})
-            props.update(sp)
+            sp, sr = _schema_field_types(sub, rctx, prefix, seen | {f"{kw}:{prefix}:{idx}"})
+            _merge_type_map(fields, sp)
             if kw == "allOf":
                 req.update(sr)
-    return props, req
 
 
-def _schema_fields(schema: Any, ctx: _RefCtx, seen: frozenset[str] = frozenset()) -> tuple[set[str], set[str]]:
-    """Return `(property_names, required_property_names)` after `$ref`, `allOf`, `items` and union resolution."""
+def _schema_field_types(schema: Any, ctx: _RefCtx, prefix: str = "", seen: frozenset[str] = frozenset()) -> tuple[dict[str, tuple[str, ...]], set[str]]:
     resolved, rctx = _resolve_ref(schema, ctx, seen)
-    if not isinstance(resolved, dict):
-        return set(), set()
-    props = {str(k) for k in resolved["properties"]} if isinstance(resolved.get("properties"), dict) else set()
-    req = {str(k) for k in resolved["required"] if k} if isinstance(resolved.get("required"), list) else set()
-    if len(seen) < 12:
-        sp, sr = _subschema_fields(resolved, rctx, seen)
-        props.update(sp)
-        req.update(sr)
-    return props, req
+    if not isinstance(resolved, dict) or len(seen) >= 12:
+        return {}, set()
+    fields: dict[str, tuple[str, ...]] = {prefix: _norm_openapi_types(resolved)} if prefix else {}
+    req = {f"{prefix}.{r}" if prefix else str(r) for r in (resolved.get("required") or []) if r}
+    _collect_schema_props(resolved, rctx, prefix, seen, fields, req)
+    _collect_schema_composites(resolved, rctx, prefix, seen, fields, req)
+    return fields, req
 
 
 def _req_params(op: dict[str, Any], ctx: _RefCtx, path_params: list[Any]) -> set[tuple[str, str]]:
@@ -154,33 +162,41 @@ def _req_params(op: dict[str, Any], ctx: _RefCtx, path_params: list[Any]) -> set
     return out
 
 
-def _resp_props(op: dict[str, Any], ctx: _RefCtx) -> set[str]:
-    props: set[str] = set()
-    for raw_resp in (op.get("responses") or {}).values():
+def _resp_schemas_by_status(op: dict[str, Any], ctx: _RefCtx) -> dict[str, dict[str, tuple[str, ...]]]:
+    by_status: dict[str, dict[str, tuple[str, ...]]] = {}
+    for st, raw_resp in (op.get("responses") or {}).items():
         resp, rctx = _resolve_ref(raw_resp, ctx)
-        if isinstance(resp, dict):
-            for media in (resp.get("content") or {}).values():
-                if isinstance(media, dict) and media.get("schema"):
-                    props.update(_schema_fields(media["schema"], rctx)[0])
-    return props
+        if not isinstance(resp, dict):
+            continue
+        bucket = by_status.setdefault(str(st), {})
+        for media in (resp.get("content") or {}).values():
+            if isinstance(media, dict) and media.get("schema"):
+                _merge_type_map(bucket, _schema_field_types(media["schema"], rctx)[0])
+    return by_status
 
 
-def _req_body_info(op: dict[str, Any], ctx: _RefCtx) -> tuple[bool, dict[str, set[str]]]:
+def _req_body_info(op: dict[str, Any], ctx: _RefCtx) -> tuple[bool, dict[str, tuple[dict[str, tuple[str, ...]], set[str]]]]:
     rb, rctx = _resolve_ref(op.get("requestBody"), ctx)
     if not isinstance(rb, dict):
         return False, {}
     return bool(rb.get("required")), {
-        str(mt): _schema_fields(m.get("schema"), rctx)[1] for mt, m in (rb.get("content") or {}).items() if isinstance(m, dict)
+        str(mt): _schema_field_types(m.get("schema"), rctx) for mt, m in (rb.get("content") or {}).items() if isinstance(m, dict)
     }
 
 
 def _diff_request_body(
-    path_key: str, method: str, old_rb: tuple[bool, dict[str, set[str]]], new_rb: tuple[bool, dict[str, set[str]]],
+    path_key: str, method: str,
+    old_rb: tuple[bool, dict[str, tuple[dict[str, tuple[str, ...]], set[str]]]],
+    new_rb: tuple[bool, dict[str, tuple[dict[str, tuple[str, ...]], set[str]]]],
 ) -> list[dict[str, Any]]:
     breaks = [{"kind": "request_body_became_required", "path": path_key, "method": method, "detail": "Request body became required."}] if (not old_rb[0] and new_rb[0]) else []
     breaks.extend({"kind": "removed_request_media_type", "path": path_key, "method": method, "detail": f"Removed request body media type `{mt}`."} for mt in sorted(set(old_rb[1]) - set(new_rb[1])))
     for mt in sorted(set(old_rb[1]) & set(new_rb[1])):
-        breaks.extend({"kind": "added_required_request_field", "path": path_key, "method": method, "detail": f"Added required request body field `{fld}` ({mt})."} for fld in sorted(new_rb[1][mt] - old_rb[1][mt]))
+        (of, oreq), (nf, nreq) = old_rb[1][mt], new_rb[1][mt]
+        breaks.extend({"kind": "added_required_request_field", "path": path_key, "method": method, "detail": f"Added required request body field `{fld}` ({mt})."} for fld in sorted(nreq - oreq))
+        for fld in sorted(set(of) & set(nf)):
+            if of[fld] and nf[fld] and not set(of[fld]).issubset(set(nf[fld])):
+                breaks.append({"kind": "narrowed_request_field_type", "path": path_key, "method": method, "detail": f"Narrowed request field `{fld}` type ({mt}): `{','.join(of[fld])}` -> `{','.join(nf[fld])}`."})
     return breaks
 
 
@@ -192,7 +208,14 @@ def _diff_openapi_operation(
     old_op, old_ctx, old_pp = old_bundle
     new_op, new_ctx, new_pp = new_bundle
     breaks = [{"kind": "added_required_param", "path": path_key, "method": method, "detail": f"Added required {loc} parameter `{pname}`."} for loc, pname in sorted(_req_params(new_op, new_ctx, new_pp) - _req_params(old_op, old_ctx, old_pp))]
-    breaks.extend({"kind": "removed_response_field", "path": path_key, "method": method, "detail": f"Removed response property `{f}`."} for f in sorted(_resp_props(old_op, old_ctx) - _resp_props(new_op, new_ctx)))
+    old_resps, new_resps = _resp_schemas_by_status(old_op, old_ctx), _resp_schemas_by_status(new_op, new_ctx)
+    for st in sorted(set(old_resps) & set(new_resps)):
+        of, nf = old_resps[st], new_resps[st]
+        for fld in sorted(set(of) - set(nf)):
+            breaks.append({"kind": "removed_response_field", "path": path_key, "method": method, "detail": f"Removed response property `{fld}` (status {st})."})
+        for fld in sorted(set(of) & set(nf)):
+            if of[fld] and nf[fld] and of[fld] != nf[fld]:
+                breaks.append({"kind": "incompatible_response_field_type", "path": path_key, "method": method, "detail": f"Incompatible response property `{fld}` type (status {st}): `{','.join(of[fld])}` -> `{','.join(nf[fld])}`."})
     breaks.extend(_diff_request_body(path_key, method, _req_body_info(old_op, old_ctx), _req_body_info(new_op, new_ctx)))
     return breaks
 
@@ -219,8 +242,7 @@ def _diff_openapi_path(
     if not isinstance(old_map, dict):
         return []
     new_map = new_raw if isinstance(new_raw, dict) else {}
-    old_pp, new_pp = list(old_map.get("parameters") or []), list(new_map.get("parameters") or [])
-    breaks: list[dict[str, Any]] = []
+    old_pp, new_pp, breaks = list(old_map.get("parameters") or []), list(new_map.get("parameters") or []), []
     for method, old_op in old_map.items():
         m_low = method.lower()
         if m_low not in _HTTP_METHODS or not isinstance(old_op, dict):
@@ -249,7 +271,6 @@ _OASDIFF_CANONICAL_KIND = {
 
 
 def _parse_oasdiff_items(stdout: str) -> list[dict[str, Any]]:
-    """Parse JSON breaking-change list emitted by `oasdiff breaking --format json`."""
     try:
         items = json.loads(stdout or "[]")
     except ValueError:
@@ -257,27 +278,19 @@ def _parse_oasdiff_items(stdout: str) -> list[dict[str, Any]]:
     if not isinstance(items, list):
         return []
     return [
-        {
-            "kind": str(it.get("id") or "oasdiff_breaking"),
-            "path": str(it.get("path") or "*"),
-            "method": str(it.get("operation") or "*").lower(),
-            "detail": str(it.get("text") or "Breaking OpenAPI change detected by oasdiff."),
-            "engine": "oasdiff",
-        }
+        {"kind": str(it.get("id") or "oasdiff_breaking"), "path": str(it.get("path") or "*"), "method": str(it.get("operation") or "*").lower(), "detail": str(it.get("text") or "Breaking OpenAPI change detected by oasdiff."), "engine": "oasdiff"}
         for it in items if isinstance(it, dict)
     ]
 
 
 def _exec_oasdiff(
-    old_spec: dict[str, Any], new_spec: dict[str, Any], timeout: int,
-    old_path: Path | None, new_path: Path | None,
+    old_spec: dict[str, Any], new_spec: dict[str, Any], timeout: int, old_path: Path | None, new_path: Path | None,
 ) -> bridge_registry.CliRunOutcome:
     if old_path and new_path and old_path.is_file() and new_path.is_file():
         return bridge_registry.run_cli_tool("oasdiff", ["breaking", str(old_path), str(new_path), "--format", "json"], timeout=timeout)
     with tempfile.TemporaryDirectory(prefix="rg-oasdiff-") as tmp:
         old_p, new_p = Path(tmp) / "old.json", Path(tmp) / "new.json"
-        old_p.write_text(json.dumps(old_spec), encoding="utf-8")
-        new_p.write_text(json.dumps(new_spec), encoding="utf-8")
+        old_p.write_text(json.dumps(old_spec), encoding="utf-8"); new_p.write_text(json.dumps(new_spec), encoding="utf-8")
         return bridge_registry.run_cli_tool("oasdiff", ["breaking", str(old_p), str(new_p), "--format", "json"], timeout=timeout)
 
 
@@ -359,30 +372,50 @@ def diff_openapi_specs(
 
 
 def _strip_nested_braces(body: str) -> str:
-    """Return top-level statements of a Protobuf message body with nested `{...}` blocks removed."""
-    out: list[str] = []
-    depth = 0
+    out, depth = [], 0
     for ch in body:
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth = max(0, depth - 1)
-        elif depth == 0:
-            out.append(ch)
+        if ch == "{": depth += 1
+        elif ch == "}": depth = max(0, depth - 1)
+        elif depth == 0: out.append(ch)
     return "".join(out)
 
 
 def _iter_proto_messages(cleaned: str) -> list[tuple[str, str]]:
-    """Extract `(message_name, full_brace_body)` using balanced-brace scanning."""
     out: list[tuple[str, str]] = []
     for m in _PROTO_MSG_HDR_RE.finditer(cleaned):
         depth, start, end = 1, m.end(), m.end()
         while end < len(cleaned) and depth > 0:
-            ch = cleaned[end]
-            depth += (ch == "{") - (ch == "}")
+            depth += (cleaned[end] == "{") - (cleaned[end] == "}")
             end += 1
         out.append((m.group(1), cleaned[start : max(start, end - 1)]))
     return out
+
+
+def _extract_proto_oneofs(body: str) -> tuple[str, list[tuple[str, str]]]:
+    """Pull `oneof <name> { ... }` bodies out before stripping nested `message`/`enum` blocks."""
+    oneofs: list[tuple[str, str]] = []
+    out, pos = [], 0
+    for m in _PROTO_ONEOF_RE.finditer(body):
+        if m.start() < pos:
+            continue
+        depth, end = 1, m.end()
+        while end < len(body) and depth > 0:
+            depth += (body[end] == "{") - (body[end] == "}")
+            end += 1
+        out.append(body[pos : m.start()])
+        oneofs.append((m.group(1), body[m.end() : max(m.end(), end - 1)]))
+        pos = end
+    out.append(body[pos:])
+    return "".join(out), oneofs
+
+
+def _parse_proto_fields(stmts_text: str, fields: dict[int, tuple[str, str]], oneof_tag: str = "") -> None:
+    for stmt in stmts_text.split(";"):
+        fm = _PROTO_FIELD_RE.match(" ".join(stmt.split()))
+        if fm:
+            qual = f"{oneof_tag} {fm.group(1) or ''}".strip()
+            ftype = re.sub(r"\s+", "", fm.group(2))
+            fields[int(fm.group(4))] = (f"{qual} {ftype}".strip(), fm.group(3))
 
 
 def _parse_proto(text: str) -> dict[str, Any]:
@@ -391,12 +424,15 @@ def _parse_proto(text: str) -> dict[str, Any]:
     messages: dict[str, dict[int, tuple[str, str]]] = {}
     for mname, raw_body in _iter_proto_messages(cleaned):
         fields: dict[int, tuple[str, str]] = {}
-        for stmt in _strip_nested_braces(raw_body).split(";"):
-            fm = _PROTO_FIELD_RE.match(" ".join(stmt.split()))
-            if fm:
-                fields[int(fm.group(3))] = (re.sub(r"\s+", "", fm.group(1)), fm.group(2))
+        without_oneofs, oneofs = _extract_proto_oneofs(raw_body)
+        _parse_proto_fields(_strip_nested_braces(without_oneofs), fields)
+        for oname, obody in oneofs:
+            _parse_proto_fields(_strip_nested_braces(obody), fields, f"oneof:{oname}")
         messages[mname] = fields
-    rpcs = {m.group(1): (m.group(2), m.group(3)) for m in _PROTO_RPC_RE.finditer(cleaned)}
+    rpcs = {
+        m.group(1): (f"{(m.group(2) or '').strip()} {m.group(3)}".strip(), f"{(m.group(4) or '').strip()} {m.group(5)}".strip())
+        for m in _PROTO_RPC_RE.finditer(cleaned)
+    }
     return {"package": pkg_m.group(1) if pkg_m else "", "messages": messages, "rpcs": rpcs}
 
 
@@ -416,9 +452,7 @@ def _diff_proto_messages(old_msgs: dict[str, dict[int, tuple[str, str]]], new_ms
 
 
 def _parse_buf_ndjson(stdout: str) -> tuple[list[dict[str, Any]], list[str]]:
-    """Parse `buf breaking --error-format json` NDJSON, separating `COMPILE` diagnostics."""
-    out: list[dict[str, Any]] = []
-    compile_errs: list[str] = []
+    out, compile_errs = [], []
     for raw in (stdout or "").splitlines():
         try:
             ev = json.loads(raw)
@@ -430,26 +464,34 @@ def _parse_buf_ndjson(stdout: str) -> tuple[list[dict[str, Any]], list[str]]:
         if ev_type.upper() == "COMPILE":
             compile_errs.append(str(ev["message"]))
         else:
-            out.append({
-                "kind": ev_type, "symbol": str(ev.get("path") or "schema.proto"),
-                "detail": str(ev["message"]), "engine": "buf",
-            })
+            out.append({"kind": ev_type, "symbol": str(ev.get("path") or "schema.proto"), "detail": str(ev["message"]), "engine": "buf"})
     return out, compile_errs
+
+
+def _find_buf_root(path: Path) -> Path:
+    cur = path.resolve() if path.is_dir() else path.resolve().parent
+    for _ in range(8):
+        if (cur / "buf.yaml").is_file() or (cur / "buf.yml").is_file():
+            return cur
+        if (cur / ".git").exists() or cur.parent == cur:
+            break
+        cur = cur.parent
+    return path if path.is_dir() else path.parent
 
 
 def _exec_buf(
     old_text: str, new_text: str, timeout: int, old_path: Path | None, new_path: Path | None,
 ) -> bridge_registry.CliRunOutcome:
-    if old_path and new_path and old_path.exists() and new_path.exists():
-        old_d = old_path if old_path.is_dir() else old_path.parent
-        new_d = new_path if new_path.is_dir() else new_path.parent
+    same_dir = bool(old_path and new_path and old_path.is_file() and new_path.is_file() and old_path.parent.resolve() == new_path.parent.resolve())
+    if old_path and new_path and old_path.exists() and new_path.exists() and not same_dir:
+        old_d, new_d = _find_buf_root(old_path), _find_buf_root(new_path)
         return bridge_registry.run_cli_tool("buf", ["breaking", str(new_d), "--against", str(old_d), "--error-format", "json"], timeout=timeout)
     with tempfile.TemporaryDirectory(prefix="rg-buf-") as tmp:
         old_d, new_d = Path(tmp) / "old", Path(tmp) / "new"
-        old_d.mkdir()
-        new_d.mkdir()
-        (old_d / "schema.proto").write_text(old_text, encoding="utf-8")
-        (new_d / "schema.proto").write_text(new_text, encoding="utf-8")
+        old_d.mkdir(); new_d.mkdir()
+        fname = new_path.name if (new_path and new_path.suffix == ".proto") else "schema.proto"
+        (old_d / fname).write_text(old_text, encoding="utf-8")
+        (new_d / fname).write_text(new_text, encoding="utf-8")
         return bridge_registry.run_cli_tool("buf", ["breaking", str(new_d), "--against", str(old_d), "--error-format", "json"], timeout=timeout)
 
 
@@ -511,15 +553,9 @@ def diff_proto_schemas(
 
 
 def _extract_then_targets(source: str) -> list[str]:
-    targets: list[str] = []
     if not _IF_CHANGE_RE.search(source):
-        return targets
-    for m in _THEN_CHANGE_RE.finditer(source):
-        for raw in m.group(1).split(","):
-            cleaned = raw.strip().strip("'\"").split(":", 1)[0].lstrip("/")
-            if cleaned:
-                targets.append(cleaned)
-    return targets
+        return []
+    return [c for m in _THEN_CHANGE_RE.finditer(source) for raw in m.group(1).split(",") if (c := _strip_dot_slash(raw.strip().strip("'\"").split(":", 1)[0]).lstrip("/"))]
 
 
 def _strip_dot_slash(raw: str) -> str:
@@ -531,9 +567,7 @@ def _strip_dot_slash(raw: str) -> str:
 
 def check_if_this_then_that(root: Path | str, changed_files: list[str]) -> dict[str, Any]:
     """Verify Tricorder `LINT.IfChange` / `LINT.ThenChange(target)` tandem-edit contracts."""
-    root_path = Path(root).expanduser().resolve()
-    changed_set = {_strip_dot_slash(f) for f in changed_files}
-    violations: list[dict[str, Any]] = []
+    root_path, changed_set, violations = Path(root).expanduser().resolve(), {_strip_dot_slash(f) for f in changed_files}, []
     for rel in sorted(changed_set):
         if _cp.is_unsafe_relative_ref(rel, allow_parent=False):
             continue
@@ -541,32 +575,24 @@ def check_if_this_then_that(root: Path | str, changed_files: list[str]) -> dict[
         if not cand.is_relative_to(root_path) or not cand.is_file():
             continue
         text = cand.read_text(encoding="utf-8", errors="replace")
-        for target in _extract_then_targets(text):
-            if target not in changed_set:
-                violations.append({
-                    "kind": "missing_tandem_edit",
-                    "source_file": rel,
-                    "expected_partner": target,
-                    "detail": f"`{rel}` has LINT.ThenChange({target}) but `{target}` was not modified in the same diff.",
-                })
+        violations.extend(
+            {"kind": "missing_tandem_edit", "source_file": rel, "expected_partner": t, "detail": f"`{rel}` has LINT.ThenChange({t}) but `{t}` was not modified in the same diff."}
+            for t in _extract_then_targets(text) if t not in changed_set
+        )
     return {"passed": len(violations) == 0, "violations": violations, "files_checked": len(changed_set)}
 
 
 def _valid_scip_defs(scip: dict[str, Any]) -> list[dict[str, Any]]:
     raw = scip.get("definitions")
-    if not isinstance(raw, list):
-        return []
-    return [d for d in raw if isinstance(d, dict) and d.get("name")]
+    return [d for d in raw if isinstance(d, dict) and d.get("name")] if isinstance(raw, list) else []
 
 
 def diff_scip_snapshots(old_scip: dict[str, Any], new_scip: dict[str, Any]) -> dict[str, Any]:
     """Detect removed public symbols between two SCIP JSON snapshots across repos."""
     old_defs = _valid_scip_defs(old_scip)
     new_keys = {(str(d.get("file") or ""), str(d["name"])) for d in _valid_scip_defs(new_scip)}
-    removed: list[dict[str, Any]] = []
-    for d in old_defs:
-        name = str(d["name"])
-        rel = str(d.get("file") or "")
-        if not name.startswith("_") and (rel, name) not in new_keys:
-            removed.append({"file": rel, "name": name, "kind": str(d.get("kind") or "symbol")})
+    removed = [
+        {"file": str(d.get("file") or ""), "name": str(d["name"]), "kind": str(d.get("kind") or "symbol")}
+        for d in old_defs if not str(d["name"]).startswith("_") and (str(d.get("file") or ""), str(d["name"])) not in new_keys
+    ]
     return {"passed": len(removed) == 0, "removed_symbols": removed, "total_old_symbols": len(old_defs)}

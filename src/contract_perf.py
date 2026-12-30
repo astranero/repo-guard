@@ -45,11 +45,13 @@ __all__ = [
     "git_ls_tree_names",
     "git_preflight_parallel",
     "inspect_worktree_api_closure",
+    "is_ai_template_path",
     "is_cache_enabled",
     "is_unc_or_drive_relative",
     "is_unsafe_relative_ref",
     "load_spec_cached",
     "materialize_git_paths",
+    "resolve_adr_file",
     "resolve_git_root",
     "resolve_ref_anchor",
     "safe_resolve_under",
@@ -480,12 +482,52 @@ def materialize_git_paths(
         cache.update(batch)
 
 
+_ADR_PLACEHOLDERS = frozenset({"todo", "tbd", "none", "n/a", "na", "wip", "pending", "fixme", "placeholder", "xxx"})
+_ADR_ID_RE = re.compile(r"^(?:adr[-_ ]?)?0*(\d+)$", re.I)
+
+
+def is_ai_template_path(raw: str | Path) -> bool:
+    """Return True if `raw` resides inside an `.ai/templates/` directory."""
+    parts = Path(raw).parts if isinstance(raw, Path) else PurePosixPath(str(raw).replace("\\", "/")).parts
+    return any(parts[i] == ".ai" and parts[i + 1] == "templates" for i in range(len(parts) - 1))
+
+
+def _match_adr_in_dir(adr_dir: Path, cleaned: str) -> bool:
+    for name in (cleaned, f"{cleaned}.md"):
+        cand = safe_resolve_under(adr_dir, name, allow_parent=False)
+        if cand is not None and cand.is_file():
+            return True
+    m = _ADR_ID_RE.match(cleaned)
+    if not m:
+        return False
+    pat = re.compile(rf"(?:^|[^0-9])0*{re.escape(m.group(1))}(?:[^0-9]|$)")
+    return any(p.is_file() and pat.search(p.stem) for p in adr_dir.iterdir())
+
+
+def resolve_adr_file(adr: str, scope_root: Path | None) -> bool:
+    """Return True iff `adr` is non-placeholder and resolves to an existing ADR file when `scope_root` is given."""
+    cleaned = (adr or "").strip()
+    if not cleaned or cleaned.lower() in _ADR_PLACEHOLDERS or is_unsafe_relative_ref(cleaned, allow_parent=False):
+        return False
+    if scope_root is None:
+        return True
+    root = scope_root.resolve()
+    direct = safe_resolve_under(root, cleaned, allow_parent=False)
+    if direct is not None and direct.is_file():
+        return True
+    adr_dir = root / "docs" / "adr"
+    return adr_dir.is_dir() and _match_adr_in_dir(adr_dir, cleaned)
+
+
 def catalogs_unchanged_vs_base(
     head_cat: dict[str, Any], scope_rel: str, base_tracked: set[str], changed_paths: set[str], catalog_names: frozenset[str],
 ) -> bool:
     """Return True iff every catalog-info file in `scope_rel` is identical between `base` and worktree."""
     scope_prefix = f"{scope_rel}/" if scope_rel else ""
-    base_cats = {p for p in base_tracked if p.startswith(scope_prefix) and Path(p).name in catalog_names}
+    base_cats = {
+        p for p in base_tracked
+        if p.startswith(scope_prefix) and Path(p).name in catalog_names and not is_ai_template_path(p)
+    }
     head_cats = {f"{scope_prefix}{rel}" if scope_prefix else rel for rel in head_cat.get("catalog_files") or ()}
     return base_cats == head_cats and not any(p in changed_paths for p in head_cats)
 

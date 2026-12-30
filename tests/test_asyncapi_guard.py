@@ -172,7 +172,7 @@ class TestAsyncApiGuardBuiltin(unittest.TestCase):
         rep_ok = ag.diff_asyncapi_specs(old_spec, compat_spec, bridge_policy=br.BridgePolicy(mode="builtin"))
         self.assertTrue(rep_ok["passed"], rep_ok["breaking_changes"])
         self.assertEqual(rep_ok["engine"], "builtin")
-        self.assertFalse(rep_ok["degraded"])
+        self.assertTrue(rep_ok["degraded"])
 
         # 2. Breaking changes across channels, operations, messages, required fields, nested $ref & types
         brk_spec = json.loads(json.dumps(old_spec))
@@ -449,8 +449,14 @@ class TestCatalogAsyncApiGovernance(unittest.TestCase):
         return int(code), out.getvalue(), err.getvalue()
 
     def test_asyncapi_catalog_diff_not_skipped_and_enforces_major_and_adr(self) -> None:
-        # 1. Clean diff passes and is compatible (not skipped)
-        code, out, err = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
+        # 1. Clean diff passes with --allow-degraded when external AsyncAPI bridge is absent,
+        #    and fails strict-tool-unavailable when --allow-degraded is omitted and bridge is absent
+        with mock.patch("shutil.which", return_value=None):
+            code_strict, out_strict, _ = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
+        self.assertEqual(code_strict, 1)
+        self.assertTrue(json.loads(out_strict)["catalog"]["degraded"])
+
+        code, out, err = self.run_cli([str(self.root), "--catalog", "--base", "main", "--allow-degraded", "--json"])
         self.assertEqual(code, 0, err)
         cat = json.loads(out)["catalog"]
         self.assertTrue(cat["passed"])
@@ -462,7 +468,7 @@ class TestCatalogAsyncApiGovernance(unittest.TestCase):
             "required: [orderId, amount, customer]", "required: [orderId, customer]",
         ).replace("        amount:\n          type: number\n", "")
         self.write("services/orders/contracts/asyncapi.yaml", broken)
-        code_brk, out_brk, _ = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
+        code_brk, out_brk, _ = self.run_cli([str(self.root), "--catalog", "--base", "main", "--allow-degraded", "--json"])
         self.assertEqual(code_brk, 1)
         cat_brk = json.loads(out_brk)["catalog"]
         self.assertEqual(cat_brk["apis"][0]["status"], "breaking")
@@ -470,14 +476,15 @@ class TestCatalogAsyncApiGovernance(unittest.TestCase):
 
         # 3. MAJOR bump alone without ADR -> still HIGH fail
         self.write("services/orders/contracts/asyncapi.yaml", broken.replace("version: 1.0.0", "version: 2.0.0"))
-        code_no_adr, out_no_adr, _ = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
+        code_no_adr, out_no_adr, _ = self.run_cli([str(self.root), "--catalog", "--base", "main", "--allow-degraded", "--json"])
         self.assertEqual(code_no_adr, 1)
-        self.assertIn("agent-os.dev/adr", json.loads(out_no_adr)["catalog"]["findings"][0]["message"])
+        self.assertIn("agent-os.dev/adr", json.loads(out_no_adr)["catalog"]["findings"][-1]["message"])
 
-        # 4. MAJOR bump + ADR -> PASSES as breaking_governed
+        # 4. MAJOR bump + existing ADR file -> PASSES as breaking_governed
         adr = "  annotations:\n    agent-os.dev/adr: docs/adr/003-orders-v2.md\n"
         self.write("services/orders/catalog-info.yaml", _ORDERS_CAT_TMPL.format(annotations=adr))
-        code_ok, out_ok, err_ok = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
+        self.write("docs/adr/003-orders-v2.md", "# ADR 003: Orders Events v2\n")
+        code_ok, out_ok, err_ok = self.run_cli([str(self.root), "--catalog", "--base", "main", "--allow-degraded", "--json"])
         self.assertEqual(code_ok, 0, err_ok)
         cat_ok = json.loads(out_ok)["catalog"]
         self.assertTrue(cat_ok["passed"])
