@@ -434,7 +434,7 @@ def _bridge_supports_timeout(bridge: Any) -> bool:
 def _normalize_semgrep_path(raw_path: str, root: Path | str) -> str:
     """Normalize Semgrep's absolute finding path relative to `root`."""
     try:
-        return str(Path(raw_path).resolve().relative_to(Path(root).resolve()))
+        return Path(raw_path).resolve().relative_to(Path(root).resolve()).as_posix()
     except (ValueError, OSError):
         return raw_path
 

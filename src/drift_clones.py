@@ -95,7 +95,7 @@ def scan_py_defs_and_uses(
         tree = _ast.parse(filepath.read_text(encoding="utf-8", errors="replace"))
     except (SyntaxError, OSError):
         return
-    rel = str(filepath.relative_to(root))
+    rel = filepath.relative_to(root).as_posix()
     if "test" not in rel.lower() and "spec" not in rel.lower():
         collect_private_defs(tree, rel, defined)
     record_tree_uses(tree, used)
@@ -117,7 +117,7 @@ def _collect_repo_private_defs(
     defined: dict[str, tuple[str, int]] = {}
     def_files: list[Path] = []
     for filepath in py_files:
-        rel = str(filepath.relative_to(root))
+        rel = filepath.relative_to(root).as_posix()
         if "test" in rel.lower() or "spec" in rel.lower():
             continue
         if filepath not in ast_cache:

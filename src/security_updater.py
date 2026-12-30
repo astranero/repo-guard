@@ -386,7 +386,7 @@ def install_launchd_schedule(*, cadence: str = "daily", hour: int = 9, minute: i
         return {"supported": False, "platform": sys.platform, **hints}
     plist_file = launchd_plist_path()
     _atomic_write_plist(plist_file, build_launchd_plist(cadence=cadence, hour=hour, minute=minute, repo_guard_bin=repo_guard_bin))
-    domain = f"gui/{os.getuid()}"
+    domain = f"gui/{getattr(os, 'getuid', lambda: 0)()}"
     subprocess.run(["launchctl", "bootout", f"{domain}/{LAUNCHD_LABEL}"], capture_output=True, text=True, timeout=15)
     proc = subprocess.run(["launchctl", "bootstrap", domain, str(plist_file)], capture_output=True, text=True, timeout=15)
     return {
@@ -401,7 +401,7 @@ def uninstall_launchd_schedule() -> dict[str, Any]:
     """Unload and remove the macOS LaunchAgent plist if installed."""
     plist_file, unloaded, removed = launchd_plist_path(), False, False
     if sys.platform == "darwin":
-        proc = subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LAUNCHD_LABEL}"], capture_output=True, text=True, timeout=15)
+        proc = subprocess.run(["launchctl", "bootout", f"gui/{getattr(os, 'getuid', lambda: 0)()}/{LAUNCHD_LABEL}"], capture_output=True, text=True, timeout=15)
         unloaded = proc.returncode == 0
     if plist_file.is_file():
         plist_file.unlink()
@@ -431,7 +431,7 @@ def launchd_schedule_status(*, check_launchctl: bool = True) -> dict[str, Any]:
     loaded = False
     if check_launchctl and sys.platform == "darwin" and installed:
         try:
-            proc = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LAUNCHD_LABEL}"], capture_output=True, text=True, timeout=10)
+            proc = subprocess.run(["launchctl", "print", f"gui/{getattr(os, 'getuid', lambda: 0)()}/{LAUNCHD_LABEL}"], capture_output=True, text=True, timeout=10)
             loaded = proc.returncode == 0
         except (subprocess.TimeoutExpired, OSError):
             loaded = False

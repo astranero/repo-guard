@@ -160,7 +160,7 @@ class DriftDetector:
             candidates, self.root, self.cfg, self.skips, respect_gitignore=respect_gitignore,
         )
         for filepath in own:
-            report.files_analyzed.append(str(filepath.relative_to(self.root)))
+            report.files_analyzed.append(filepath.relative_to(self.root).as_posix())
             self._analyze_file(filepath)
 
         if not report.files_analyzed:
@@ -193,7 +193,7 @@ class DriftDetector:
         if ext not in ANALYZABLE_EXTS:
             return
 
-        rel_path = str(filepath.relative_to(self.root))
+        rel_path = filepath.relative_to(self.root).as_posix()
         lines = source.splitlines()
         self._line_counts[rel_path] = len(lines)
         lang = ts_engine.language_for_ext(ext)

@@ -191,7 +191,7 @@ def project_metrics(root, findings=None, cfg: dict = None) -> dict:
         total_loc += measured["loc"]
         total_code += measured["code_lines"]
         weighted += measured["mi"] * measured["loc"]
-        rel = str(filepath.relative_to(root))
+        rel = filepath.relative_to(root).as_posix()
         if worst is None or measured["mi"] < worst[1]:
             worst = (rel, measured["mi"])
     if not files:

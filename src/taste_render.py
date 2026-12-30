@@ -67,7 +67,7 @@ def _symlink_points_to_agents(filepath: Path, agents_file: Path) -> bool:
 def _display_path(filepath: Path, root: Path) -> str:
     """Return `filepath` relative to `root` when possible, otherwise its string form."""
     try:
-        return str(filepath.relative_to(root))
+        return filepath.relative_to(root).as_posix()
     except ValueError:
         return str(filepath)
 

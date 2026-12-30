@@ -339,7 +339,7 @@ class PythonSlopDetector:
         with analysis_cache.AnalysisCache() as cache:
             for filepath in files:
                 if filepath.exists() and filepath.suffix == ".py":
-                    report.files_analyzed.append(str(filepath.relative_to(self.root)))
+                    report.files_analyzed.append(filepath.relative_to(self.root).as_posix())
                     self._analyze_file(filepath, cache=cache, cfg_fp=cfg_fp)
 
         self.findings = _config.filter_disabled(self.cfg, self.findings)
@@ -397,7 +397,7 @@ class PythonSlopDetector:
             return
         source, raw_bytes = loaded
 
-        rel_path = str(filepath.relative_to(self.root))
+        rel_path = filepath.relative_to(self.root).as_posix()
         cache_key = ""
         if cache is not None:
             cache_key = cache.make_key("python", cfg_fp, rel_path, raw_bytes)

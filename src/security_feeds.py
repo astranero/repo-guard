@@ -21,6 +21,10 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX fallback
+    msvcrt = None  # type: ignore[assignment]
 
 MAX_FEED_BYTES = 10 * 1024 * 1024  # 10 MiB hard cap per HTTPS feed response
 MAX_REDIRECTS = 3
@@ -110,30 +114,48 @@ def read_json_file(path: Path) -> Any | None:
         return None
 
 
+def _try_acquire_fd_lock(fd: int) -> bool:
+    """Attempt one non-blocking exclusive advisory lock on `fd` (POSIX flock or Windows msvcrt)."""
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif msvcrt is not None:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        return True
+    except OSError:
+        return False
+
+
+def _release_fd_lock(fd: int) -> None:
+    """Release an advisory lock held on `fd`."""
+    with contextlib.suppress(OSError):
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        elif msvcrt is not None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
 @contextlib.contextmanager
 def update_lock(timeout_s: float = 0.0) -> Iterator[bool]:
-    """Acquire non-blocking (or bounded) advisory flock on `<cache_root>/.update.lock`."""
-    if fcntl is None:  # pragma: no cover - Windows fallback
+    """Acquire non-blocking (or bounded) advisory lock on `<cache_root>/.update.lock`."""
+    if fcntl is None and msvcrt is None:  # pragma: no cover - unsupported platform fallback
         yield True
         return
     fd = os.open(str(cache_root() / ".update.lock"), os.O_RDWR | os.O_CREAT, 0o600)
-    acquired = False
-    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    acquired, deadline = False, time.monotonic() + max(0.0, float(timeout_s))
     try:
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
+        while not (acquired := _try_acquire_fd_lock(fd)):
+            if time.monotonic() >= deadline:
                 break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.05)
+            time.sleep(0.05)
         yield acquired
     finally:
         if acquired:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
+            _release_fd_lock(fd)
         with contextlib.suppress(OSError):
             os.close(fd)
 

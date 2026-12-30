@@ -161,7 +161,7 @@ def _run_update_baseline(root: Path, files: list[Path], timeout: int) -> None:
         sys.exit(1)
     sec = security_bridge.run_semgrep(files, timeout=timeout)
     path = security_bridge.write_baseline(root, sec)
-    print(f"Baseline written: {path.relative_to(root)} ({len(sec)} findings suppressed going forward)")
+    print(f"Baseline written: {path.relative_to(root).as_posix()} ({len(sec)} findings suppressed going forward)")
 
 
 def _run_analysis(

@@ -42,8 +42,11 @@ def _unified_diff(old_text: str, new_text: str, rel_file: str = "file") -> list[
 def _codemod_miss(note: str, *, safety: str = "SAFE", title: str = "", **extra: Any) -> dict[str, Any]:
     return {"available": False, "safety": safety, "title": title, "new_source": None, "diff_lines": [], "note": note, **extra}
 def _safe_resolve_inside(root: Path, rel_path: str) -> Path:
+    import contract_perf as _cp
+    if _cp.is_unc_or_drive_relative(rel_path):
+        raise PermissionError("Path traversal outside repository root is forbidden")
     base, raw = root.resolve(), Path(rel_path)
-    target = raw.resolve() if raw.is_absolute() else (base / rel_path.lstrip("/")).resolve()
+    target = raw.resolve() if raw.is_absolute() else (base / rel_path).resolve()
     if not target.is_relative_to(base):
         raise PermissionError("Path traversal outside repository root is forbidden")
     return target

@@ -422,6 +422,112 @@ class TestPathSafetyReDoSSymlinkAndGitHardening(unittest.TestCase):
         self.assertLessEqual(len(sig.parameters), 6, f"Too many params: {sig}")
         self.assertIs(cp.ContractPairRequest, cc.ContractPairRequest)
 
+    def test_windows_safe_resolve_inside_blocks_leading_slash_and_unc(self) -> None:
+        import json
+
+        import agent_runtime
+        import contract_perf as cp
+        import structural_autofix as sa
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+            with mock.patch.object(cp.os, "name", "nt"):
+                for bad in ("/etc/passwd", r"\etc\passwd", r"\\attacker.com\share\x", "C:rel.py"):
+                    with self.subTest(bad=bad):
+                        with self.assertRaises(PermissionError) as ctx:
+                            sa._safe_resolve_inside(root, bad)
+                        self.assertIn("traversal", str(ctx.exception).lower())
+
+                resp = agent_runtime.handle_mcp_request({
+                    "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "params": {
+                        "name": "repo_guard_apply_and_verify",
+                        "arguments": {"path": "", "file": "/etc/passwd", "new_text": "x = 1\n"},
+                    },
+                }, root)
+                payload = json.loads(resp["result"]["content"][0]["text"])
+                self.assertFalse(payload["ok"])
+                self.assertIn("traversal", payload.get("error", "").lower())
+
+    def test_windows_update_lock_enforces_mutual_exclusion_via_msvcrt(self) -> None:
+        import types
+
+        import security_feeds
+
+        held: set[int] = set()
+
+        class _FakeMsvcrt(types.SimpleNamespace):
+            LK_NBLCK = 2
+            LK_UNLCK = 0
+
+            @staticmethod
+            def locking(fd: int, mode: int, nbytes: int) -> None:
+                ino = os.fstat(fd).st_ino
+                if mode == _FakeMsvcrt.LK_NBLCK:
+                    if ino in held:
+                        raise PermissionError(13, "Permission denied")
+                    held.add(ino)
+                elif mode == _FakeMsvcrt.LK_UNLCK:
+                    held.discard(ino)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.dict(os.environ, {"REPO_GUARD_CACHE_DIR": tmp}, clear=False),
+                mock.patch.object(security_feeds, "fcntl", None),
+                mock.patch.object(security_feeds, "msvcrt", _FakeMsvcrt(), create=True),
+            ):
+                with security_feeds.update_lock(timeout_s=0.0) as first:
+                    self.assertTrue(first)
+                    with security_feeds.update_lock(timeout_s=0.0) as second:
+                        self.assertFalse(second, "concurrent Windows msvcrt lock must fail cleanly")
+                with security_feeds.update_lock(timeout_s=0.0) as third:
+                    self.assertTrue(third, "Windows msvcrt lock must release on exit")
+
+    def test_windows_launchd_helpers_do_not_require_os_getuid(self) -> None:
+        import security_updater
+
+        class _WinOsProxy:
+            def __getattr__(self, name: str):
+                if name == "getuid":
+                    raise AttributeError("module 'os' has no attribute 'getuid'")
+                return getattr(os, name)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plist_dest = Path(tmp) / f"{security_updater.LAUNCHD_LABEL}.plist"
+            with (
+                mock.patch.dict(os.environ, {"REPO_GUARD_CACHE_DIR": tmp}, clear=False),
+                mock.patch.object(security_updater, "launchd_plist_path", return_value=plist_dest),
+                mock.patch.object(security_updater.sys, "platform", "darwin"),
+                mock.patch.object(security_updater, "os", _WinOsProxy()),
+                mock.patch.object(
+                    security_updater.subprocess, "run",
+                    return_value=mock.Mock(returncode=0, stdout="", stderr=""),
+                ),
+            ):
+                inst = security_updater.install_launchd_schedule(cadence="daily", hour=9, repo_guard_bin="/usr/local/bin/rg")
+                self.assertTrue(inst["installed"])
+                st = security_updater.launchd_schedule_status(check_launchctl=True)
+                self.assertTrue(st["loaded"])
+                un = security_updater.uninstall_launchd_schedule()
+                self.assertTrue(un["removed"])
+
+    def test_windows_posix_relative_paths_in_semgrep_and_baseline_display(self) -> None:
+        from pathlib import PureWindowsPath
+
+        import slop_models
+        import slop_security
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "pkg").mkdir()
+            vuln = root / "pkg" / "vuln.py"
+            vuln.write_text("x = 1\n", encoding="utf-8")
+            with mock.patch.object(Path, "relative_to", return_value=PureWindowsPath("pkg\\vuln.py")):
+                self.assertEqual(slop_security._normalize_semgrep_path(str(vuln), root), "pkg/vuln.py")
+            with mock.patch.object(Path, "relative_to", return_value=PureWindowsPath(".ai\\taste.md")):
+                self.assertEqual(slop_models._display_baseline_path(root / ".ai" / "taste.md", root), ".ai/taste.md")
+
 
 if __name__ == "__main__":
     unittest.main()

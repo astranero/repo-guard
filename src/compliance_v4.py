@@ -487,7 +487,7 @@ def _load_sources(spec: dict[str, str] | Path | str) -> dict[str, str]:
     if isinstance(spec, dict):
         return dict(spec)
     p = Path(spec)
-    return {p.name: p.read_text(encoding="utf-8", errors="replace")} if p.is_file() else {str(f.relative_to(p)): f.read_text(encoding="utf-8", errors="replace") for f in sorted(p.rglob("*")) if f.is_file() and f.suffix in (".py", ".ts", ".tsx", ".js", ".rs")}
+    return {p.name: p.read_text(encoding="utf-8", errors="replace")} if p.is_file() else {f.relative_to(p).as_posix(): f.read_text(encoding="utf-8", errors="replace") for f in sorted(p.rglob("*")) if f.is_file() and f.suffix in (".py", ".ts", ".tsx", ".js", ".rs")}
 def _safe_ast(code: str) -> ast.Module | None:
     try:
         return ast.parse(code)

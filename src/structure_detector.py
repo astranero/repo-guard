@@ -144,7 +144,7 @@ def _scan_large_and_test_files(root: Path, big_file: int) -> tuple[list, list, l
             findings.append(StructureFinding(
                 "low", "structure",
                 f"Large file ({line_count} lines > {big_file}) — consider splitting for agent context",
-                str(filepath.relative_to(resolved_root)),
+                filepath.relative_to(resolved_root).as_posix(),
             ))
     return findings, src_files, test_files
 

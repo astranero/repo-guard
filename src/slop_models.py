@@ -181,7 +181,7 @@ def _display_baseline_path(baseline_path: Path, root: Path) -> str:
     resolved_root = root.resolve()
     for candidate in (baseline_path, baseline_path.resolve()):
         try:
-            return str(candidate.relative_to(resolved_root))
+            return candidate.relative_to(resolved_root).as_posix()
         except ValueError:
             continue
     return str(baseline_path)
