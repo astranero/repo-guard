@@ -9,17 +9,21 @@ import json
 import os
 import pathlib
 import socket
+import socketserver
 import stat
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
+from unittest import mock
 
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+import query_engine  # noqa: E402
 from query_engine import (  # noqa: E402
     Durability,
     HybridStore,
@@ -287,9 +291,13 @@ def test_resident_daemon_http_hooks_auth_uds_and_latency(tmp_path: pathlib.Path)
     vuln_file.write_text("def run_cmd(user_input: str) -> str:\n    return str(eval(user_input))\n", encoding="utf-8")
     clean_file = tmp_path / "clean.py"
     clean_file.write_text("def add_numbers(left: int, right: int) -> int:\n    \"\"\"Add two ints.\"\"\"\n    return left + right\n", encoding="utf-8")
-    # macOS caps AF_UNIX sun_path at 104 bytes; keep socket path short under /tmp.
-    sock_path = pathlib.Path("/tmp") / f"rg-v4-test-{os.getpid()}.sock"
-    sock_path.unlink(missing_ok=True)
+    use_uds = os.name == "posix" and hasattr(socket, "AF_UNIX")
+    sock_path: pathlib.Path | None = None
+    if use_uds:
+        # macOS caps AF_UNIX sun_path at 104 bytes; fall back to /tmp only if tempdir path is too long.
+        cand = pathlib.Path(tempfile.gettempdir()) / f"rg-v4-test-{os.getpid()}.sock"
+        sock_path = cand if len(str(cand)) < 96 else pathlib.Path("/tmp") / f"rg-v4-test-{os.getpid()}.sock"
+        sock_path.unlink(missing_ok=True)
 
     with ResidentDaemon(tmp_path, port=0, unix_socket=sock_path) as daemon:
         host, port = daemon.host, daemon.port
@@ -325,7 +333,7 @@ def test_resident_daemon_http_hooks_auth_uds_and_latency(tmp_path: pathlib.Path)
         assert code == 200 and analyzed["ok"] is True and len(analyzed["findings"]) >= 1
 
         # Unix domain socket listener & strict 0o600 permissions.
-        if hasattr(socket, "AF_UNIX"):
+        if use_uds and sock_path is not None:
             assert sock_path.exists() and stat.S_IMODE(sock_path.stat().st_mode) == 0o600
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as uds:
                 uds.connect(str(sock_path))
@@ -335,7 +343,8 @@ def test_resident_daemon_http_hooks_auth_uds_and_latency(tmp_path: pathlib.Path)
                     resp_raw += chunk
             assert b"200 OK" in resp_raw and b'"ok":true' in resp_raw
 
-    assert not sock_path.exists()
+    if sock_path is not None:
+        assert not sock_path.exists()
 
 
 def test_daemon_error_responses_400_404_and_413(tmp_path: pathlib.Path):
@@ -352,3 +361,18 @@ def test_daemon_error_responses_400_404_and_413(tmp_path: pathlib.Path):
             assert conn.getresponse().status == 400
         finally:
             conn.close()
+
+
+def test_daemon_works_when_unix_stream_server_unavailable(tmp_path: pathlib.Path):
+    """Windows lacks socketserver.UnixStreamServer; daemon must import and serve HTTP cleanly."""
+    sock_path = tmp_path / "unused.sock"
+    with mock.patch.object(query_engine, "_ThreadingUnixHTTPServer", None):
+        with ResidentDaemon(tmp_path, port=0, unix_socket=sock_path) as daemon:
+            code, health = _http_json(daemon.host, daemon.port, "GET", "/health")
+            assert code == 200 and health["ok"] is True
+            assert daemon._unix_server is None
+            assert not sock_path.exists()
+    # Guard source compiles cleanly even when UnixStreamServer is absent on socketserver
+    src = (ROOT / "src" / "query_engine.py").read_text(encoding="utf-8")
+    assert 'hasattr(socketserver, "UnixStreamServer")' in src
+    assert hasattr(socketserver, "ThreadingMixIn")

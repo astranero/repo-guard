@@ -311,6 +311,7 @@ class TestConfigurableSecurityTimeout(unittest.TestCase):
         err = io.StringIO()
         with (
             mock.patch.object(sb, "available", return_value=True),
+            mock.patch.object(sb, "resolve_sast_engine", return_value=("semgrep", "/usr/bin/semgrep")),
             mock.patch.object(
                 sb.subprocess,
                 "run",

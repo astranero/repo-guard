@@ -59,6 +59,11 @@ def _run_cli(argv: list[str]) -> tuple[int, str, str]:
 class TestYamlLoaderFallback(unittest.TestCase):
     """`load_openapi_spec` must work with PyYAML-ft when PyYAML is absent (installed CLI env)."""
 
+    def setUp(self) -> None:
+        import contract_perf
+
+        contract_perf.clear_caches()
+
     def test_falls_back_to_yaml_ft_when_pyyaml_missing(self) -> None:
         import contract_guard as cg
 

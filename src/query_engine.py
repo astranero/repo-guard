@@ -482,8 +482,11 @@ class _DaemonHTTPHandler(http.server.BaseHTTPRequestHandler):
             return self._send_json(400, {"ok": False, "error": "JSON object required"})
         self._send_json(*daemon._dispatch_post(self.path.split("?", 1)[0], payload))
 
-class _ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
+if hasattr(socketserver, "UnixStreamServer"):
+    class _ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+else:
+    _ThreadingUnixHTTPServer = None  # type: ignore[assignment,misc]
 
 class ResidentDaemon:
     """Localhost HTTP + optional Unix-socket daemon holding warm per-workspace engines."""
@@ -492,7 +495,7 @@ class ResidentDaemon:
         self.unix_socket, self.session_auth = (Path(unix_socket).resolve() if unix_socket else None), (session_auth or secrets.token_hex(24))
         self._lock, self._engines, self._started_at = threading.RLock(), {}, time.monotonic()
         self._http_server: http.server.ThreadingHTTPServer | None = None
-        self._unix_server: _ThreadingUnixHTTPServer | None = None
+        self._unix_server: Any = None
     def engine_for(self, workspace: Path | str) -> IncrementalEngine:
         """Return (or lazily create) the warm `IncrementalEngine` for `workspace`."""
         with self._lock:
@@ -534,7 +537,7 @@ class ResidentDaemon:
         self._http_server = http.server.ThreadingHTTPServer((self.host, self.port), _DaemonHTTPHandler)
         setattr(self._http_server, "daemon_ref", self)
         self.port = int(self._http_server.server_address[1])
-        if self.unix_socket is not None and hasattr(socket, "AF_UNIX"):
+        if self.unix_socket is not None and _ThreadingUnixHTTPServer is not None and hasattr(socket, "AF_UNIX"):
             self.unix_socket.parent.mkdir(parents=True, exist_ok=True)
             self.unix_socket.unlink(missing_ok=True)
             self._unix_server = _ThreadingUnixHTTPServer(str(self.unix_socket), _DaemonHTTPHandler)

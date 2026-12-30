@@ -410,7 +410,7 @@ def _analyze_go(source: str, rel: str, cfg: dict[str, Any]) -> FileStackGraph | 
     for sp in _nodes(tree.root_node, {"import_spec"}):
         if (pn := sp.child_by_field_name("path")) is None: continue
         ip = _tt(pn, raw).strip().strip("\"'`"); rimps.append(ip); al = _tt(an, raw) if (an := sp.child_by_field_name("name")) else ip.split("/")[-1]
-        imps[al] = (next((f"godir:{f'{md}/{ip[len(mp):].lstrip("/")}'.strip('/')}" for mp, md in cfg["go_mods"].items() if ip == mp or ip.startswith(mp + "/")), ip), "")
+        imps[al] = (next((f"godir:{(md + '/' + ip[len(mp):].lstrip('/')).strip('/')}" for mp, md in cfg["go_mods"].items() if ip == mp or ip.startswith(mp + "/")), ip), "")
     for fn_n in _nodes(tree.root_node, {"function_declaration", "method_declaration"}):
         if (nn := fn_n.child_by_field_name("name")) is not None: fn = _tt(nn, raw); s = _ts_sum_fn(fn_n, fn, raw, (rel, "go", imps, rimps), (fn[:1].isupper(), False, False)); sums.append(s); exps[fn] = s.symbol_id
     return _mk_graph((rel, "go", source), exps, imps, sums)
@@ -515,7 +515,10 @@ def _step_call(caller: FunctionTaintSummary, idx: int, ctx: dict[str, Any]) -> b
     ref, _, ln = caller.calls[idx]; _apply_orig(caller, idx, ctx); callee = _resolve_callee(caller, ref, ctx); _count_call(caller, ref, ln, callee, ctx)
     if callee is None: return False
     caller.meta["mut"], caller.meta["auth"] = caller.meta["mut"] or callee.meta["mut"], caller.meta["auth"] or callee.meta["auth"]; return _prop_sinks(caller, idx, callee, ctx)
-def _tfind(sk: str, tr: list[dict[str, Any]], det: str, slbl: str) -> dict[str, Any]: cwe, owasp, title, fix = _SINK_META[sk]; pre = "cross-file-" if len({h["file"] for h in tr}) >= 2 else ""; return _sec_finding(f"repo-guard/taint/{pre}{sk}", cwe, owasp, f"{title}: untrusted {slbl} reaches `{det}` ({' -> '.join(f'{h['file']}:{h['line']} ({h['symbol']})' for h in tr)})", tr, fix)
+def _tfind(sk: str, tr: list[dict[str, Any]], det: str, slbl: str) -> dict[str, Any]:
+    cwe, owasp, title, fix = _SINK_META[sk]; pre = "cross-file-" if len({h["file"] for h in tr}) >= 2 else ""
+    chain = " -> ".join(f"{h['file']}:{h['line']} ({h['symbol']})" for h in tr)
+    return _sec_finding(f"repo-guard/taint/{pre}{sk}", cwe, owasp, f"{title}: untrusted {slbl} reaches `{det}` ({chain})", tr, fix)
 def _push_find(key: tuple[str, int, str], finding: dict[str, Any], seen: set[tuple[str, int, str]], out: list[dict[str, Any]]) -> None:
     if key not in seen: seen.add(key); out.append(finding)
 def _record_inst_taint(caller: FunctionTaintSummary, idx: int, callee: FunctionTaintSummary, inst: dict[tuple[str, str], Any]) -> None:

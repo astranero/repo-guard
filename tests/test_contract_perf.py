@@ -15,20 +15,21 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-import ai_repo_cli
-import asyncapi_guard
-import bridge_registry
-import contract_catalog
-import contract_catalog_diff
-import contract_guard
-import contract_perf
-import test_tampering
+import ai_repo_cli  # noqa: E402
+import asyncapi_guard  # noqa: E402
+import bridge_registry  # noqa: E402
+import contract_catalog  # noqa: E402
+import contract_catalog_diff  # noqa: E402
+import contract_guard  # noqa: E402
+import contract_perf  # noqa: E402
+import test_tampering  # noqa: E402
 
 
 def _git_init_commit(root: Path, msg: str = "init") -> None:
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=root, check=True)
     subprocess.run(["git", "add", "."], cwd=root, check=True)
     subprocess.run(["git", "commit", "-q", "-m", msg], cwd=root, check=True)
 
@@ -203,8 +204,13 @@ def test_catalog_diff_handles_symlinked_root_and_seed_materialization(tmp_path: 
         encoding="utf-8",
     )
     link = tmp_path / "link_repo"
-    os.symlink(repo, link)
-    report = contract_catalog_diff.run_catalog_diff(link, contract_catalog.discover_catalog, base="HEAD")
+    try:
+        os.symlink(repo, link, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    report = contract_catalog_diff.run_catalog_diff(
+        link, contract_catalog.discover_catalog, base="HEAD", allow_degraded=True,
+    )
     assert report["passed"] is True
     assert len(report["apis"]) == 1
 
@@ -302,11 +308,25 @@ def test_sibling_proto_break_caught_in_worktree_and_warm_cache(
     (sdir / "proto" / "extra.proto").write_text('syntax = "proto3";\npackage orders.v1;\nmessage Extra { string code = 1; string name = 2; }\n', encoding="utf-8")
     _git_init_commit(repo)
     # Prime cache with clean state first
-    clean = contract_catalog_diff.run_catalog_diff(repo, contract_catalog.discover_catalog, base="HEAD")
+    clean = contract_catalog_diff.run_catalog_diff(
+        repo, contract_catalog.discover_catalog, base="HEAD", allow_degraded=True,
+    )
     assert clean["passed"] is True
     # Now break sibling proto file without editing orders.proto
     (sdir / "proto" / "extra.proto").write_text('syntax = "proto3";\npackage orders.v1;\nmessage Extra { string code = 1; }\n', encoding="utf-8")
-    wt_rep = contract_catalog_diff.run_catalog_diff(repo, contract_catalog.discover_catalog, base="HEAD")
+    wt_rep = contract_catalog_diff.run_catalog_diff(
+        repo, contract_catalog.discover_catalog, base="HEAD", allow_degraded=True,
+    )
+    # Also verify strict buf breaking detection deterministically even without buf on PATH
+    fake_buf = bridge_registry.CliRunOutcome(
+        tool="buf", available=True, ok=False, returncode=100,
+        stdout=json.dumps({"path": "extra.proto", "start_line": 3, "type": "FIELD_NO_DELETE", "message": 'Previously present field "2" with name "name" on message "Extra" was deleted.'}) + "\n",
+        stderr="",
+    )
+    with mock.patch("shutil.which", return_value="/usr/bin/buf"), mock.patch.object(bridge_registry, "run_cli_tool", return_value=fake_buf):
+        mocked_rep = contract_catalog_diff.run_catalog_diff(repo, contract_catalog.discover_catalog, base="HEAD")
+    assert mocked_rep["passed"] is False
+    assert any(f["rule_id"] == "repo-guard/contracts/breaking-change" for f in mocked_rep["findings"])
     # Closure hash MUST change when sibling proto changes
     h_before = contract_perf.compute_contract_closure_hash(sdir / "proto" / "orders.proto", "proto", repo)[0]
     (sdir / "proto" / "extra.proto").write_text('syntax = "proto3";\npackage orders.v1;\nmessage Extra { string code = 1; string name = 2; }\n', encoding="utf-8")

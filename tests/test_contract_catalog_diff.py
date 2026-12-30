@@ -5,11 +5,13 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any, Callable
 from unittest import mock
 
 SRC_DIR = Path(__file__).resolve().parent.parent / "src"
@@ -109,8 +111,44 @@ _SCHEMA_V2_BREAKING = """Account:
 
 
 def _git(root: Path, *args: str) -> str:
-    res = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True)
+    res = subprocess.run(
+        ["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
+    )
     return res.stdout
+
+
+@contextlib.contextmanager
+def _mock_contract_tools(
+    *,
+    oasdiff_stdout: str = "[]",
+    oasdiff_rc: int = 0,
+    buf_stdout: str = "",
+    buf_rc: int = 0,
+    handler: Callable[[str, list[str]], Any] | None = None,
+):
+    """Mock `shutil.which` + `bridge_registry.run_cli_tool` with realistic oasdiff/buf payloads."""
+    import bridge_registry as br
+
+    orig_which = shutil.which
+
+    def _fake_which(name: str, *args: Any, **kwargs: Any) -> str | None:
+        if name in ("oasdiff", "buf"):
+            return f"/usr/bin/{name}"
+        return orig_which(name, *args, **kwargs)
+
+    def _fake_run(tool_name: str, argv: list[str], **_kwargs: Any) -> br.CliRunOutcome:
+        if handler is not None:
+            custom = handler(tool_name, argv)
+            if custom is not None:
+                return custom
+        if tool_name == "oasdiff":
+            return br.CliRunOutcome(tool="oasdiff", available=True, ok=(oasdiff_rc == 0), returncode=oasdiff_rc, stdout=oasdiff_stdout, stderr="")
+        if tool_name == "buf":
+            return br.CliRunOutcome(tool="buf", available=True, ok=(buf_rc == 0), returncode=buf_rc, stdout=buf_stdout, stderr="")
+        return br.CliRunOutcome(tool=tool_name, available=False, ok=False, error=f"{tool_name} not mocked")
+
+    with mock.patch("shutil.which", side_effect=_fake_which), mock.patch.object(br, "run_cli_tool", side_effect=_fake_run):
+        yield
 
 
 class TestBuiltinOpenApiRefAndRequestBody(unittest.TestCase):
@@ -216,6 +254,19 @@ class TestCatalogContractDiff(_RepoBase := unittest.TestCase):
             code = v4_cli.dispatch_command("contracts", argv)
         return int(code), out.getvalue(), err.getvalue()
 
+    def test_clean_catalog_diff_passes_with_mocked_oasdiff(self) -> None:
+        with _mock_contract_tools(oasdiff_stdout="[]"):
+            code, out, err = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["passed"])
+        cat = payload["catalog"]
+        self.assertTrue(cat["has_catalog"])
+        self.assertFalse(cat["degraded"])
+        self.assertEqual(cat["apis"][0]["engine"], "oasdiff")
+        self.assertEqual(cat["apis"][0]["consumers"], ["billing"])
+
+    @unittest.skipUnless(shutil.which("oasdiff"), "oasdiff binary not installed")
     def test_clean_catalog_diff_passes_with_real_oasdiff(self) -> None:
         code, out, err = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
         self.assertEqual(code, 0, err)
@@ -228,41 +279,48 @@ class TestCatalogContractDiff(_RepoBase := unittest.TestCase):
         self.assertEqual(cat["apis"][0]["consumers"], ["billing"])
 
     def test_external_ref_breaking_change_requires_major_bump_and_adr(self) -> None:
-        # 1. Remove required field in external $ref schema only (openapi.yaml untouched) -> HIGH
-        self.write("services/accounts/contracts/schemas/account.yaml", _SCHEMA_V2_BREAKING)
-        code, out, _ = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
-        self.assertEqual(code, 1)
-        cat = json.loads(out)["catalog"]
-        self.assertFalse(cat["passed"])
-        self.assertEqual(cat["apis"][0]["status"], "breaking")
-        self.assertEqual(cat["apis"][0]["engine"], "oasdiff")
-        highs = [f for f in cat["findings"] if f["severity"] == "high"]
-        self.assertTrue(highs)
-        self.assertEqual(highs[0]["consumers"], ["billing"])
+        oas_break = json.dumps([{
+            "id": "response-required-property-removed",
+            "path": "/v1/accounts",
+            "operation": "GET",
+            "text": "removed the required property `email` from the response with the '200' status",
+        }])
+        with _mock_contract_tools(oasdiff_stdout=oas_break, oasdiff_rc=1):
+            # 1. Remove required field in external $ref schema only (openapi.yaml untouched) -> HIGH
+            self.write("services/accounts/contracts/schemas/account.yaml", _SCHEMA_V2_BREAKING)
+            code, out, _ = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
+            self.assertEqual(code, 1)
+            cat = json.loads(out)["catalog"]
+            self.assertFalse(cat["passed"])
+            self.assertEqual(cat["apis"][0]["status"], "breaking")
+            self.assertEqual(cat["apis"][0]["engine"], "oasdiff")
+            highs = [f for f in cat["findings"] if f["severity"] == "high"]
+            self.assertTrue(highs)
+            self.assertEqual(highs[0]["consumers"], ["billing"])
 
-        # 2. MAJOR version bump WITHOUT ADR annotation -> STILL HIGH
-        self.write("services/accounts/contracts/openapi.yaml", _OPENAPI_TMPL.format(version="2.0.0"))
-        code2, out2, _ = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
-        self.assertEqual(code2, 1)
-        self.assertIn("agent-os.dev/adr", json.loads(out2)["catalog"]["findings"][0]["message"])
+            # 2. MAJOR version bump WITHOUT ADR annotation -> STILL HIGH
+            self.write("services/accounts/contracts/openapi.yaml", _OPENAPI_TMPL.format(version="2.0.0"))
+            code2, out2, _ = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
+            self.assertEqual(code2, 1)
+            self.assertIn("agent-os.dev/adr", json.loads(out2)["catalog"]["findings"][0]["message"])
 
-        # 3. ADR annotation WITHOUT MAJOR bump (1.0.0 -> 1.1.0) -> STILL HIGH
-        adr_block = "  annotations:\n    agent-os.dev/adr: docs/adr/002-accounts-v2.md\n"
-        self.write("services/accounts/catalog-info.yaml", _ACCOUNTS_CAT_TMPL.format(annotations=adr_block))
-        self.write("services/accounts/contracts/openapi.yaml", _OPENAPI_TMPL.format(version="1.1.0"))
-        code3, out3, _ = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
-        self.assertEqual(code3, 1)
-        self.assertIn("MAJOR", json.loads(out3)["catalog"]["findings"][0]["message"])
+            # 3. ADR annotation WITHOUT MAJOR bump (1.0.0 -> 1.1.0) -> STILL HIGH
+            adr_block = "  annotations:\n    agent-os.dev/adr: docs/adr/002-accounts-v2.md\n"
+            self.write("services/accounts/catalog-info.yaml", _ACCOUNTS_CAT_TMPL.format(annotations=adr_block))
+            self.write("services/accounts/contracts/openapi.yaml", _OPENAPI_TMPL.format(version="1.1.0"))
+            code3, out3, _ = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
+            self.assertEqual(code3, 1)
+            self.assertIn("MAJOR", json.loads(out3)["catalog"]["findings"][0]["message"])
 
-        # 4. BOTH MAJOR bump (2.0.0) AND ADR annotation -> PASSES (governed)
-        self.write("services/accounts/contracts/openapi.yaml", _OPENAPI_TMPL.format(version="2.0.0"))
-        code4, out4, err4 = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
-        self.assertEqual(code4, 0, err4)
-        cat4 = json.loads(out4)["catalog"]
-        self.assertTrue(cat4["passed"])
-        self.assertEqual(cat4["apis"][0]["status"], "breaking_governed")
-        self.assertTrue(cat4["apis"][0]["waived"])
-        self.assertEqual(cat4["apis"][0]["adr"], "docs/adr/002-accounts-v2.md")
+            # 4. BOTH MAJOR bump (2.0.0) AND ADR annotation -> PASSES (governed)
+            self.write("services/accounts/contracts/openapi.yaml", _OPENAPI_TMPL.format(version="2.0.0"))
+            code4, out4, err4 = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
+            self.assertEqual(code4, 0, err4)
+            cat4 = json.loads(out4)["catalog"]
+            self.assertTrue(cat4["passed"])
+            self.assertEqual(cat4["apis"][0]["status"], "breaking_governed")
+            self.assertTrue(cat4["apis"][0]["waived"])
+            self.assertEqual(cat4["apis"][0]["adr"], "docs/adr/002-accounts-v2.md")
 
     def test_missing_oasdiff_is_strict_high_and_labelled_degraded(self) -> None:
         self.write("services/accounts/contracts/schemas/account.yaml", _SCHEMA_V2_BREAKING)
@@ -289,6 +347,40 @@ class TestCatalogContractDiff(_RepoBase := unittest.TestCase):
         self.assertEqual(code_allow, 0)
         self.assertTrue(json.loads(out_allow)["catalog"]["degraded"])
 
+    def test_proto_catalog_governance_with_mocked_buf(self) -> None:
+        self.write(
+            "services/ledger/catalog-info.yaml",
+            "apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata:\n  name: ledger\n"
+            "spec:\n  providesApis: [ledger-grpc]\n---\n"
+            "apiVersion: backstage.io/v1alpha1\nkind: API\nmetadata:\n  name: ledger-grpc\n"
+            "spec:\n  type: grpc\n  definition:\n    $text: ./contracts/ledger.proto\n",
+        )
+        self.write("services/ledger/contracts/common.proto", 'syntax = "proto3";\npackage acme.v1;\nmessage Meta { string id = 1; }\n')
+        self.write("services/ledger/contracts/ledger.proto", 'syntax = "proto3";\npackage acme.v1;\nimport "common.proto";\nmessage Entry { Meta m = 1; string note = 2; }\n')
+        buf_break = json.dumps({
+            "path": "ledger.proto",
+            "start_line": 4,
+            "type": "FIELD_NO_DELETE",
+            "message": 'Previously present field "2" with name "note" on message "Entry" was deleted.',
+        }) + "\n"
+        with _mock_contract_tools(oasdiff_stdout="[]", buf_stdout=buf_break, buf_rc=100):
+            # Before commit, ledger-grpc is newly added vs main -> status=added, passes
+            code_add, out_add, _ = self.run_cli([str(self.root), "--catalog", "--base", "main", "--json"])
+            self.assertEqual(code_add, 0)
+            by_name = {a["name"]: a for a in json.loads(out_add)["catalog"]["apis"]}
+            self.assertEqual(by_name["ledger-grpc"]["status"], "added")
+
+            # Commit ledger, then delete field 2 -> buf NDJSON FIELD_NO_DELETE fails strict check
+            _git(self.root, "add", "-A")
+            _git(self.root, "commit", "-q", "-m", "add ledger")
+            self.write("services/ledger/contracts/ledger.proto", 'syntax = "proto3";\npackage acme.v1;\nimport "common.proto";\nmessage Entry { Meta m = 1; }\n')
+            code_brk, out_brk, _ = self.run_cli([str(self.root), "--catalog", "--base", "HEAD", "--json"])
+            self.assertEqual(code_brk, 1)
+            by_name2 = {a["name"]: a for a in json.loads(out_brk)["catalog"]["apis"]}
+            self.assertEqual(by_name2["ledger-grpc"]["engine"], "buf")
+            self.assertEqual(by_name2["ledger-grpc"]["status"], "breaking")
+
+    @unittest.skipUnless(shutil.which("buf") and shutil.which("oasdiff"), "buf and oasdiff binaries not installed")
     def test_proto_catalog_uses_real_buf_with_imports_and_added_api_passes(self) -> None:
         self.write(
             "services/ledger/catalog-info.yaml",
@@ -323,9 +415,10 @@ class TestCatalogContractDiff(_RepoBase := unittest.TestCase):
         self.assertIn("catalog", props)
         self.assertIn("base", props)
 
-        res = mcp_ext_tools.EXT_MCP_HANDLERS["rg_contract_impact"](
-            {"path": str(self.root), "catalog": True, "base": "main"}, self.root,
-        )
+        with _mock_contract_tools(oasdiff_stdout="[]"):
+            res = mcp_ext_tools.EXT_MCP_HANDLERS["rg_contract_impact"](
+                {"path": str(self.root), "catalog": True, "base": "main"}, self.root,
+            )
         self.assertTrue(res["passed"])
         self.assertTrue(res["catalog"]["has_catalog"])
 
@@ -465,7 +558,66 @@ class TestCatalogContractDiff(_RepoBase := unittest.TestCase):
         self.assertIn("api-removed", rules)
 
     def test_cross_dir_shared_ref_and_external_text_and_boolean_adr(self) -> None:
-        # 1. Shared schema in ../../../shared/schemas/money.yaml works with real oasdiff + builtin
+        import bridge_registry as br
+
+        def _shared_ref_handler(tool_name: str, argv: list[str]) -> br.CliRunOutcome | None:
+            if tool_name != "oasdiff" or len(argv) < 3:
+                return None
+            old_p, new_p = Path(argv[1]), Path(argv[2])
+            old_money = next((p / "shared/schemas/money.yaml" for p in old_p.parents if (p / "shared/schemas/money.yaml").is_file()), None)
+            new_money = next((p / "shared/schemas/money.yaml" for p in new_p.parents if (p / "shared/schemas/money.yaml").is_file()), None)
+            if old_money and new_money and "currency" in old_money.read_text(encoding="utf-8") and "currency" not in new_money.read_text(encoding="utf-8"):
+                payload = json.dumps([{"id": "response-required-property-removed", "path": "/v1/accounts", "operation": "GET", "text": "removed `currency`"}])
+                return br.CliRunOutcome(tool="oasdiff", available=True, ok=False, returncode=1, stdout=payload, stderr="")
+            return br.CliRunOutcome(tool="oasdiff", available=True, ok=True, returncode=0, stdout="[]", stderr="")
+
+        with _mock_contract_tools(handler=_shared_ref_handler):
+            # 1. Shared schema in ../../../shared/schemas/money.yaml works with oasdiff + builtin
+            self.write(
+                "shared/schemas/money.yaml",
+                "Money:\n  type: object\n  required: [amount, currency]\n  properties:\n    amount: {type: integer}\n    currency: {type: string}\n",
+            )
+            self.write(
+                "services/accounts/contracts/openapi.yaml",
+                _OPENAPI_TMPL.format(version="1.0.0").replace(
+                    "./schemas/account.yaml#/Account", "../../../shared/schemas/money.yaml#/Money",
+                ),
+            )
+            _git(self.root, "add", "-A")
+            _git(self.root, "commit", "-q", "-m", "shared ref")
+            code_ok, out_ok, err_ok = self.run_cli([str(self.root), "--catalog", "--base", "HEAD", "--json"])
+            self.assertEqual(code_ok, 0, err_ok)
+            self.assertFalse(json.loads(out_ok)["catalog"]["degraded"])
+
+            # Remove required field in shared schema -> oasdiff AND builtin catch it
+            self.write("shared/schemas/money.yaml", "Money:\n  type: object\n  required: [amount]\n  properties:\n    amount: {type: integer}\n")
+            # Boolean agent-os.dev/adr: true must NOT waive breaking changes even with MAJOR bump
+            self.write("services/accounts/contracts/openapi.yaml", _OPENAPI_TMPL.format(version="2.0.0").replace(
+                "./schemas/account.yaml#/Account", "../../../shared/schemas/money.yaml#/Money",
+            ))
+            self.write("services/accounts/catalog-info.yaml", _ACCOUNTS_CAT_TMPL.format(annotations="  annotations:\n    agent-os.dev/adr: true\n"))
+            code_brk, out_brk, _ = self.run_cli([str(self.root), "--catalog", "--base", "HEAD", "--json"])
+            self.assertEqual(code_brk, 1)
+            cat_brk = json.loads(out_brk)["catalog"]
+            self.assertFalse(cat_brk["degraded"])
+            self.assertEqual(cat_brk["apis"][0]["status"], "breaking")
+
+            # 2. $text pointing outside catalog-info.yaml dir (../../shared/contracts/ext.yaml) works
+            self.write("shared/contracts/ext.yaml", _OPENAPI_TMPL.format(version="1.0.0").replace(
+                "./schemas/account.yaml#/Account", "../schemas/money.yaml#/Money",
+            ))
+            self.write(
+                "services/accounts/catalog-info.yaml",
+                _ACCOUNTS_CAT_TMPL.format(annotations="").replace("./contracts/openapi.yaml", "../../shared/contracts/ext.yaml"),
+            )
+            _git(self.root, "add", "-A")
+            _git(self.root, "commit", "-q", "-m", "external text")
+            code_ext, out_ext, err_ext = self.run_cli([str(self.root), "--catalog", "--base", "HEAD", "--json"])
+            self.assertEqual(code_ext, 0, err_ext)
+            self.assertFalse(json.loads(out_ext)["catalog"]["degraded"])
+
+    @unittest.skipUnless(shutil.which("oasdiff"), "oasdiff binary not installed")
+    def test_real_oasdiff_resolves_cross_dir_shared_ref(self) -> None:
         self.write(
             "shared/schemas/money.yaml",
             "Money:\n  type: object\n  required: [amount, currency]\n  properties:\n    amount: {type: integer}\n    currency: {type: string}\n",
@@ -477,37 +629,14 @@ class TestCatalogContractDiff(_RepoBase := unittest.TestCase):
             ),
         )
         _git(self.root, "add", "-A")
-        _git(self.root, "commit", "-q", "-m", "shared ref")
+        _git(self.root, "commit", "-q", "-m", "shared ref real oasdiff")
         code_ok, out_ok, err_ok = self.run_cli([str(self.root), "--catalog", "--base", "HEAD", "--json"])
         self.assertEqual(code_ok, 0, err_ok)
         self.assertFalse(json.loads(out_ok)["catalog"]["degraded"])
-
-        # Remove required field in shared schema -> real oasdiff AND builtin catch it
         self.write("shared/schemas/money.yaml", "Money:\n  type: object\n  required: [amount]\n  properties:\n    amount: {type: integer}\n")
-        # Boolean agent-os.dev/adr: true must NOT waive breaking changes even with MAJOR bump
-        self.write("services/accounts/contracts/openapi.yaml", _OPENAPI_TMPL.format(version="2.0.0").replace(
-            "./schemas/account.yaml#/Account", "../../../shared/schemas/money.yaml#/Money",
-        ))
-        self.write("services/accounts/catalog-info.yaml", _ACCOUNTS_CAT_TMPL.format(annotations="  annotations:\n    agent-os.dev/adr: true\n"))
         code_brk, out_brk, _ = self.run_cli([str(self.root), "--catalog", "--base", "HEAD", "--json"])
         self.assertEqual(code_brk, 1)
-        cat_brk = json.loads(out_brk)["catalog"]
-        self.assertFalse(cat_brk["degraded"])
-        self.assertEqual(cat_brk["apis"][0]["status"], "breaking")
-
-        # 2. $text pointing outside catalog-info.yaml dir (../../shared/contracts/ext.yaml) works
-        self.write("shared/contracts/ext.yaml", _OPENAPI_TMPL.format(version="1.0.0").replace(
-            "./schemas/account.yaml#/Account", "../schemas/money.yaml#/Money",
-        ))
-        self.write(
-            "services/accounts/catalog-info.yaml",
-            _ACCOUNTS_CAT_TMPL.format(annotations="").replace("./contracts/openapi.yaml", "../../shared/contracts/ext.yaml"),
-        )
-        _git(self.root, "add", "-A")
-        _git(self.root, "commit", "-q", "-m", "external text")
-        code_ext, out_ext, err_ext = self.run_cli([str(self.root), "--catalog", "--base", "HEAD", "--json"])
-        self.assertEqual(code_ext, 0, err_ext)
-        self.assertFalse(json.loads(out_ext)["catalog"]["degraded"])
+        self.assertEqual(json.loads(out_brk)["catalog"]["apis"][0]["status"], "breaking")
 
     def test_inline_api_definition_is_diffed_and_mcp_handles_empty_refs(self) -> None:
         import mcp_ext_tools
@@ -564,13 +693,57 @@ class TestCatalogContractDiff(_RepoBase := unittest.TestCase):
         removed_details = [b["detail"] for b in rep_b["breaking_changes"] if b["kind"] == "removed_response_field"]
         self.assertEqual(len(removed_details), 2, removed_details)
 
-        rep_oas = cg.diff_openapi_specs(old_arr, new_arr)
-        req_added = [b for b in rep_oas["breaking_changes"] if b["kind"] == "added_required_request_field"]
-        self.assertEqual(len(req_added), 2, req_added)
-        media_removed = [b for b in rep_oas["breaking_changes"] if "application/xml" in b["detail"]]
-        self.assertEqual(len(media_removed), 1, media_removed)
+        oas_multi = json.dumps([
+            {"id": "new-required-request-property", "path": "/items", "operation": "POST", "text": "added the new required request property `b`"},
+            {"id": "new-required-request-property", "path": "/items", "operation": "POST", "text": "added the new required request property `c`"},
+            {"id": "request-body-media-type-removed", "path": "/items", "operation": "POST", "text": "removed the media type `application/xml` from the request body"},
+        ])
+        buf_compile = json.dumps({
+            "path": "schema.proto",
+            "start_line": 3,
+            "type": "COMPILE",
+            "message": 'import "missing.proto": file does not exist',
+        }) + "\n"
+        with _mock_contract_tools(oasdiff_stdout=oas_multi, oasdiff_rc=1, buf_stdout=buf_compile, buf_rc=100):
+            rep_oas = cg.diff_openapi_specs(old_arr, new_arr)
+            req_added = [b for b in rep_oas["breaking_changes"] if b["kind"] == "added_required_request_field"]
+            self.assertEqual(len(req_added), 2, req_added)
+            media_removed = [b for b in rep_oas["breaking_changes"] if "application/xml" in b["detail"]]
+            self.assertEqual(len(media_removed), 1, media_removed)
 
-        # 2. buf COMPILE error surfaces actual diagnostic text in tool_error
+            # 2. buf COMPILE error surfaces actual diagnostic text in tool_error
+            old_proto = 'syntax = "proto3";\npackage acme.v1;\nmessage M { string id = 1; }\n'
+            new_proto = 'syntax = "proto3";\npackage acme.v1;\nimport "missing.proto";\nmessage M { string id = 1; }\n'
+            prep = cg.diff_proto_schemas(old_proto, new_proto)
+            self.assertTrue(prep["degraded"])
+            self.assertIn("does not exist", prep["tool_error"])
+
+    @unittest.skipUnless(shutil.which("oasdiff") and shutil.which("buf"), "oasdiff and buf binaries not installed")
+    def test_real_oasdiff_merge_and_real_buf_compile_error(self) -> None:
+        import contract_guard as cg
+
+        old_arr = {
+            "openapi": "3.0.3", "info": {"title": "A", "version": "1.0.0"},
+            "paths": {"/items": {"post": {
+                "requestBody": {"required": False, "content": {
+                    "application/json": {"schema": {"type": "object", "required": ["a"], "properties": {"a": {"type": "string"}}}},
+                    "application/xml": {"schema": {"type": "object"}},
+                }},
+                "responses": {"200": {"description": "ok"}},
+            }}},
+        }
+        new_arr = {
+            "openapi": "3.0.3", "info": {"title": "A", "version": "1.0.0"},
+            "paths": {"/items": {"post": {
+                "requestBody": {"required": True, "content": {
+                    "application/json": {"schema": {"type": "object", "required": ["a", "b", "c"], "properties": {"a": {"type": "string"}, "b": {"type": "string"}, "c": {"type": "string"}}}},
+                }},
+                "responses": {"200": {"description": "ok"}},
+            }}},
+        }
+        rep_oas = cg.diff_openapi_specs(old_arr, new_arr)
+        self.assertEqual(len([b for b in rep_oas["breaking_changes"] if b["kind"] == "added_required_request_field"]), 2)
+        self.assertEqual(len([b for b in rep_oas["breaking_changes"] if "application/xml" in b["detail"]]), 1)
         old_proto = 'syntax = "proto3";\npackage acme.v1;\nmessage M { string id = 1; }\n'
         new_proto = 'syntax = "proto3";\npackage acme.v1;\nimport "missing.proto";\nmessage M { string id = 1; }\n'
         prep = cg.diff_proto_schemas(old_proto, new_proto)
